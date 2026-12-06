@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Voxi — Privacy-First Local Call &amp; Meeting Recorder with Whisper, GigaAM v3 &amp; Obsidian Export</title>
+  <meta name="description" content="Record Zoom, Google Meet, Microsoft Teams &amp; Discord calls locally without bots. 100% offline Whisper.cpp &amp; Sber GigaAM v3 transcription, local llama.cpp AI meeting notes, SQLite FTS5 search, and Obsidian export for macOS, Windows &amp; Linux." />
+  <link rel="canonical" href="https://perlyer.github.io/voxi/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://perlyer.github.io/voxi/" />
+  <meta property="og:title" content="Voxi — Local Call &amp; Meeting Recorder + Offline AI Notes" />
+  <meta property="og:description" content="Dual-track FLAC call recorder with offline Whisper.cpp &amp; GigaAM v3 transcription, local LLM summaries, knowledge graph, and Obsidian export." />
+  <meta property="og:image" content="https://perlyer.github.io/voxi/og-preview.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Voxi — Local Call &amp; Meeting Recorder + Offline AI Notes" />
+  <meta name="twitter:description" content="100% offline call recorder &amp; meeting memory for macOS, Windows &amp; Linux. Whisper.cpp, GigaAM v3, built-in llama.cpp &amp; Obsidian export." />
+  <meta name="twitter:image" content="https://perlyer.github.io/voxi/og-preview.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Voxi",
+    "operatingSystem": "macOS, Windows, Linux",
+    "applicationCategory": "ProductivityApplication",
+    "softwareVersion": "0.2.0",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://perlyer.github.io/voxi/",
+    "downloadUrl": "https://github.com/perlyer/voxi/releases/latest",
+    "codeRepository": "https://github.com/perlyer/voxi",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+  <style>
+    :root { --bg: #0b0b0d; --card: #141418; --border: rgba(255,255,255,0.1); --text: #f8fafc; --muted: #94a3b8; --accent: #f97316; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: radial-gradient(900px 420px at 50% -120px, rgba(249,115,22,0.16), transparent 70%), var(--bg); color: var(--text); line-height: 1.6; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 48px 20px 64px; }
+    .badge { display: inline-block; font-size: 13px; font-weight: 600; color: #fed7aa; background: rgba(249,115,22,0.12); border: 1px solid rgba(249,115,22,0.34); padding: 4px 12px; border-radius: 999px; }
+    h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.1; letter-spacing: -0.03em; margin: 16px 0 14px; }
+    .lead { font-size: 18px; color: #cbd5e1; max-width: 740px; margin: 0 0 26px; }
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 34px; }
+    .btn { display: inline-flex; align-items: center; padding: 12px 20px; border-radius: 10px; font-weight: 600; text-decoration: none; font-size: 15px; }
+    .btn-primary { background: var(--accent); color: #1a0b02; }
+    .btn-secondary { background: rgba(255,255,255,0.06); color: var(--text); border: 1px solid var(--border); }
+    .hero-img { width: 100%; height: auto; border-radius: 16px; border: 1px solid var(--border); box-shadow: 0 20px 50px rgba(0,0,0,0.5); margin-bottom: 40px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 40px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
+    .card h2 { font-size: 17px; margin: 0 0 8px; }
+    .card p { font-size: 14px; color: var(--muted); margin: 0; }
+    h2.sec { font-size: 24px; margin: 36px 0 14px; letter-spacing: -0.02em; }
+    details { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; }
+    summary { font-weight: 600; cursor: pointer; }
+    details p { color: var(--muted); font-size: 14px; margin: 10px 0 0; }
+    footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 14px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    footer a { color: #cbd5e1; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <span class="badge">macOS · Windows · Linux · 100% Offline · MIT</span>
+    <h1>Voxi</h1>
+    <p class="lead">Privacy-first local call &amp; meeting recorder, offline Whisper.cpp &amp; GigaAM v3 transcription, local AI summaries, and Obsidian knowledge graph — with zero bots and zero cloud lock-in.</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/perlyer/voxi/releases/latest">Download Latest Release (v0.2.0)</a>
+      <a class="btn btn-secondary" href="https://github.com/perlyer/voxi">View on GitHub</a>
+      <a class="btn btn-secondary" href="https://github.com/perlyer/voxi/blob/main/README.ru.md">Русская версия</a>
+    </div>
+    <img class="hero-img" src="./og-preview.png" alt="Voxi local meeting recorder and transcription preview" width="1280" height="640" />
+
+    <section class="grid" aria-label="Highlights">
+      <div class="card">
+        <h2>Bot-Free Dual-Track Capture</h2>
+        <p>ScreenCaptureKit (macOS), WASAPI loopback (Windows), and PipeWire/PulseAudio (Linux) record microphone and system audio as separate lossless FLAC tracks.</p>
+      </div>
+      <div class="card">
+        <h2>Whisper.cpp + Sber GigaAM v3</h2>
+        <p>Run whisper.cpp (Apple Metal / CUDA / CPU) for 90+ languages or download GigaAM v3 via sherpa-onnx in 1 click for top-tier Russian accuracy.</p>
+      </div>
+      <div class="card">
+        <h2>Local LLM, FTS5 &amp; Obsidian</h2>
+        <p>Search every transcript in SQLite FTS5, ask questions across your archive, visualize cross-call links on a Knowledge Graph, and export to Obsidian.</p>
+      </div>
+    </section>
+
+    <h2 class="sec">Frequently Asked Questions</h2>
+    <details>
+      <summary>Does Voxi join Zoom, Google Meet, or Teams calls as a bot?</summary>
+      <p>No. Voxi captures local audio at the OS level, so it works silently with any meeting app, Discord, Telegram, or browser tab.</p>
+    </details>
+    <details>
+      <summary>Can I use Voxi completely offline without API keys?</summary>
+      <p>Yes. Speech recognition (whisper.cpp / GigaAM v3), search (SQLite FTS5), and AI summaries (built-in llama-server, Ollama, or LM Studio) all run locally.</p>
+    </details>
+    <details>
+      <summary>Do I need Homebrew or a terminal to start transcribing?</summary>
+      <p>Not if you use GigaAM v3 (sherpa-onnx) — it downloads directly inside Settings in 1 click on macOS, Windows, and Linux.</p>
+    </details>
+
+    <footer>
+      <span>Built by <a href="https://github.com/perlyer">@perlyer</a> · MIT License</span>
+      <span><a href="https://github.com/perlyer/voxi/releases/latest">Releases</a> · <a href="https://github.com/perlyer/voxi/blob/main/SECURITY.md">Security</a></span>
+    </footer>
+  </main>
+</body>
+</html>

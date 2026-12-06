@@ -1,25 +1,27 @@
 <p align="center">
-  <a href="https://github.com/perlyer/Voxi">
+  <a href="https://github.com/perlyer/voxi">
     <img src="./.github/readme/logo.png" width="80" height="80" alt="Voxi logo" />
   </a>
 </p>
 
 <h1 align="center">Voxi</h1>
 
-<p align="center">The privacy-first local call recorder, transcription engine &amp; AI meeting memory.</p>
+<p align="center">The privacy-first local call &amp; meeting recorder, offline Whisper / GigaAM v3 transcription, and AI meeting memory.</p>
 
 <p align="center">
-  <a href="https://github.com/perlyer/Voxi/releases"><strong>Download</strong></a> ·
+  <a href="https://github.com/perlyer/voxi/releases/latest"><strong>Download</strong></a> ·
   <a href="#macos">macOS</a> ·
   <a href="#windows">Windows</a> ·
   <a href="#linux">Linux</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="https://perlyer.github.io/voxi/">Website</a> ·
   <a href="README.ru.md">Русский</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/perlyer/Voxi/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/perlyer/Voxi/ci.yml?branch=main&style=flat-square&label=CI&color=2ea44f"></a>
-  <a href="https://github.com/perlyer/Voxi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/perlyer/Voxi?style=flat-square&label=Release&color=3b82f6"></a>
-  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/perlyer/Voxi?style=flat-square&label=License&color=64748b"></a>
+  <a href="https://github.com/perlyer/voxi/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/perlyer/voxi/ci.yml?branch=main&style=flat-square&label=CI&color=2ea44f"></a>
+  <a href="https://github.com/perlyer/voxi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/perlyer/voxi?style=flat-square&label=Release&color=3b82f6"></a>
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/perlyer/voxi?style=flat-square&label=License&color=64748b"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-ff6b00?style=flat-square">
 </p>
 
@@ -27,7 +29,7 @@
   <img src="./.github/readme/hero.png" width="100%" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
 </p>
 
-**Voxi** captures your microphone and system audio as two lossless FLAC tracks (`You` / `Other`) and transcribes speech **100% locally** via `whisper.cpp` or Sber **GigaAM v3** (`sherpa-onnx`). Everything — audio, transcripts, SQLite FTS5 search, AI summaries, and the cross-call knowledge graph — lives locally with zero mandatory cloud or telemetry.
+**Voxi** silently records Zoom, Google Meet, Microsoft Teams, Discord, and browser calls into two lossless FLAC tracks (`You` / `Other`) and transcribes speech **100% offline** via `whisper.cpp` or Sber **GigaAM v3** (`sherpa-onnx`). Audio, transcripts, SQLite FTS5 search, local LLM AI meeting notes, Obsidian Markdown exports, and the cross-call knowledge graph stay on your machine with zero bots, zero cloud, and zero telemetry.
 
 ## What's inside (v0.2.0)
 
@@ -54,17 +56,17 @@
 
 ## Install
 
-Download the installer for your OS from [Releases](https://github.com/perlyer/Voxi/releases):
+Download the installer for your OS from [Releases](https://github.com/perlyer/voxi/releases/latest) (**no terminal setup needed if using GigaAM v3 (`sherpa-onnx`) — it downloads in 1 click inside Settings on all 3 platforms**):
 
 | Platform | Package | Speech Engines |
 |---|---|---|
-| **macOS** (Apple Silicon) | `.dmg` | `brew install whisper-cpp` (Metal) + built-in `sherpa-onnx` download |
+| **macOS** (Apple Silicon) | `.dmg` | Built-in `sherpa-onnx` (GigaAM v3) + optional `brew install whisper-cpp` (Metal) |
 | **Windows** (x64) | `.exe` / `.msi` | Built-in 1-click downloads in Settings (`whisper.cpp` CPU/CUDA + `sherpa-onnx`) |
-| **Linux** (x64) | `.AppImage` | `whisper-server` in `PATH` + built-in `sherpa-onnx` download |
+| **Linux** (x64) | `.AppImage` | Built-in `sherpa-onnx` (GigaAM v3) + optional `whisper-server` in `PATH` |
 
 <a name="macos"></a>
 ### macOS (Apple Silicon)
-1. Install `whisper.cpp` with Metal acceleration (optional if using GigaAM v3):
+1. *(Optional — skip this step if using built-in 1-click GigaAM v3)* Install `whisper.cpp` with Metal acceleration:
    ```bash
    brew install whisper-cpp
    ```
@@ -77,14 +79,14 @@ Download the installer for your OS from [Releases](https://github.com/perlyer/Vo
 
 <a name="windows"></a>
 ### Windows
-1. Run the installer from [Releases](https://github.com/perlyer/Voxi/releases) (if SmartScreen appears for an unsigned build, click **More info → Run anyway**).
+1. Run the installer from [Releases](https://github.com/perlyer/voxi/releases/latest) (if SmartScreen appears for an unsigned build, click **More info → Run anyway**).
 2. Open **Settings** in Voxi, download `whisper.cpp` (**CPU** or **NVIDIA CUDA**) or `sherpa-onnx`, and pick a speech model.
    *(Requires [VC++ Redistributable 2015–2022 x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) and a CPU with AVX.)*
 
 <a name="linux"></a>
 ### Linux
-1. Install `whisper-server` from `whisper.cpp` into `PATH` (or download `sherpa-onnx` directly in Settings).
-2. Run the `.AppImage` from [Releases](https://github.com/perlyer/Voxi/releases). Voxi captures your default microphone and PipeWire/PulseAudio default sink `.monitor`.
+1. Run the `.AppImage` from [Releases](https://github.com/perlyer/voxi/releases/latest) and download `sherpa-onnx` (GigaAM v3) directly in **Settings**, or install `whisper-server` from `whisper.cpp` into `PATH`.
+2. Voxi captures your default microphone and PipeWire/PulseAudio default sink `.monitor`.
 
 ## Speech Models
 
@@ -99,6 +101,17 @@ Download the installer for your OS from [Releases](https://github.com/perlyer/Vo
 | **GigaAM v3 E2E CTC** | `sherpa-onnx` | ~220 MB | Fast Russian speech + punctuation on CPU |
 
 All downloadable Whisper/GigaAM assets are verified against pinned **SHA-256** checksums.
+
+## FAQ
+
+- **Does Voxi join my Zoom, Meet, or Teams call as a bot?**  
+  No. Voxi captures local microphone and system audio at the OS level (`ScreenCaptureKit`, `WASAPI loopback`, `PipeWire`), so it works silently with any meeting app, Discord, Telegram, or browser tab without notifying or joining calls.
+- **Can Voxi run 100% offline without cloud API keys?**  
+  Yes. Transcription (`whisper.cpp` and `GigaAM v3`), full-text search (SQLite FTS5), and AI summaries (built-in `llama-server`, Ollama, or LM Studio) all run locally on your machine.
+- **How does Obsidian export work?**  
+  Voxi exports structured Markdown notes with summaries, action items, speaker transcripts, `[MM:SS]` timestamps, and entity links directly into your Obsidian vault.
+- **Why do macOS or Windows show a security prompt on first launch?**  
+  Open-source releases use ad-hoc signing instead of paid Apple Developer ID / EV certificates. Every release includes `.sha256` checksums for verification.
 
 ## Development
 

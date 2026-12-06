@@ -1,25 +1,27 @@
 <p align="center">
-  <a href="https://github.com/perlyer/Voxi">
+  <a href="https://github.com/perlyer/voxi">
     <img src="./.github/readme/logo.png" width="80" height="80" alt="Логотип Voxi" />
   </a>
 </p>
 
 <h1 align="center">Voxi</h1>
 
-<p align="center">Приватный локальный рекордер созвонов, распознавание речи и рабочая память встреч.</p>
+<p align="center">Приватный локальный рекордер созвонов, офлайн-транскрибация (Whisper / GigaAM v3) и рабочая память встреч.</p>
 
 <p align="center">
-  <a href="https://github.com/perlyer/Voxi/releases"><strong>Скачать</strong></a> ·
+  <a href="https://github.com/perlyer/voxi/releases/latest"><strong>Скачать</strong></a> ·
   <a href="#macos">macOS</a> ·
   <a href="#windows">Windows</a> ·
   <a href="#linux">Linux</a> ·
+  <a href="#частые-вопросы">FAQ</a> ·
+  <a href="https://perlyer.github.io/voxi/">Сайт</a> ·
   <a href="README.md">English</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/perlyer/Voxi/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/perlyer/Voxi/ci.yml?branch=main&style=flat-square&label=CI&color=2ea44f"></a>
-  <a href="https://github.com/perlyer/Voxi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/perlyer/Voxi?style=flat-square&label=Release&color=3b82f6"></a>
-  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/perlyer/Voxi?style=flat-square&label=License&color=64748b"></a>
+  <a href="https://github.com/perlyer/voxi/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/perlyer/voxi/ci.yml?branch=main&style=flat-square&label=CI&color=2ea44f"></a>
+  <a href="https://github.com/perlyer/voxi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/perlyer/voxi?style=flat-square&label=Release&color=3b82f6"></a>
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/perlyer/voxi?style=flat-square&label=License&color=64748b"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-ff6b00?style=flat-square">
 </p>
 
@@ -27,7 +29,7 @@
   <img src="./.github/readme/hero.png" width="100%" alt="Интерфейс Voxi с цветной волной спикеров, фильтрами и локальной расшифровкой" />
 </p>
 
-**Voxi** записывает ваш микрофон и системный звук в две раздельные FLAC-дорожки (`You` / `Other`) и расшифровывает речь **100% локально** через `whisper.cpp` или Сбер **GigaAM v3** (`sherpa-onnx`). Аудио, транскрипты, поиск FTS5, ИИ-разборы и граф разговоров хранятся локально на вашем компьютере без обязательного облака и телеметрии.
+**Voxi** без ботов и виртуальных кабелей записывает созвоны в Zoom, Google Meet, Microsoft Teams, Discord и Telegram в две FLAC-дорожки (`You` / `Other`) и расшифровывает речь **100% локально** через `whisper.cpp` или Сбер **GigaAM v3** (`sherpa-onnx`). Аудио, транскрипты, поиск FTS5, саммари через локальную LLM, экспорт в **Obsidian** и граф знаний хранятся только на вашем компьютере.
 
 ## Что внутри (v0.2.0)
 
@@ -54,17 +56,17 @@
 
 ## Установка
 
-Скачайте сборку для вашей ОС в разделе [Releases](https://github.com/perlyer/Voxi/releases):
+Скачайте сборку для вашей ОС в разделе [Releases](https://github.com/perlyer/voxi/releases/latest) (**если использовать встроенный Сбер GigaAM v3 (`sherpa-onnx`), ничего ставить в терминале не нужно — движок и модель скачиваются в 1 клик прямо в Настройках**):
 
 | ОС | Пакет | Движки распознавания |
 |---|---|---|
-| **macOS** (Apple Silicon) | `.dmg` | `brew install whisper-cpp` (Metal) + встроенная загрузка `sherpa-onnx` |
+| **macOS** (Apple Silicon) | `.dmg` | Встроенная загрузка `sherpa-onnx` (GigaAM v3) + опционально `brew install whisper-cpp` |
 | **Windows** (x64) | `.exe` / `.msi` | Загрузка в 1 клик в Настройках (`whisper.cpp` CPU/CUDA + `sherpa-onnx`) |
-| **Linux** (x64) | `.AppImage` | `whisper-server` в `PATH` + встроенная загрузка `sherpa-onnx` |
+| **Linux** (x64) | `.AppImage` | Встроенная загрузка `sherpa-onnx` (GigaAM v3) + опционально `whisper-server` в `PATH` |
 
 <a name="macos"></a>
 ### macOS (Apple Silicon)
-1. Установите `whisper.cpp` с поддержкой Metal (опционально, если используете GigaAM v3):
+1. *(Опционально — пропустите, если используете встроенный GigaAM v3)* Установите `whisper.cpp` с поддержкой Metal:
    ```bash
    brew install whisper-cpp
    ```
@@ -77,14 +79,13 @@
 
 <a name="windows"></a>
 ### Windows
-1. Запустите установщик из [Releases](https://github.com/perlyer/Voxi/releases) (при появлении SmartScreen нажмите **Подробнее → Выполнить в любом случае**).
+1. Запустите установщик из [Releases](https://github.com/perlyer/voxi/releases/latest) (при появлении SmartScreen нажмите **Подробнее → Выполнить в любом случае**).
 2. Откройте **Настройки** в Voxi, скачайте движок `whisper.cpp` (**CPU** или **NVIDIA CUDA**) либо `sherpa-onnx` и выберите модель.
    *(Требуются [VC++ Redistributable 2015–2022 x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) и процессор с AVX.)*
 
 <a name="linux"></a>
 ### Linux
-1. Установите `whisper-server` из `whisper.cpp` в `PATH` (или загрузите `sherpa-onnx` прямо в Настройках).
-2. Запустите `.AppImage` из [Releases](https://github.com/perlyer/Voxi/releases).
+1. Запустите `.AppImage` из [Releases](https://github.com/perlyer/voxi/releases/latest) и загрузите `sherpa-onnx` (GigaAM v3) прямо в **Настройках** (либо поставьте `whisper-server` из `whisper.cpp` в `PATH`).
 
 ## Модели распознавания
 
@@ -99,6 +100,17 @@
 | **GigaAM v3 E2E CTC** | `sherpa-onnx` | ~220 МБ | Быстрая RU-модель с пунктуацией на CPU |
 
 Все загружаемые модели и движки распознавания проверяются по эталонным **SHA-256** хешам.
+
+## Частые вопросы
+
+- **Voxi подключается в созвон как бот?**  
+  Нет. Приложение перехватывает микрофон и системный звук на уровне ОС (`ScreenCaptureKit`, `WASAPI loopback`, `PipeWire`), поэтому работает незаметно с Zoom, Google Meet, Microsoft Teams, Discord, Telegram и любым браузером.
+- **Можно ли работать полностью офлайн без облачных ключей?**  
+  Да. Распознавание речи (`whisper.cpp`, `GigaAM v3`), поиск (SQLite FTS5) и ИИ-саммари (встроенный `llama-server`, Ollama или LM Studio) работают локально.
+- **Как устроен экспорт в Obsidian?**  
+  Voxi выгружает структурированные Markdown-заметки с итогами встречи, задачами, таймкодами `[MM:SS]` и связями между людьми/проектами прямо в ваш Obsidian vault.
+- **Почему macOS или Windows ругаются при первом запуске?**  
+  Open-source сборки подписаны ad-hoc без платных сертификатов Apple Developer ID / EV. Для проверки целостности к каждому файлу приложены `.sha256` хеши.
 
 ## Разработка
 
