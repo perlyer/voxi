@@ -2342,4 +2342,140 @@ describe("App", () => {
       );
     });
   });
+
+  it("localizes AI_NO_JSON_OBJECT error toast and lets user dismiss it", async () => {
+    mocks.getState.mockResolvedValue(
+      makeView({
+        stage: "result_ready",
+        selected_conversation_id: "c-no-json",
+        recordings: [
+          {
+            conversation_id: "c-no-json",
+            created_at_ms: 1_710_000_000_000,
+            duration_ms: 12_000,
+            status: "completed",
+            title: "Звонок",
+            storage_bytes: 2048,
+            has_transcript: true,
+            has_analysis: false,
+            error_message: null,
+          },
+        ],
+        turns: [
+          {
+            start_ms: 0,
+            end_ms: 2000,
+            speaker: "You",
+            track: "microphone",
+            text: "Привет",
+          },
+        ],
+        settings: {
+          ...makeView().settings,
+          ai: {
+            provider: "cloud",
+            base_url: "https://api.deepseek.com/v1",
+            model: "deepseek-flash",
+            api_key: "sk-test",
+            auto_analyze: false,
+            analysis_preset: "auto",
+            managed_gguf_path: null,
+          },
+        },
+      }),
+    );
+    mocks.analyzeRecording.mockRejectedValue(new Error("AI_NO_JSON_OBJECT"));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Разобрать с ИИ" }));
+
+    expect(
+      await screen.findByText(/Модель ИИ вернула ответ в некорректном формате вместо JSON/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Закрыть уведомление" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Модель ИИ вернула ответ в некорректном формате вместо JSON/i),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("renders stacked AI empty controls and analysis loader progress for analyzing calls", async () => {
+    const emptyState = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c-load",
+      recordings: [
+        {
+          conversation_id: "c-load",
+          created_at_ms: 1_710_000_000_000,
+          duration_ms: 45_000,
+          status: "completed",
+          title: "Планёрка",
+          storage_bytes: 4096,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      turns: [
+        {
+          start_ms: 0,
+          end_ms: 2000,
+          speaker: "You",
+          track: "microphone",
+          text: "Обсудили план",
+        },
+      ],
+      settings: {
+        ...makeView().settings,
+        ai: {
+          provider: "cloud",
+          base_url: "https://api.deepseek.com/v1",
+          model: "deepseek-flash",
+          api_key: "sk-test",
+          auto_analyze: false,
+          analysis_preset: "auto",
+          managed_gguf_path: null,
+        },
+      },
+    });
+
+    mocks.getState.mockResolvedValue(emptyState);
+    const first = render(<App />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/i }));
+
+    const analyzeBtn = await screen.findByRole("button", { name: "Разобрать сейчас" });
+    const selectsGroup = document.querySelector(".analysis-empty__selects");
+    const ctaGroup = document.querySelector(".analysis-empty__cta");
+    expect(selectsGroup).toBeInTheDocument();
+    expect(ctaGroup).toBeInTheDocument();
+    expect(ctaGroup).toContainElement(analyzeBtn);
+    expect(
+      selectsGroup!.compareDocumentPosition(ctaGroup!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    first.unmount();
+
+    mocks.getState.mockResolvedValue({
+      ...emptyState,
+      analyzing_conversation_id: "c-load",
+      analysis_stage: "2/5",
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/i }));
+
+    expect(document.querySelector(".analysis-loader")).toBeInTheDocument();
+    expect(await screen.findByText("Обработка фрагмента 2/5…")).toBeInTheDocument();
+    expect(screen.getByText("deepseek-flash")).toBeInTheDocument();
+    const progress = screen.getByRole("progressbar");
+    expect(progress).toHaveAttribute("aria-valuenow", "44");
+    expect(
+      screen.getByRole("button", { name: "Остановить разбор" }),
+    ).toBeInTheDocument();
+  });
 });

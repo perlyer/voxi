@@ -753,74 +753,133 @@ export function TranscriptView({
       <div className="transcript-panel">
         {activeTab === "analysis" ? (
           analyzing ? (
-            <div className="analysis-empty">
-              <p className="analysis-empty__title">{s.analyzingTitle}</p>
-              <p className="analysis-empty__copy">{s.analyzingCopy}</p>
-              {analysisStage && (
-                <p className="analysis-empty__stage" role="status">
-                  {s.analysisStagePart(analysisStage)}
-                </p>
-              )}
-              <div className="processing-progress analysis-progress">
-                <div className="processing-progress__fill processing-progress__fill--indeterminate" />
-              </div>
-              {onCancelAnalyze && (
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--compact"
-                  onClick={onCancelAnalyze}
-                >
-                  {s.cancelAnalyzeBtn}
-                </button>
-              )}
-            </div>
+            (() => {
+              let progressPercent: number | null = null;
+              if (analysisStage === "merge") {
+                progressPercent = 94;
+              } else if (analysisStage) {
+                const match = /^(\d+)\s*\/\s*(\d+)$/.exec(analysisStage.trim());
+                if (match) {
+                  const done = Number(match[1]);
+                  const total = Math.max(1, Number(match[2]));
+                  const ratio = Math.max(0, Math.min(1, done / total));
+                  progressPercent = Math.round(14 + ratio * 74);
+                }
+              }
+              return (
+                <div className="analysis-empty analysis-loader">
+                  <div className="analysis-loader__orb" aria-hidden="true">
+                    <span className="analysis-loader__ring" />
+                    <span className="analysis-loader__core">
+                      <IconSparkles />
+                    </span>
+                  </div>
+                  <p className="analysis-empty__title">{s.analyzingTitle}</p>
+                  {(aiModel || analysisStage) && (
+                    <div className="analysis-loader__meta">
+                      {aiModel && (
+                        <span className="analysis-loader__pill">{aiModel}</span>
+                      )}
+                      {analysisStage && (
+                        <span
+                          className="analysis-loader__pill is-stage"
+                          role="status"
+                        >
+                          {s.analysisStagePart(analysisStage)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <div
+                    className="processing-progress analysis-progress"
+                    role="progressbar"
+                    aria-label={s.analyzingTitle}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progressPercent ?? undefined}
+                  >
+                    <div
+                      className={`processing-progress__fill analysis-loader__fill${
+                        progressPercent === null
+                          ? " processing-progress__fill--indeterminate"
+                          : ""
+                      }`}
+                      style={
+                        progressPercent !== null
+                          ? { width: `${progressPercent}%` }
+                          : undefined
+                      }
+                    />
+                  </div>
+                  <div className="analysis-loader__skeleton" aria-hidden="true">
+                    <span className="analysis-loader__bar" />
+                    <span className="analysis-loader__bar is-mid" />
+                    <span className="analysis-loader__bar is-short" />
+                  </div>
+                  <p className="analysis-empty__copy">{s.analyzingCopy}</p>
+                  {onCancelAnalyze && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--compact"
+                      onClick={onCancelAnalyze}
+                    >
+                      {s.cancelAnalyzeBtn}
+                    </button>
+                  )}
+                </div>
+              );
+            })()
           ) : analysis === null ? (
             <div className="analysis-empty">
               <p className="analysis-empty__copy">{s.analysisEmptyCopy}</p>
-              <div className="analysis-preset-row">
-                {aiConfigured && aiModel && aiModelChoices && aiModelChoices.length > 0 && onChangeAiModel && (
-                  <div className="analysis-model-select">
-                    <SelectMenu
-                      ariaLabel={s.aiModelLabel}
-                      searchable={aiModelChoices.length > 6}
-                      value={aiModel}
-                      options={aiModelChoices.map((id) => ({
-                        value: id,
-                        label: id,
-                      }))}
-                      onChange={onChangeAiModel}
-                    />
-                  </div>
-                )}
+              <div className="analysis-empty__controls">
                 {aiConfigured && (
-                  <div className="analysis-preset-select">
-                    <SelectMenu
-                      ariaLabel={s.analysisPresetLabel}
-                      value={analysisPreset}
-                      options={ANALYSIS_PRESET_ORDER.map((preset) => ({
-                        value: preset,
-                        label: s.analysisPresets[preset],
-                      }))}
-                      onChange={(val) => {
-                        const next = val as AnalysisPreset;
-                        setAnalysisPreset(next);
-                        onChangeDefaultPreset?.(next);
-                      }}
-                    />
+                  <div className="analysis-empty__selects">
+                    {aiModel && aiModelChoices && aiModelChoices.length > 0 && onChangeAiModel && (
+                      <div className="analysis-model-select">
+                        <SelectMenu
+                          ariaLabel={s.aiModelLabel}
+                          searchable={aiModelChoices.length > 6}
+                          value={aiModel}
+                          options={aiModelChoices.map((id) => ({
+                            value: id,
+                            label: id,
+                          }))}
+                          onChange={onChangeAiModel}
+                        />
+                      </div>
+                    )}
+                    <div className="analysis-preset-select">
+                      <SelectMenu
+                        ariaLabel={s.analysisPresetLabel}
+                        value={analysisPreset}
+                        options={ANALYSIS_PRESET_ORDER.map((preset) => ({
+                          value: preset,
+                          label: s.analysisPresets[preset],
+                        }))}
+                        onChange={(val) => {
+                          const next = val as AnalysisPreset;
+                          setAnalysisPreset(next);
+                          onChangeDefaultPreset?.(next);
+                        }}
+                      />
+                    </div>
                   </div>
                 )}
-                <button
-                  type="button"
-                  className="btn btn--primary"
-                  disabled={turns.length === 0}
-                  onClick={
-                    aiConfigured
-                      ? () => onAnalyze(analysisPreset)
-                      : () => onOpenSettings("ai")
-                  }
-                >
-                  {aiConfigured ? s.analysisEmptyAction : s.analysisSetupAction}
-                </button>
+                <div className="analysis-empty__cta">
+                  <button
+                    type="button"
+                    className="btn btn--primary"
+                    disabled={turns.length === 0}
+                    onClick={
+                      aiConfigured
+                        ? () => onAnalyze(analysisPreset)
+                        : () => onOpenSettings("ai")
+                    }
+                  >
+                    {aiConfigured ? s.analysisEmptyAction : s.analysisSetupAction}
+                  </button>
+                </div>
               </div>
             </div>
           ) : (

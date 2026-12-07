@@ -35,6 +35,14 @@ export function localizeBackendError(raw: string, langCode?: string | null): str
       ? "The AI model returned an empty response. Try running again or switching the model in Settings."
       : "Модель ИИ вернула пустой ответ. Попробуйте запустить разбор ещё раз или выберите другую модель в Настройках.";
   }
+  if (
+    trimmed === "AI_NO_JSON_OBJECT" ||
+    trimmed === "AI response did not contain a JSON object"
+  ) {
+    return isEn
+      ? "The AI model returned an invalid summary format instead of JSON. Try running again or switching to another model."
+      : "Модель ИИ вернула ответ в некорректном формате вместо JSON. Попробуйте повторить разбор или выбрать другую модель.";
+  }
   if (trimmed === "AI analysis is disabled in Settings") {
     return isEn
       ? "AI analysis is disabled. Enable Local or Cloud AI in Settings."

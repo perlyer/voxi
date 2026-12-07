@@ -1,8 +1,11 @@
 use std::{
     collections::{BTreeMap, HashSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::blocking::Client;
@@ -20,6 +23,33 @@ const SINGLE_PASS_MAX_CHARS: usize = 12_000;
 const CHUNK_MAX_CHARS: usize = 10_000;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(180);
+const AI_LOG_MAX_BYTES: u64 = 256 * 1024;
+
+fn append_ai_log(log_path: Option<&Path>, entry: &str) {
+    let Some(path) = log_path else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= AI_LOG_MAX_BYTES {
+            if let Ok(existing) = fs::read_to_string(path) {
+                let tail: Vec<&str> = existing.lines().rev().take(120).collect();
+                let kept: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+                let _ = fs::write(path, format!("{kept}\n"));
+            }
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let sanitized = entry.replace(['\r', '\n'], " ");
+        let _ = writeln!(file, "[{secs}] {sanitized}");
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -510,6 +540,7 @@ pub fn analyze_transcript(
         memory,
         None,
         None,
+        None,
     )
 }
 
@@ -524,6 +555,7 @@ pub fn analyze_transcript_with_controls(
     memory: &AiMemoryContext,
     cancel: Option<&AtomicBool>,
     on_stage: Option<&dyn Fn(String)>,
+    log_path: Option<&Path>,
 ) -> Result<AnalysisOutput, String> {
     if settings.provider == AiProvider::Disabled {
         return Err("AI analysis is disabled in Settings".to_owned());
@@ -607,6 +639,7 @@ Rules for related_conversations: include an id from Related previous calls ONLY 
             &messages,
             true,
             cancel,
+            log_path,
         )?
     } else {
         let chunks = chunk_transcript_lines(&lines, CHUNK_MAX_CHARS);
@@ -634,6 +667,7 @@ Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names o
                 &messages,
                 false,
                 cancel,
+                log_path,
             )?;
             let cleaned_note = strip_think_and_fences(&note);
             let source_note = if cleaned_note.is_empty() {
@@ -664,10 +698,73 @@ Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names o
             &messages,
             true,
             cancel,
+            log_path,
         )?
     };
 
-    parse_analysis_payload(&raw_json, conversation_id, generated_at_ms, model)
+    match parse_analysis_payload(&raw_json, conversation_id, generated_at_ms, model) {
+        Ok(parsed) => Ok(parsed),
+        Err(first_err) => {
+            let preview: String = raw_json.chars().take(280).collect();
+            append_ai_log(
+                log_path,
+                &format!(
+                    "parse_error model={model} err={first_err} raw_len={} preview={preview:?}",
+                    raw_json.chars().count()
+                ),
+            );
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("AI_ANALYSIS_CANCELED".to_owned());
+            }
+            if let Some(cb) = on_stage {
+                cb("merge".to_owned());
+            }
+            let reformat_system = format!(
+                "Convert the meeting analysis below into a single valid JSON object matching this exact schema (no markdown fences, no commentary, start with {{ and end with }}):\n\
+{{\"title\":\"short call title (3-7 words)\",\"summary\":\"2-4 concise sentences\",\
+\"key_points\":[{{\"timestamp\":\"MM:SS\",\"label\":\"short topic\",\"detail\":\"1 sentence\"}}],\
+\"action_items\":[{{\"owner\":\"You or Other or null\",\"task\":\"clear next step\"}}],\
+\"entities\":[{{\"kind\":\"project|person|company|topic\",\"name\":\"entity name\"}}],\
+\"related_conversations\":[]}}\nUse {fallback_lang} if the language is unclear."
+            );
+            let clipped: String = raw_json.chars().take(6_000).collect();
+            let retry_messages = [json!({ "role": "user", "content": clipped })];
+            if let Ok(reformatted) = chat_completion_messages(
+                &client,
+                &base_url,
+                api_key,
+                model,
+                &reformat_system,
+                &retry_messages,
+                true,
+                cancel,
+                log_path,
+            ) {
+                if let Ok(parsed_retry) =
+                    parse_analysis_payload(&reformatted, conversation_id, generated_at_ms, model)
+                {
+                    return Ok(parsed_retry);
+                }
+                let retry_preview: String = reformatted.chars().take(280).collect();
+                append_ai_log(
+                    log_path,
+                    &format!("reformat_parse_error model={model} preview={retry_preview:?}"),
+                );
+            }
+
+            if let Some(salvaged) = salvage_prose_analysis(
+                &raw_json,
+                conversation_id,
+                generated_at_ms,
+                model,
+                existing_title,
+            ) {
+                append_ai_log(log_path, &format!("salvaged_prose model={model}"));
+                return Ok(salvaged);
+            }
+            Err("AI_NO_JSON_OBJECT".to_owned())
+        }
+    }
 }
 
 fn send_with_transient_retries<F>(
@@ -714,6 +811,7 @@ fn chat_completion_messages(
     messages: &[Value],
     json_mode: bool,
     cancel: Option<&AtomicBool>,
+    log_path: Option<&Path>,
 ) -> Result<String, String> {
     let base_max_tokens = if json_mode { 4096_u32 } else { 1500_u32 };
     let local_endpoint = is_local_url(base_url);
@@ -747,6 +845,10 @@ fn chat_completion_messages(
         )?;
         if !status.is_success() {
             let preview: String = body_text.chars().take(240).collect();
+            append_ai_log(
+                log_path,
+                &format!("anthropic_http model={model} status={status} preview={preview:?}"),
+            );
             return Err(format!(
                 "AI server error (HTTP {status}): {}",
                 preview.trim()
@@ -843,6 +945,10 @@ fn chat_completion_messages(
 
         if !status.is_success() {
             let preview: String = body_text.chars().take(240).collect();
+            append_ai_log(
+                log_path,
+                &format!("openai_http model={model} json_mode={json_mode} status={status} preview={preview:?}"),
+            );
             return Err(format!(
                 "AI server error (HTTP {status}): {}",
                 preview.trim()
@@ -875,10 +981,6 @@ fn chat_completion_messages(
         Ok(None)
     };
 
-    if let Some(text) = extract_choice(&parsed)? {
-        return Ok(text);
-    }
-
     let finish_reason = parsed
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
@@ -889,10 +991,33 @@ fn chat_completion_messages(
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
 
-    // If reasoning/length exhausted the output budget, retry once with a larger budget and thinking disabled.
-    if (finish_reason == "length" || has_reasoning)
+    let first_text = extract_choice(&parsed)?;
+    let needs_length_retry = match (&first_text, json_mode, finish_reason) {
+        (Some(text), true, "length") => {
+            let cleaned = strip_think_and_fences(text);
+            extract_and_parse_json_object(&cleaned).is_none()
+        }
+        (Some(_), _, _) => false,
+        (None, _, _) => finish_reason == "length" || has_reasoning,
+    };
+
+    if let Some(text) = &first_text {
+        if !needs_length_retry {
+            return Ok(text.clone());
+        }
+    }
+
+    // If reasoning/length exhausted the output budget or truncated JSON, retry once with a larger budget.
+    if (needs_length_retry || finish_reason == "length" || has_reasoning)
         && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
     {
+        append_ai_log(
+            log_path,
+            &format!(
+                "retry_budget model={model} json_mode={json_mode} finish_reason={finish_reason} has_reasoning={has_reasoning} first_len={}",
+                first_text.as_deref().map_or(0, str::len)
+            ),
+        );
         let retry_budget = base_max_tokens.saturating_mul(2).min(8192);
         parsed = execute_compatible(true, retry_budget)?;
         if let Some(text) = extract_choice(&parsed)? {
@@ -900,7 +1025,16 @@ fn chat_completion_messages(
         }
     }
 
-    Err(diagnose_empty_openai_response(&parsed))
+    if let Some(text) = first_text {
+        return Ok(text);
+    }
+
+    let diag = diagnose_empty_openai_response(&parsed);
+    append_ai_log(
+        log_path,
+        &format!("empty_choice model={model} json_mode={json_mode} diag={diag}"),
+    );
+    Err(diag)
 }
 
 fn diagnose_empty_openai_response(parsed: &Value) -> String {
@@ -1004,17 +1138,133 @@ fn strip_think_and_fences(raw: &str) -> String {
     strip_tag_block(&mut text, "<think>", "</think>");
     strip_tag_block(&mut text, "<thought>", "</thought>");
     let trimmed = text.trim();
-    if let Some(fence_start) = trimmed.find("```") {
-        let after_fence = &trimmed[fence_start + 3..];
-        if let Some(nl) = after_fence.find('\n') {
-            let body = &after_fence[nl + 1..];
-            if let Some(fence_end) = body.find("```") {
-                return body[..fence_end].trim().to_owned();
+
+    let mut search_from = 0_usize;
+    let mut first_block: Option<&str> = None;
+    while let Some(rel_start) = trimmed[search_from..].find("```") {
+        let after_fence = &trimmed[search_from + rel_start + 3..];
+        let Some(nl) = after_fence.find('\n') else {
+            break;
+        };
+        let lang = after_fence[..nl].trim().to_ascii_lowercase();
+        let body_start = &after_fence[nl + 1..];
+        let (body, next_offset) = if let Some(rel_end) = body_start.find("```") {
+            let b = body_start[..rel_end].trim();
+            let consumed = search_from + rel_start + 3 + nl + 1 + rel_end + 3;
+            (b, consumed)
+        } else {
+            (body_start.trim(), trimmed.len())
+        };
+        if !body.is_empty() {
+            if lang == "json" || body.contains('{') {
+                return body.to_owned();
             }
-            return body.trim().to_owned();
+            if first_block.is_none() {
+                first_block = Some(body);
+            }
         }
+        if next_offset <= search_from || next_offset >= trimmed.len() {
+            break;
+        }
+        search_from = next_offset;
+    }
+
+    if let Some(block) = first_block {
+        return block.to_owned();
     }
     trimmed.to_owned()
+}
+
+fn repair_relaxed_json(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    for i in 0..len {
+        let ch = chars[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(ch);
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    escaped = true;
+                    out.push(ch);
+                }
+                '"' => {
+                    in_string = false;
+                    out.push(ch);
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push(' '),
+                c => out.push(c),
+            }
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < len && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < len && matches!(chars[j], '}' | ']') {
+                continue;
+            }
+        }
+        if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn close_truncated_json(input: &str) -> String {
+    let mut out = repair_relaxed_json(input);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in out.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' if stack.last().copied() == Some(ch) => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    if in_string {
+        if escaped {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    let trimmed = out.trim_end();
+    if trimmed.ends_with(',') {
+        out.truncate(trimmed.len() - 1);
+    } else if trimmed.ends_with(':') {
+        out.push_str("null");
+    }
+    while let Some(closing) = stack.pop() {
+        out.push(closing);
+    }
+    out
 }
 
 fn extract_outer_json_object(text: &str) -> Option<&str> {
@@ -1055,12 +1305,90 @@ fn extract_outer_json_object(text: &str) -> Option<&str> {
             if serde_json::from_str::<Value>(candidate).is_ok() {
                 return Some(candidate);
             }
+            let repaired = repair_relaxed_json(candidate);
+            if serde_json::from_str::<Value>(&repaired).is_ok() {
+                return Some(candidate);
+            }
             search_from = start + 1;
         } else {
             break;
         }
     }
     None
+}
+
+fn extract_and_parse_json_object(text: &str) -> Option<Value> {
+    if let Some(slice) = extract_outer_json_object(text) {
+        if let Ok(v) = serde_json::from_str::<Value>(slice) {
+            return Some(v);
+        }
+        let repaired = repair_relaxed_json(slice);
+        if let Ok(v) = serde_json::from_str::<Value>(&repaired) {
+            return Some(v);
+        }
+    }
+    if let Some(start) = text.find('{') {
+        let repaired = repair_relaxed_json(&text[start..]);
+        if let Ok(v) = serde_json::from_str::<Value>(&repaired) {
+            return Some(v);
+        }
+        let closed = close_truncated_json(&text[start..]);
+        if let Ok(v) = serde_json::from_str::<Value>(&closed) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn salvage_prose_analysis(
+    raw: &str,
+    conversation_id: ConversationId,
+    generated_at_ms: i64,
+    model: &str,
+    existing_title: Option<&str>,
+) -> Option<AnalysisOutput> {
+    let cleaned = strip_think_and_fences(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() < 40 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ai server error")
+        || lower.starts_with("ai request failed")
+        || lower.starts_with("invalid ai")
+    {
+        return None;
+    }
+    let first_heading = trimmed
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['#', '*', '-', ' ']).trim())
+        .find(|l| !l.is_empty() && l.chars().count() <= 80);
+    let title = existing_title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or(first_heading)
+        .map(|s| cap_text(s, 140))
+        .unwrap_or_else(|| "Voxi Call Summary".to_owned());
+    let summary = cap_text(trimmed, 1_500);
+    if summary.is_empty() {
+        return None;
+    }
+    Some(AnalysisOutput {
+        analysis: AnalysisV1 {
+            schema_version: 1,
+            conversation_id,
+            generated_at_ms,
+            model: model.to_owned(),
+            title,
+            summary,
+            key_points: Vec::new(),
+            action_items: Vec::new(),
+            entities: Vec::new(),
+        },
+        related_links: Vec::new(),
+    })
 }
 
 fn cap_text(raw: &str, max_chars: usize) -> String {
@@ -1123,10 +1451,8 @@ pub fn parse_analysis_payload(
     model: &str,
 ) -> Result<AnalysisOutput, String> {
     let cleaned = strip_think_and_fences(raw);
-    let json_slice = extract_outer_json_object(&cleaned)
+    let value = extract_and_parse_json_object(&cleaned)
         .ok_or_else(|| "AI response did not contain a JSON object".to_owned())?;
-    let value: Value = serde_json::from_str(json_slice)
-        .map_err(|e| format!("Could not parse AI analysis JSON: {e}"))?;
 
     let title = value
         .get("title")
@@ -1469,6 +1795,7 @@ pub fn answer_question(
         &messages,
         true,
         None,
+        None,
     )?;
 
     Ok(parse_ask_answer(&raw, contexts, model))
@@ -1476,8 +1803,7 @@ pub fn answer_question(
 
 pub fn parse_ask_answer(raw: &str, contexts: &[AskCallContext], model: &str) -> AskAnswer {
     let cleaned = strip_think_and_fences(raw);
-    let parsed_value = extract_outer_json_object(&cleaned)
-        .and_then(|json_slice| serde_json::from_str::<Value>(json_slice).ok());
+    let parsed_value = extract_and_parse_json_object(&cleaned);
 
     let Some(value) = parsed_value else {
         let fallback = if cleaned.is_empty() {
@@ -1815,5 +2141,52 @@ mod tests {
 
         let probes = probe_local_servers();
         assert_eq!(probes.len(), 4);
+    }
+
+    #[test]
+    fn repairs_relaxed_truncated_and_multi_fence_json_payloads() {
+        let conv_id = ConversationId::new();
+
+        // 1. Multiple code fences where first fence is plain text and second is JSON with raw newlines & trailing comma.
+        let multi_fence = r#"Вот разбор:
+```text
+черновик заметок
+```
+```json
+{
+  "title": "Архитектура QTrader",
+  "summary": "Первая строка
+вторая строка ответа.",
+  "key_points": [{"timestamp": "01:20", "label": "Деплой", "detail": "Обновили пайплайн",},],
+  "action_items": [],
+  "entities": [{"kind": "project", "name": "QTrader"},],
+}
+```"#;
+        let parsed = parse_analysis_payload(multi_fence, conv_id, 123, "deepseek-flash").unwrap();
+        assert_eq!(parsed.analysis.title, "Архитектура QTrader");
+        assert!(parsed
+            .analysis
+            .summary
+            .contains("Первая строка вторая строка"));
+        assert_eq!(parsed.analysis.key_points.len(), 1);
+        assert_eq!(parsed.analysis.entities[0].name, "QTrader");
+
+        // 2. Truncated JSON missing closing braces due to length cap.
+        let truncated = r#"{"title":"Синк","summary":"Обсудили стабильность релизов.","key_points":[{"timestamp":"00:30","label":"Трей","detail":"Починили таймер"#;
+        let parsed_trunc =
+            parse_analysis_payload(truncated, conv_id, 123, "deepseek-flash").unwrap();
+        assert_eq!(parsed_trunc.analysis.title, "Синк");
+        assert_eq!(parsed_trunc.analysis.key_points.len(), 1);
+
+        // 3. Prose salvage fallback when model ignores JSON formatting entirely.
+        let prose = "Созвон по выпуску Voxi 0.3.0. Обсудили автоподхват локальных моделей и стабилизацию длинных звонков.";
+        let salvaged =
+            salvage_prose_analysis(prose, conv_id, 123, "deepseek-flash", Some("Запись 14:16"))
+                .unwrap();
+        assert_eq!(salvaged.analysis.title, "Запись 14:16");
+        assert!(salvaged
+            .analysis
+            .summary
+            .contains("автоподхват локальных моделей"));
     }
 }

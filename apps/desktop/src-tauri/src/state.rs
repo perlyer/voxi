@@ -992,6 +992,7 @@ impl AppBackend {
                 *stage_this.analysis_stage.lock().unwrap() = Some(stage);
                 stage_this.emit_current();
             };
+            let ai_log_path = this.data_root.join("ai.log");
             let result = ai::analyze_transcript_with_controls(
                 conv_id,
                 now_unix_ms(),
@@ -1002,6 +1003,7 @@ impl AppBackend {
                 &memory,
                 Some(&this.analysis_cancel),
                 Some(&on_stage),
+                Some(&ai_log_path),
             );
 
             match result {
@@ -1131,6 +1133,7 @@ impl AppBackend {
                     let conn = this.db.lock().unwrap();
                     graph::build_memory_context(&conn, &conv_str, hint_title, &turns)
                 };
+                let ai_log_path = this.data_root.join("ai.log");
                 match ai::analyze_transcript_with_controls(
                     conv_id,
                     now_unix_ms(),
@@ -1141,6 +1144,7 @@ impl AppBackend {
                     &memory,
                     Some(&this.batch_cancel),
                     None,
+                    Some(&ai_log_path),
                 ) {
                     Ok(output) => {
                         if let Err(err) = this.apply_completed_analysis(&conv_str, &turns, output) {
@@ -1976,6 +1980,18 @@ impl AppBackend {
         );
         let installed = self.assets.installed_models();
         let rec_count = self.list_recordings().len();
+        let ai_log_tail: Vec<String> = fs::read_to_string(self.data_root.join("ai.log"))
+            .map(|text| {
+                let mut lines: Vec<String> = text
+                    .lines()
+                    .rev()
+                    .take(20)
+                    .map(platform::redact_home_paths)
+                    .collect();
+                lines.reverse();
+                lines
+            })
+            .unwrap_or_default();
         let raw = serde_json::json!({
             "app_version": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
@@ -1996,6 +2012,7 @@ impl AppBackend {
             "server_path": preflight.server_path.map(|p| platform::redact_home_paths(&p)),
             "preflight_issues": preflight.issues,
             "recordings_count": rec_count,
+            "ai_log_tail": ai_log_tail,
         });
         serde_json::to_string_pretty(&raw).unwrap_or_default()
     }
