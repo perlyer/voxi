@@ -1,12 +1,12 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::process::CommandExt;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Child;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::process::Stdio;
 use std::{
-    path::{Path, PathBuf},
-    process::Command,
+    path::Path,
+    process::{Command, Stdio},
     time::Duration,
 };
 
