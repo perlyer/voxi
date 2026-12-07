@@ -205,6 +205,10 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         self.before_seal = Some(hook);
     }
     pub async fn record(&mut self, request: RecordRequest) -> Result<(), RecorderError> {
+        if self.state == RecordingState::Interrupted {
+            *self.active.lock().unwrap() = None;
+            self.state = RecordingState::Idle;
+        }
         if self.state != RecordingState::Idle {
             return Err(RecorderError::AlreadyRecording);
         }
@@ -265,7 +269,8 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
             self.state = RecordingState::CaptureStopped;
         }
         if *self.fatal.lock().unwrap() {
-            self.state = RecordingState::Interrupted;
+            *self.active.lock().unwrap() = None;
+            self.state = RecordingState::Idle;
             return Err(RecorderError::Interrupted);
         }
         if let Some(error) = self.callback_error.lock().unwrap().take() {
@@ -340,6 +345,7 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         {
             return Err(RecorderError::Busy);
         }
+        *self.active.lock().unwrap() = None;
         self.state = RecordingState::Recovering;
         let recovered = match recover_all(&self.spool_root) {
             Ok(value) => value,

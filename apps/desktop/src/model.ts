@@ -29,6 +29,20 @@ export type ResultPathKind =
   | "system"
   | "folder";
 
+export interface AiProviderProfile {
+  base_url: string;
+  model: string;
+  api_key: string;
+  cached_models?: string[];
+}
+
+export interface LocalAiProbe {
+  id: string;
+  base_url: string;
+  available: boolean;
+  models: string[];
+}
+
 export interface AiSettings {
   provider: AiProvider;
   base_url: string;
@@ -37,6 +51,8 @@ export interface AiSettings {
   auto_analyze: boolean;
   analysis_preset?: AnalysisPreset;
   managed_gguf_path?: string | null;
+  profiles?: Record<string, AiProviderProfile>;
+  recent_models?: string[];
 }
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
@@ -47,6 +63,8 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   auto_analyze: false,
   analysis_preset: "auto",
   managed_gguf_path: null,
+  profiles: {},
+  recent_models: [],
 };
 
 export interface AiConnectionCheck {
@@ -290,6 +308,7 @@ export interface AppSettings {
   custom_sherpa_path: string | null;
   ui_language: string;
   global_shortcut_enabled?: boolean;
+  engine_models?: Partial<Record<AsrEngine, ModelId>>;
   ai: AiSettings;
 }
 
@@ -379,6 +398,7 @@ export interface DesktopViewState {
   audio_tracks: AudioTracksAvailability;
   related_recordings: RelatedRecordingSummary[];
   analyzing_conversation_id: string | null;
+  analysis_stage?: string | null;
   batch_progress?: BatchProgressView | null;
   llama?: LlamaStatusView;
   error_message: string | null;
@@ -502,9 +522,12 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
       asr_engine: candidate.settings.asr_engine ?? "whisper",
       custom_sherpa_path: candidate.settings.custom_sherpa_path ?? null,
       global_shortcut_enabled: candidate.settings.global_shortcut_enabled ?? true,
+      engine_models: candidate.settings.engine_models ?? {},
       ai: {
         ...DEFAULT_AI_SETTINGS,
         ...(candidate.settings.ai ?? {}),
+        profiles: candidate.settings.ai?.profiles ?? {},
+        recent_models: candidate.settings.ai?.recent_models ?? [],
       },
     },
     analysis: candidate.analysis ?? null,

@@ -83,6 +83,13 @@ struct RunningLlama {
     child: Child,
 }
 
+impl Drop for RunningLlama {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[derive(Default)]
 struct LlamaManagerState {
     running: Option<RunningLlama>,
@@ -92,6 +99,8 @@ struct LlamaManagerState {
 #[derive(Default)]
 pub struct LlamaServerManager {
     state: Mutex<LlamaManagerState>,
+    start_lock: Mutex<()>,
+    shutdown_flag: AtomicBool,
 }
 
 impl LlamaServerManager {
@@ -115,19 +124,37 @@ impl LlamaServerManager {
             return Err(format!("GGUF model not found at {}", model_path.display()));
         }
 
+        let _start_guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.shutdown_flag.store(false, Ordering::Release);
+
         {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.last_error = None;
             if let Some(active) = guard.running.as_mut() {
                 let alive = matches!(active.child.try_wait(), Ok(None));
                 if alive && active.model_path == model_path {
                     return Ok(active.base_url.clone());
                 }
-                let _ = active.child.kill();
-                let _ = active.child.wait();
                 guard.running = None;
             }
         }
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let log_path = model_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("llama-server.log"))
+            .unwrap_or_else(|| std::env::temp_dir().join("voxi-llama-server.log"));
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let stderr_cfg = File::create(&log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
 
         let port = pick_free_port().map_err(|e| format!("Failed to pick llama port: {e}"))?;
         let mut cmd = Command::new(server_path);
@@ -138,7 +165,7 @@ impl LlamaServerManager {
             .arg("-m")
             .arg(model_path)
             .arg("-c")
-            .arg("8192")
+            .arg("16384")
             .arg("--jinja")
             .arg("-ngl")
             .arg(if backend == BackendMode::Cpu {
@@ -148,7 +175,7 @@ impl LlamaServerManager {
             })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_cfg);
 
         #[cfg(windows)]
         {
@@ -161,28 +188,45 @@ impl LlamaServerManager {
             Ok(c) => c,
             Err(err) => {
                 let msg = format!("Failed to start llama-server: {err}");
-                self.state.lock().unwrap().last_error = Some(msg.clone());
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_error = Some(msg.clone());
                 return Err(msg);
             }
         };
 
         let health_url = format!("http://127.0.0.1:{port}/health");
         let base_url = format!("http://127.0.0.1:{port}/v1");
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .map_err(|e| e.to_string())?;
 
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         while Instant::now() < deadline {
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("llama-server startup canceled".to_owned());
+            }
             if let Ok(Some(exit)) = child.try_wait() {
-                let msg = format!("llama-server exited during startup ({exit})");
-                self.state.lock().unwrap().last_error = Some(msg.clone());
+                let tail = read_log_tail(&log_path);
+                let msg = if tail.is_empty() {
+                    format!("llama-server exited during startup ({exit})")
+                } else {
+                    format!("llama-server exited during startup ({exit}): {tail}")
+                };
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_error = Some(msg.clone());
                 return Err(msg);
             }
             if let Ok(resp) = client.get(&health_url).send() {
                 if resp.status().is_success() {
-                    let mut guard = self.state.lock().unwrap();
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.shutdown_flag.load(Ordering::Acquire) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("llama-server startup canceled".to_owned());
+                    }
                     guard.running = Some(RunningLlama {
                         model_path: model_path.to_path_buf(),
                         base_url: base_url.clone(),
@@ -197,17 +241,23 @@ impl LlamaServerManager {
 
         let _ = child.kill();
         let _ = child.wait();
-        let msg = "Timed out waiting for llama-server /health".to_owned();
-        self.state.lock().unwrap().last_error = Some(msg.clone());
+        let tail = read_log_tail(&log_path);
+        let msg = if tail.is_empty() {
+            "Timed out waiting for llama-server /health".to_owned()
+        } else {
+            format!("Timed out waiting for llama-server /health: {tail}")
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_error = Some(msg.clone());
         Err(msg)
     }
 
     pub fn stop(&self) {
-        let mut guard = self.state.lock().unwrap();
-        if let Some(mut active) = guard.running.take() {
-            let _ = active.child.kill();
-            let _ = active.child.wait();
-        }
+        self.shutdown_flag.store(true, Ordering::Release);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.running = None;
         guard.last_error = None;
     }
 
@@ -216,10 +266,23 @@ impl LlamaServerManager {
     }
 
     pub fn running_base_url(&self) -> Option<String> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.running.as_mut()?;
         match active.child.try_wait() {
             Ok(None) => Some(active.base_url.clone()),
+            _ => {
+                guard.running = None;
+                None
+            }
+        }
+    }
+
+    pub fn running_base_url_for(&self, expected_model: &Path) -> Option<String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.running.as_mut()?;
+        match active.child.try_wait() {
+            Ok(None) if active.model_path == expected_model => Some(active.base_url.clone()),
+            Ok(None) => None,
             _ => {
                 guard.running = None;
                 None
@@ -418,13 +481,15 @@ where
         ));
     }
 
-    let total_bytes = resp
-        .content_length()
-        .unwrap_or_else(|| entry.size_mb * 1024 * 1024);
+    let expected_len = resp.content_length();
+    let total_bytes = expected_len.unwrap_or_else(|| entry.size_mb * 1024 * 1024);
     let tmp_path = dir.join(format!("{}.tmp", entry.filename));
     let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     let mut received: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut header = [0u8; 4];
+    let mut header_len = 0usize;
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -432,28 +497,81 @@ where
             let _ = fs::remove_file(&tmp_path);
             return Err("Download canceled".to_owned());
         }
-        let n = resp.read(&mut buf).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("Download interrupted: {e}")
-        })?;
+        let n = match resp.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Download interrupted: {e}"));
+            }
+        };
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|e| {
+        if header_len < 4 {
+            let take = (4 - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        if let Err(e) = file.write_all(&buf[..n]) {
+            drop(file);
             let _ = fs::remove_file(&tmp_path);
-            e.to_string()
-        })?;
+            return Err(e.to_string());
+        }
         received = received.saturating_add(n as u64);
-        on_progress(received, total_bytes.max(received));
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            on_progress(received, total_bytes.max(received));
+            last_emit = Instant::now();
+        }
     }
 
-    file.flush().map_err(|e| e.to_string())?;
+    if let Some(expected) = expected_len {
+        if received != expected {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Incomplete GGUF download: received {received} of {expected} bytes"
+            ));
+        }
+    }
+    if header_len < 4 || &header != b"GGUF" {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Downloaded file is not a valid GGUF archive".to_owned());
+    }
+
+    let sync_res = file.sync_all();
     drop(file);
+    sync_res.map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        e.to_string()
+    })?;
+    on_progress(received, total_bytes.max(received));
     fs::rename(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         e.to_string()
     })?;
     Ok(final_path)
+}
+
+fn read_log_tail(path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .collect();
+    lines
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .take(220)
+        .collect()
 }
 
 fn is_valid_gguf(path: &Path) -> bool {

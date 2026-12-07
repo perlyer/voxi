@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 import "./styles.css";
 
+import { getDefaultMicrophone } from "./api";
 import { AppShell } from "./components/AppShell";
 import { AsciiOverlay } from "./components/AsciiEffects";
-import { AskView } from "./components/AskView";
+import { AskView, type AskChatEntry } from "./components/AskView";
 import { BrandMark } from "./components/BrandMark";
 import { FailureView } from "./components/FailureView";
 import { GraphView } from "./components/GraphView";
@@ -12,7 +13,13 @@ import { OnboardingView } from "./components/OnboardingView";
 import { ProcessingView } from "./components/ProcessingView";
 import { ReadyView } from "./components/ReadyView";
 import { RecordingView } from "./components/RecordingView";
-import { SettingsModal, type SettingsCategory } from "./components/SettingsModal";
+import {
+  aiProfileKey,
+  findAiPreset,
+  recordRecentModel,
+  SettingsModal,
+  type SettingsCategory,
+} from "./components/SettingsModal";
 import { Toast, ToastHost } from "./components/Toast";
 import { TranscriptView } from "./components/TranscriptView";
 import { getDemoPreset } from "./demo";
@@ -77,8 +84,14 @@ function Stage({
   desktop,
   activeView,
   askScope,
+  askMessages,
+  onAskMessagesChange,
+  graphRefreshKey,
+  defaultMicrophone,
   showOnboarding,
   pendingSeek,
+  onSeekConsumed,
+  transcriptSearchRef,
   onCompleteOnboarding,
   onStartFromOnboarding,
   onOpenOnboarding,
@@ -93,8 +106,16 @@ function Stage({
   desktop: ReturnType<typeof useDesktopState>;
   activeView: SidebarView;
   askScope: "all" | "current";
+  askMessages: AskChatEntry[];
+  onAskMessagesChange: (
+    updater: AskChatEntry[] | ((prev: AskChatEntry[]) => AskChatEntry[]),
+  ) => void;
+  graphRefreshKey: string;
+  defaultMicrophone: string | null;
   showOnboarding: boolean;
   pendingSeek: { conversationId: string; ms: number; seq: number } | null;
+  onSeekConsumed: () => void;
+  transcriptSearchRef: RefObject<HTMLInputElement>;
   onCompleteOnboarding: () => void;
   onStartFromOnboarding: () => void;
   onOpenOnboarding: () => void;
@@ -129,9 +150,12 @@ function Stage({
       <RecordingView
         recording={view.recording}
         transcriptionMode={view.settings.transcription_mode}
+        asrEngine={view.settings.asr_engine}
         pending={desktop.pending === "stop"}
         uiLanguage={view.settings.ui_language}
+        platform={view.engine.platform}
         onStop={desktop.stopRecording}
+        onOpenPermissionSettings={desktop.openPermissionSettings}
       />
     );
   }
@@ -140,6 +164,7 @@ function Stage({
     return (
       <ProcessingView
         processing={view.processing}
+        asrEngine={view.settings.asr_engine}
         uiLanguage={view.settings.ui_language}
       />
     );
@@ -151,6 +176,8 @@ function Stage({
         view={view}
         aiConfigured={view.settings.ai.provider !== "disabled"}
         initialScope={askScope}
+        messages={askMessages}
+        onMessagesChange={onAskMessagesChange}
         onOpenSettings={() => onOpenSettings("ai")}
         onUpdateSettings={desktop.updateSettings}
         onOpenCitation={onOpenCitation}
@@ -162,7 +189,7 @@ function Stage({
   if (activeView === "graph") {
     return (
       <GraphView
-        refreshKey={view.revision}
+        refreshKey={graphRefreshKey}
         uiLanguage={view.settings.ui_language}
         aiConfigured={view.settings.ai.provider !== "disabled"}
         analyzingConversationId={view.analyzing_conversation_id}
@@ -181,18 +208,10 @@ function Stage({
       <ReadyView
         view={view}
         pending={desktop.pending === "start"}
+        defaultMicrophone={defaultMicrophone}
         onStart={desktop.startRecording}
         onOpenSettings={() => onOpenSettings("speech")}
         onOpenOnboarding={onOpenOnboarding}
-      />
-    );
-  }
-
-  if (view.stage === "processing" && view.processing !== null) {
-    return (
-      <ProcessingView
-        processing={view.processing}
-        uiLanguage={view.settings.ui_language}
       />
     );
   }
@@ -204,6 +223,30 @@ function Stage({
     );
     const canTranscribe =
       view.engine.server_found && view.engine.active_model_installed;
+    const profileKey = aiProfileKey(
+      view.settings.ai.provider,
+      view.settings.ai.base_url,
+    );
+    const activePreset = findAiPreset(
+      view.settings.ai.provider,
+      view.settings.ai.base_url,
+    );
+    const cachedModels =
+      view.settings.ai.profiles?.[profileKey]?.cached_models ?? [];
+    const pool = new Set<string>([
+      ...cachedModels,
+      ...(activePreset?.recommendedModels ?? []),
+    ]);
+    const aiModelChoices = Array.from(
+      new Set([
+        ...(view.settings.ai.recent_models ?? []).filter(
+          (m) => pool.size === 0 || pool.has(m),
+        ),
+        ...cachedModels,
+        view.settings.ai.model,
+        ...(activePreset?.recommendedModels ?? []),
+      ].filter((m) => m.trim() !== "")),
+    );
 
     return (
       <TranscriptView
@@ -219,12 +262,13 @@ function Stage({
         recordingStatus={selectedRec?.status ?? null}
         canTranscribe={canTranscribe}
         aiConfigured={view.settings.ai.provider !== "disabled"}
+        aiModel={view.settings.ai.model}
+        aiModelChoices={aiModelChoices}
         defaultAnalysisPreset={view.settings.ai.analysis_preset ?? "auto"}
         analyzing={
-          (selectedId !== null &&
-            view.analyzing_conversation_id === selectedId) ||
-          desktop.pending === "analyze"
+          selectedId !== null && view.analyzing_conversation_id === selectedId
         }
+        analysisStage={view.analysis_stage}
         initialSeek={
           pendingSeek && pendingSeek.conversationId === selectedId
             ? { ms: pendingSeek.ms, seq: pendingSeek.seq }
@@ -234,6 +278,7 @@ function Stage({
         copyFlashKey={desktop.copyFlashKey}
         pathCopyFlashKey={desktop.pathCopyFlashKey}
         uiLanguage={view.settings.ui_language}
+        searchInputRef={transcriptSearchRef}
         onRenameRecording={(title) => {
           if (selectedId) desktop.renameRecording(selectedId, title);
         }}
@@ -243,10 +288,47 @@ function Stage({
         onAnalyze={(preset) => {
           if (selectedId) desktop.analyzeRecording(selectedId, preset);
         }}
+        onChangeAiModel={(model) => {
+          if (!model.trim() || model === view.settings.ai.model) return;
+          const nextProfiles = {
+            ...(view.settings.ai.profiles ?? {}),
+            [profileKey]: {
+              base_url: view.settings.ai.base_url,
+              model,
+              api_key: view.settings.ai.api_key,
+              cached_models: cachedModels,
+            },
+          };
+          void desktop.updateSettings({
+            ...view.settings,
+            ai: {
+              ...view.settings.ai,
+              model,
+              profiles: nextProfiles,
+              recent_models: recordRecentModel(
+                view.settings.ai.recent_models,
+                model,
+              ),
+            },
+          });
+        }}
+        onChangeDefaultPreset={(preset) => {
+          if (preset === (view.settings.ai.analysis_preset ?? "auto")) return;
+          void desktop.updateSettings({
+            ...view.settings,
+            ai: {
+              ...view.settings.ai,
+              analysis_preset: preset,
+            },
+          });
+        }}
+        onCancelAnalyze={desktop.cancelAnalysis}
+        onSeekConsumed={onSeekConsumed}
         onRenameSpeaker={(oldName, newName) => {
           if (selectedId) desktop.renameSpeaker(selectedId, oldName, newName);
         }}
         onCopyAnalysis={desktop.copyAnalysis}
+        onCopyFullNote={desktop.copyFullNote}
         onNotify={onNotify}
         onOpenSettings={onOpenSettings}
         onOpenRecording={onOpenRecording}
@@ -291,6 +373,30 @@ export function App() {
     seq: number;
   } | null>(null);
   const seekSeqRef = useRef(0);
+  const [askMessages, setAskMessages] = useState<AskChatEntry[]>([]);
+  const [defaultMicrophone, setDefaultMicrophone] = useState<string | null>(null);
+  const sidebarSearchRef = useRef<HTMLInputElement>(null);
+  const transcriptSearchRef = useRef<HTMLInputElement>(null);
+  const localToastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const refreshMic = () => {
+      void Promise.resolve(getDefaultMicrophone())
+        .then((name) => {
+          if (active) {
+            setDefaultMicrophone(typeof name === "string" && name.trim() ? name : null);
+          }
+        })
+        .catch(() => {});
+    };
+    refreshMic();
+    window.addEventListener("focus", refreshMic);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refreshMic);
+    };
+  }, []);
   const [localToast, setLocalToast] = useState<{
     message: string;
     isError: boolean;
@@ -305,6 +411,14 @@ export function App() {
   const [onboardingAutoChecked, setOnboardingAutoChecked] = useState(
     () => getDemoPreset() !== null,
   );
+
+  useEffect(() => {
+    return () => {
+      if (localToastTimerRef.current !== null) {
+        window.clearTimeout(localToastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (desktop.view === null) return;
@@ -322,6 +436,90 @@ export function App() {
       }
     }
   }, [desktop.view, onboardingAutoChecked]);
+
+  const shortcutCtxRef = useRef({
+    view: desktop.view,
+    activeView,
+    onboardingOpen,
+    settingsOpen: settingsCategory !== null,
+    copyTranscript: desktop.copyTranscript,
+  });
+  shortcutCtxRef.current = {
+    view: desktop.view,
+    activeView,
+    onboardingOpen,
+    settingsOpen: settingsCategory !== null,
+    copyTranscript: desktop.copyTranscript,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.altKey) return;
+      const ctx = shortcutCtxRef.current;
+      if (!ctx.view) return;
+
+      if (e.key === ",") {
+        e.preventDefault();
+        setSettingsCategory((cur) => (cur === null ? "speech" : null));
+        return;
+      }
+
+      if (
+        ctx.settingsOpen ||
+        ctx.onboardingOpen ||
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+      ) {
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (e.shiftKey && lower === "c") {
+        if (
+          ctx.activeView === "library" &&
+          ctx.view.stage === "result_ready" &&
+          ctx.view.turns.length > 0
+        ) {
+          e.preventDefault();
+          ctx.copyTranscript();
+        }
+        return;
+      }
+
+      if (!e.shiftKey && lower === "k") {
+        if (sidebarSearchRef.current) {
+          e.preventDefault();
+          sidebarSearchRef.current.focus();
+          sidebarSearchRef.current.select();
+        }
+        return;
+      }
+
+      if (!e.shiftKey && lower === "f") {
+        if (
+          ctx.activeView === "library" &&
+          ctx.view.stage === "result_ready" &&
+          transcriptSearchRef.current
+        ) {
+          e.preventDefault();
+          transcriptSearchRef.current.focus();
+          transcriptSearchRef.current.select();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const graphRefreshKey = useMemo(() => {
+    const recs = desktop.view?.recordings ?? [];
+    return recs
+      .map(
+        (r) =>
+          `${r.conversation_id}:${r.title}:${r.has_analysis ? 1 : 0}:${r.status}`,
+      )
+      .join("|");
+  }, [desktop.view?.recordings]);
 
   if (desktop.view === null) {
     const bootStrings = getStrings(readInitialUiLanguage());
@@ -357,11 +555,33 @@ export function App() {
     desktop.startRecording();
   };
 
+  const appStrings = getStrings(desktop.view.settings.ui_language);
+
   const notifyLocal = (message: string, isError = false) => {
+    if (localToastTimerRef.current !== null) {
+      window.clearTimeout(localToastTimerRef.current);
+    }
     setLocalToast({ message, isError });
-    window.setTimeout(() => {
+    localToastTimerRef.current = window.setTimeout(() => {
+      localToastTimerRef.current = null;
       setLocalToast((cur) => (cur?.message === message ? null : cur));
     }, 3_200);
+  };
+
+  const handleCopyTranscriptFor = async (conversationId: string) => {
+    if (desktop.view?.selected_conversation_id !== conversationId) {
+      const ok = await desktop.selectRecording(conversationId);
+      if (!ok) return;
+    }
+    desktop.copyTranscript();
+  };
+
+  const handleOpenFolderFor = async (conversationId: string) => {
+    if (desktop.view?.selected_conversation_id !== conversationId) {
+      const ok = await desktop.selectRecording(conversationId);
+      if (!ok) return;
+    }
+    desktop.openResultFolder();
   };
 
   const toast =
@@ -373,12 +593,19 @@ export function App() {
           <Toast tone="success" message={desktop.notice} />
         )}
         {desktop.actionError !== null && (
-          <Toast tone="error" message={desktop.actionError} />
+          <Toast
+            tone="error"
+            message={desktop.actionError}
+            closeLabel={appStrings.closeToast}
+            onClose={desktop.clearError}
+          />
         )}
         {localToast !== null && (
           <Toast
             tone={localToast.isError ? "error" : "success"}
             message={localToast.message}
+            closeLabel={appStrings.closeToast}
+            onClose={() => setLocalToast(null)}
           />
         )}
       </ToastHost>
@@ -433,13 +660,20 @@ export function App() {
         view={desktop.view}
         activeView={activeView}
         newRecordingPending={desktop.pending === "start"}
-        selectionLocked={desktop.view.stage === "recording"}
+        selectionLocked={
+          desktop.view.stage === "recording" ||
+          desktop.view.stage === "processing"
+        }
         hideSidebar={showOnboarding}
+        searchInputRef={sidebarSearchRef}
         onChangeView={selectSidebarView}
         onToggleAsk={toggleAskView}
         onSelectRecording={handleOpenRecording}
         onRenameRecording={desktop.renameRecording}
         onDeleteRecording={desktop.deleteRecording}
+        onAnalyzeRecording={(id) => desktop.analyzeRecording(id)}
+        onCopyTranscript={(id) => void handleCopyTranscriptFor(id)}
+        onOpenFolder={(id) => void handleOpenFolderFor(id)}
         onNewRecording={() => {
           lastNonAskViewRef.current = "library";
           setActiveView("library");
@@ -454,8 +688,14 @@ export function App() {
           desktop={desktop}
           activeView={activeView}
           askScope={askScope}
+          askMessages={askMessages}
+          onAskMessagesChange={setAskMessages}
+          graphRefreshKey={graphRefreshKey}
+          defaultMicrophone={defaultMicrophone}
           showOnboarding={showOnboarding}
           pendingSeek={pendingSeek}
+          onSeekConsumed={() => setPendingSeek(null)}
+          transcriptSearchRef={transcriptSearchRef}
           onCompleteOnboarding={completeOnboarding}
           onStartFromOnboarding={startFromOnboarding}
           onOpenOnboarding={() => setOnboardingOpen(true)}

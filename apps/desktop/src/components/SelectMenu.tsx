@@ -100,8 +100,9 @@ export function SelectMenu({
       return;
     }
     updatePosition();
+    let focusTimer = 0;
     if (searchable) {
-      window.setTimeout(() => searchInputRef.current?.focus(), 0);
+      focusTimer = window.setTimeout(() => searchInputRef.current?.focus(), 0);
     }
 
     const handleMouseDown = (event: MouseEvent) => {
@@ -115,6 +116,19 @@ export function SelectMenu({
       setOpen(false);
     };
 
+    window.addEventListener("mousedown", handleMouseDown);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      if (focusTimer) window.clearTimeout(focusTimer);
+      window.removeEventListener("mousedown", handleMouseDown);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, searchable]);
+
+  useEffect(() => {
+    if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
@@ -126,29 +140,33 @@ export function SelectMenu({
         const currentIndex = filteredOptions.findIndex((o) => o.value === value);
         const delta = event.key === "ArrowDown" ? 1 : -1;
         const nextIndex =
-          (currentIndex + delta + filteredOptions.length) %
-          filteredOptions.length;
+          currentIndex === -1
+            ? delta > 0
+              ? 0
+              : filteredOptions.length - 1
+            : (currentIndex + delta + filteredOptions.length) %
+              filteredOptions.length;
         const next = filteredOptions[nextIndex];
         if (next) {
           onChange(next.value);
         }
-      } else if (
-        event.key === "Enter" &&
-        document.activeElement !== searchInputRef.current
-      ) {
+      } else if (event.key === "Enter") {
+        if (
+          document.activeElement === searchInputRef.current &&
+          filteredOptions.length > 0 &&
+          !filteredOptions.some((o) => o.value === value)
+        ) {
+          event.preventDefault();
+          onChange(filteredOptions[0].value);
+        }
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
 
-    window.addEventListener("mousedown", handleMouseDown);
     window.addEventListener("keydown", handleKeyDown, true);
-    window.addEventListener("resize", updatePosition);
-    return () => {
-      window.removeEventListener("mousedown", handleMouseDown);
-      window.removeEventListener("keydown", handleKeyDown, true);
-      window.removeEventListener("resize", updatePosition);
-    };
-  }, [open, filteredOptions, value, onChange, searchable]);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [open, filteredOptions, value, onChange]);
 
   return (
     <>

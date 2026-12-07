@@ -27,22 +27,27 @@ import {
   IconSettings,
   IconSparkles,
 } from "./icons";
-import { findAiPreset } from "./SettingsModal";
+import { aiProfileKey, findAiPreset, recordRecentModel } from "./SettingsModal";
 
-interface ChatEntry {
+export interface AskChatEntry {
   id: string;
   role: "user" | "assistant";
   content: string;
   citations?: AskCitation[];
   model?: string;
+  failed?: boolean;
 }
 
 export interface AskViewProps {
   view: DesktopViewState;
   aiConfigured: boolean;
   initialScope?: "all" | "current";
+  messages?: AskChatEntry[];
+  onMessagesChange?: (
+    updater: AskChatEntry[] | ((prev: AskChatEntry[]) => AskChatEntry[]),
+  ) => void;
   onOpenSettings: () => void;
-  onUpdateSettings: (settings: AppSettings) => Promise<void>;
+  onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
   onOpenCitation: (conversationId: string, timestampMs: number) => void;
   onClose?: () => void;
 }
@@ -51,6 +56,8 @@ export function AskView({
   view,
   aiConfigured,
   initialScope = "all",
+  messages: controlledMessages,
+  onMessagesChange,
   onOpenSettings,
   onUpdateSettings,
   onOpenCitation,
@@ -68,7 +75,9 @@ export function AskView({
   useEffect(() => {
     setScopeMode(initialScope === "current" && selectedRec ? "current" : "all");
   }, [initialScope, selectedRec?.conversation_id]);
-  const [messages, setMessages] = useState<ChatEntry[]>([]);
+  const [internalMessages, setInternalMessages] = useState<AskChatEntry[]>([]);
+  const messages = controlledMessages ?? internalMessages;
+  const setMessages = onMessagesChange ?? setInternalMessages;
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -85,28 +94,53 @@ export function AskView({
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const loadedProviderKeyRef = useRef<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const aiSettingsRef = useRef(view.settings.ai);
+  aiSettingsRef.current = view.settings.ai;
 
   const activePreset = useMemo(
     () => findAiPreset(view.settings.ai.provider, view.settings.ai.base_url),
     [view.settings.ai.provider, view.settings.ai.base_url],
   );
 
+  const activeProfileKey = aiProfileKey(
+    view.settings.ai.provider,
+    view.settings.ai.base_url,
+  );
+  const cachedModels =
+    view.settings.ai.profiles?.[activeProfileKey]?.cached_models ?? [];
+
   const candidateModels = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
+    const pool = new Set<string>([
+      ...liveModels,
+      ...cachedModels,
+      ...(activePreset?.recommendedModels ?? []),
+    ]);
     const push = (raw: string | undefined) => {
       const val = raw?.trim() ?? "";
       if (!val || seen.has(val)) return;
       seen.add(val);
       list.push(val);
     };
+    for (const m of view.settings.ai.recent_models ?? []) {
+      if (pool.size === 0 || pool.has(m)) push(m);
+    }
     for (const m of liveModels) push(m);
+    for (const m of cachedModels) push(m);
     push(view.settings.ai.model);
     if (activePreset) {
       for (const m of activePreset.recommendedModels) push(m);
     }
     return list;
-  }, [liveModels, view.settings.ai.model, activePreset]);
+  }, [
+    liveModels,
+    cachedModels,
+    view.settings.ai.recent_models,
+    view.settings.ai.model,
+    activePreset,
+  ]);
 
   useEffect(() => {
     setLiveModels([]);
@@ -155,11 +189,12 @@ export function AskView({
     window.addEventListener("resize", updatePosition);
 
     let cancelled = false;
-    const key = `${view.settings.ai.provider}:${view.settings.ai.base_url}`;
+    let finished = false;
+    const key = `${view.settings.ai.provider}:${view.settings.ai.base_url}:${view.settings.ai.api_key ? "1" : "0"}`;
     if (aiConfigured && loadedProviderKeyRef.current !== key) {
       loadedProviderKeyRef.current = key;
       setLoadingModels(true);
-      void testAiConnection(view.settings.ai)
+      void testAiConnection(aiSettingsRef.current)
         .then((res) => {
           if (!cancelled && res.ok && res.models.length > 0) {
             setLiveModels(res.models);
@@ -167,17 +202,28 @@ export function AskView({
         })
         .catch(() => {})
         .finally(() => {
-          if (!cancelled) setLoadingModels(false);
+          finished = true;
+          setLoadingModels(false);
         });
     }
 
     return () => {
       cancelled = true;
+      if (!finished) {
+        loadedProviderKeyRef.current = null;
+        setLoadingModels(false);
+      }
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", updatePosition);
     };
-  }, [modelMenuOpen, aiConfigured, view.settings.ai]);
+  }, [
+    modelMenuOpen,
+    aiConfigured,
+    view.settings.ai.provider,
+    view.settings.ai.base_url,
+    view.settings.ai.api_key,
+  ]);
 
   useEffect(() => {
     if (scopeMode === "current" && !selectedRec) {
@@ -195,11 +241,14 @@ export function AskView({
     const question = rawText.trim();
     if (!question || loading) return;
 
-    const history: AskHistoryTurn[] = messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
-    const userMsg: ChatEntry = {
+    const reqSeq = ++requestSeqRef.current;
+    const history: AskHistoryTurn[] = messages
+      .filter((m) => !m.failed)
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+    const userMsg: AskChatEntry = {
       id: `u-${Date.now()}-${Math.random()}`,
       role: "user",
       content: question,
@@ -216,6 +265,7 @@ export function AskView({
           ? selectedRec.conversation_id
           : null;
       const reply = await askVoxi(question, scopeId, history);
+      if (reqSeq !== requestSeqRef.current) return;
       setMessages((prev) => [
         ...prev,
         {
@@ -227,9 +277,15 @@ export function AskView({
         },
       ]);
     } catch (err) {
+      if (reqSeq !== requestSeqRef.current) return;
+      setMessages((prev) =>
+        prev.map((m) => (m.id === userMsg.id ? { ...m, failed: true } : m)),
+      );
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (reqSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -277,6 +333,8 @@ export function AskView({
               type="button"
               className="btn btn--ghost btn--compact"
               onClick={() => {
+                requestSeqRef.current += 1;
+                setLoading(false);
                 setMessages([]);
                 setError(null);
               }}
@@ -475,11 +533,27 @@ export function AskView({
                           title={model}
                           onClick={() => {
                             setModelMenuOpen(false);
+                            const nextProfiles = {
+                              ...(view.settings.ai.profiles ?? {}),
+                              [activeProfileKey]: {
+                                base_url: view.settings.ai.base_url,
+                                model,
+                                api_key: view.settings.ai.api_key,
+                                cached_models: Array.from(
+                                  new Set([...liveModels, ...cachedModels]),
+                                ),
+                              },
+                            };
                             void onUpdateSettings({
                               ...view.settings,
                               ai: {
                                 ...view.settings.ai,
                                 model,
+                                profiles: nextProfiles,
+                                recent_models: recordRecentModel(
+                                  view.settings.ai.recent_models,
+                                  model,
+                                ),
                               },
                             });
                           }}

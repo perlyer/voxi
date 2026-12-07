@@ -1,4 +1,9 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -36,6 +41,17 @@ pub enum AnalysisPreset {
     Interview,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiProviderProfile {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub cached_models: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiSettings {
@@ -48,6 +64,10 @@ pub struct AiSettings {
     pub analysis_preset: AnalysisPreset,
     #[serde(default)]
     pub managed_gguf_path: Option<String>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, AiProviderProfile>,
+    #[serde(default)]
+    pub recent_models: Vec<String>,
 }
 
 impl Default for AiSettings {
@@ -60,8 +80,87 @@ impl Default for AiSettings {
             auto_analyze: false,
             analysis_preset: AnalysisPreset::Auto,
             managed_gguf_path: None,
+            profiles: BTreeMap::new(),
+            recent_models: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LocalAiProbe {
+    pub id: String,
+    pub base_url: String,
+    pub available: bool,
+    pub models: Vec<String>,
+}
+
+pub fn probe_local_servers() -> Vec<LocalAiProbe> {
+    const TARGETS: &[(&str, &str)] = &[
+        ("ollama", "http://127.0.0.1:11434/v1"),
+        ("lm_studio", "http://127.0.0.1:1234/v1"),
+        ("llama_server", "http://127.0.0.1:8080/v1"),
+        ("vllm", "http://127.0.0.1:8000/v1"),
+    ];
+
+    thread::scope(|scope| {
+        let handles: Vec<_> = TARGETS
+            .iter()
+            .map(|(id, base_url)| {
+                scope.spawn(move || {
+                    let client = Client::builder()
+                        .connect_timeout(Duration::from_millis(450))
+                        .timeout(Duration::from_millis(900))
+                        .build()
+                        .ok();
+                    let Some(client) = client else {
+                        return LocalAiProbe {
+                            id: (*id).to_owned(),
+                            base_url: (*base_url).to_owned(),
+                            available: false,
+                            models: Vec::new(),
+                        };
+                    };
+                    let url = format!("{base_url}/models");
+                    let Ok(resp) = client.get(&url).header("connection", "close").send() else {
+                        return LocalAiProbe {
+                            id: (*id).to_owned(),
+                            base_url: (*base_url).to_owned(),
+                            available: false,
+                            models: Vec::new(),
+                        };
+                    };
+                    if !resp.status().is_success() {
+                        return LocalAiProbe {
+                            id: (*id).to_owned(),
+                            base_url: (*base_url).to_owned(),
+                            available: false,
+                            models: Vec::new(),
+                        };
+                    }
+                    let body = resp.text().unwrap_or_default();
+                    let mut models: Vec<String> = serde_json::from_str::<ModelsListResponse>(&body)
+                        .ok()
+                        .and_then(|parsed| parsed.data)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|m| m.id)
+                        .filter_map(|model_id| normalize_listed_model_id(&model_id))
+                        .collect();
+                    models.sort();
+                    models.dedup();
+                    models.truncate(50);
+                    LocalAiProbe {
+                        id: (*id).to_owned(),
+                        base_url: (*base_url).to_owned(),
+                        available: true,
+                        models,
+                    }
+                })
+            })
+            .collect();
+
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 pub fn preset_guidance(preset: AnalysisPreset, is_ru: bool) -> &'static str {
@@ -171,9 +270,30 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
 
 fn build_client(timeout: Duration) -> Result<Client, String> {
     Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+}
+
+fn is_local_url(base_url: &str) -> bool {
+    let lower = base_url.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+}
+
+fn is_openai_reasoning_model(base_url: &str, model: &str) -> bool {
+    let lower_url = base_url.to_ascii_lowercase();
+    if !lower_url.contains("openai.com") && !lower_url.contains("azure.com") {
+        return false;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    let short = m.rsplit('/').next().unwrap_or(&m);
+    short.starts_with("o1")
+        || short.starts_with("o3")
+        || short.starts_with("o4")
+        || short.starts_with("gpt-5")
 }
 
 pub fn is_anthropic_url(base_url: &str) -> bool {
@@ -380,6 +500,31 @@ pub fn analyze_transcript(
     existing_title: Option<&str>,
     memory: &AiMemoryContext,
 ) -> Result<AnalysisOutput, String> {
+    analyze_transcript_with_controls(
+        conversation_id,
+        generated_at_ms,
+        turns,
+        settings,
+        ui_language,
+        existing_title,
+        memory,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_transcript_with_controls(
+    conversation_id: ConversationId,
+    generated_at_ms: i64,
+    turns: &[TranscriptTurn],
+    settings: &AiSettings,
+    ui_language: &str,
+    existing_title: Option<&str>,
+    memory: &AiMemoryContext,
+    cancel: Option<&AtomicBool>,
+    on_stage: Option<&dyn Fn(String)>,
+) -> Result<AnalysisOutput, String> {
     if settings.provider == AiProvider::Disabled {
         return Err("AI analysis is disabled in Settings".to_owned());
     }
@@ -388,8 +533,12 @@ pub fn analyze_transcript(
     if model.is_empty() {
         return Err("AI model name is required".to_owned());
     }
-    if settings.provider == AiProvider::Cloud && settings.api_key.trim().is_empty() {
+    let api_key = settings.api_key.trim();
+    if settings.provider == AiProvider::Cloud && api_key.is_empty() {
         return Err("API key is required for Cloud AI provider".to_owned());
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("AI_ANALYSIS_CANCELED".to_owned());
     }
 
     let lines = format_transcript_lines(turns);
@@ -444,15 +593,20 @@ Rules for related_conversations: include an id from Related previous calls ONLY 
     };
 
     let raw_json = if full_text.chars().count() <= SINGLE_PASS_MAX_CHARS {
+        if let Some(cb) = on_stage {
+            cb("1/1".to_owned());
+        }
         let user_prompt = format!("Analyze this call transcript:\n\n{full_text}{context_suffix}");
-        chat_completion(
+        let messages = [json!({ "role": "user", "content": user_prompt })];
+        chat_completion_messages(
             &client,
             &base_url,
-            settings.api_key.trim(),
+            api_key,
             model,
             &system_prompt,
-            &user_prompt,
+            &messages,
             true,
+            cancel,
         )?
     } else {
         let chunks = chunk_transcript_lines(&lines, CHUNK_MAX_CHARS);
@@ -463,70 +617,134 @@ Rules for related_conversations: include an id from Related previous calls ONLY 
 Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names of projects/people/companies."
         );
         for (idx, chunk) in chunks.into_iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("AI_ANALYSIS_CANCELED".to_owned());
+            }
+            if let Some(cb) = on_stage {
+                cb(format!("{}/{total}", idx + 1));
+            }
             let prompt = format!("Part {}/{total}:\n\n{chunk}", idx + 1);
-            let note = chat_completion(
+            let messages = [json!({ "role": "user", "content": prompt })];
+            let note = chat_completion_messages(
                 &client,
                 &base_url,
-                settings.api_key.trim(),
+                api_key,
                 model,
                 &map_system,
-                &prompt,
+                &messages,
                 false,
+                cancel,
             )?;
-            let capped_note: String = note.trim().chars().take(900).collect();
+            let cleaned_note = strip_think_and_fences(&note);
+            let source_note = if cleaned_note.is_empty() {
+                note.trim()
+            } else {
+                cleaned_note.as_str()
+            };
+            let capped_note: String = source_note.chars().take(900).collect();
             notes.push(format!("### Part {}/{total}\n{capped_note}", idx + 1));
         }
-        let combined_notes: String = notes.join("\n\n").chars().take(16_000).collect();
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("AI_ANALYSIS_CANCELED".to_owned());
+        }
+        if let Some(cb) = on_stage {
+            cb("merge".to_owned());
+        }
+        let combined_notes: String = notes.join("\n\n").chars().take(13_500).collect();
         let reduce_prompt = format!(
             "Merge these call notes into one final JSON analysis:\n\n{combined_notes}{context_suffix}"
         );
-        chat_completion(
+        let messages = [json!({ "role": "user", "content": reduce_prompt })];
+        chat_completion_messages(
             &client,
             &base_url,
-            settings.api_key.trim(),
+            api_key,
             model,
             &system_prompt,
-            &reduce_prompt,
+            &messages,
             true,
+            cancel,
         )?
     };
 
     parse_analysis_payload(&raw_json, conversation_id, generated_at_ms, model)
 }
 
-fn chat_completion(
+fn send_with_transient_retries<F>(
+    mut attempt_fn: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<(reqwest::StatusCode, String), String>
+where
+    F: FnMut() -> Result<(reqwest::StatusCode, String), String>,
+{
+    let delays_ms = [1_000_u64, 2_500_u64];
+    for retry_idx in 0..=delays_ms.len() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("AI_ANALYSIS_CANCELED".to_owned());
+        }
+        match attempt_fn() {
+            Ok((status, text)) => {
+                let code = status.as_u16();
+                let transient = matches!(code, 429 | 500 | 502 | 503 | 504);
+                if transient && retry_idx < delays_ms.len() {
+                    thread::sleep(Duration::from_millis(delays_ms[retry_idx]));
+                    continue;
+                }
+                return Ok((status, text));
+            }
+            Err(err) => {
+                if retry_idx < delays_ms.len() {
+                    thread::sleep(Duration::from_millis(delays_ms[retry_idx]));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err("AI request failed after retries".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_completion_messages(
     client: &Client,
     base_url: &str,
     api_key: &str,
     model: &str,
     system_prompt: &str,
-    user_prompt: &str,
+    messages: &[Value],
     json_mode: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
+    let base_max_tokens = if json_mode { 4096_u32 } else { 1500_u32 };
+    let local_endpoint = is_local_url(base_url);
+
     if is_anthropic_url(base_url) {
         let url = format!("{base_url}/messages");
         let body = json!({
             "model": model,
-            "max_tokens": if json_mode { 1600 } else { 500 },
+            "max_tokens": base_max_tokens,
             "temperature": 0.2,
             "system": system_prompt,
-            "messages": [
-                { "role": "user", "content": user_prompt },
-            ]
+            "messages": messages,
         });
-        let mut req = client
-            .post(&url)
-            .header("connection", "close")
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        if !api_key.is_empty() {
-            req = req.header("x-api-key", api_key);
-        }
-        let resp = req.send().map_err(|e| format!("AI request failed: {e}"))?;
-        let status = resp.status();
-        let body_text = resp
-            .text()
-            .map_err(|e| format!("Failed to read AI response: {e}"))?;
+        let (status, body_text) = send_with_transient_retries(
+            || {
+                let mut req = client
+                    .post(&url)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&body);
+                if !api_key.is_empty() {
+                    req = req.header("x-api-key", api_key);
+                }
+                let resp = req.send().map_err(|e| format!("AI request failed: {e}"))?;
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .map_err(|e| format!("Failed to read AI response: {e}"))?;
+                Ok((status, text))
+            },
+            cancel,
+        )?;
         if !status.is_success() {
             let preview: String = body_text.chars().take(240).collect();
             return Err(format!(
@@ -536,66 +754,180 @@ fn chat_completion(
         }
         let parsed: Value = serde_json::from_str(&body_text)
             .map_err(|e| format!("Invalid AI JSON response: {e}"))?;
+        if let Some(err_msg) = parsed
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(format!("AI server error: {}", err_msg.trim()));
+        }
         let content = parsed
             .get("content")
             .ok_or_else(|| "Anthropic response missing content".to_owned())?;
-        return extract_message_text(content)
-            .ok_or_else(|| "Anthropic response returned empty text".to_owned());
+        return extract_message_text(content).ok_or_else(|| {
+            let stop_reason = parsed
+                .get("stop_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if stop_reason == "max_tokens" {
+                "AI_EMPTY_REASONING_LIMIT".to_owned()
+            } else {
+                format!("AI response returned empty text (stop_reason={stop_reason})")
+            }
+        });
     }
 
     let url = format!("{base_url}/chat/completions");
+    let reasoning_openai = is_openai_reasoning_model(base_url, model);
+    let mut full_messages = Vec::with_capacity(messages.len() + 1);
+    full_messages.push(json!({ "role": "system", "content": system_prompt }));
+    full_messages.extend(messages.iter().cloned());
 
-    let send_once = |with_optional_params: bool| -> Result<(reqwest::StatusCode, String), String> {
+    let send_once = |with_json_format: bool,
+                     with_freq_penalty: bool,
+                     disable_thinking: bool,
+                     token_budget: u32|
+     -> Result<(reqwest::StatusCode, String), String> {
         let mut body = json!({
             "model": model,
-            "temperature": 0.2,
-            "max_tokens": if json_mode { 1600 } else { 500 },
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt },
-            ]
+            "messages": full_messages,
         });
-        if with_optional_params {
+        if reasoning_openai {
+            body["max_completion_tokens"] = json!(token_budget);
+        } else {
+            body["temperature"] = json!(0.2);
+            body["max_tokens"] = json!(token_budget);
+        }
+        if with_freq_penalty && !json_mode && !reasoning_openai {
             body["frequency_penalty"] = json!(0.25);
-            if json_mode {
-                body["response_format"] = json!({ "type": "json_object" });
-            }
+        }
+        if with_json_format && json_mode {
+            body["response_format"] = json!({ "type": "json_object" });
+        }
+        if disable_thinking {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         }
 
-        let mut req = client.post(&url).header("connection", "close").json(&body);
-        if !api_key.is_empty() {
-            req = req.bearer_auth(api_key);
-        }
+        send_with_transient_retries(
+            || {
+                let mut req = client.post(&url);
+                if local_endpoint {
+                    req = req.header("connection", "close");
+                }
+                req = req.json(&body);
+                if !api_key.is_empty() {
+                    req = req.bearer_auth(api_key);
+                }
 
-        let resp = req.send().map_err(|e| format!("AI request failed: {e}"))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .map_err(|e| format!("Failed to read AI response: {e}"))?;
-        Ok((status, text))
+                let resp = req.send().map_err(|e| format!("AI request failed: {e}"))?;
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .map_err(|e| format!("Failed to read AI response: {e}"))?;
+                Ok((status, text))
+            },
+            cancel,
+        )
     };
 
-    let (mut status, mut body_text) = send_once(true)?;
-    // Some OpenAI-compatible proxies (e.g. Gemini or lightweight local servers) reject response_format or frequency_penalty with 400/422; retry plain.
-    if status.as_u16() == 400 || status.as_u16() == 422 {
-        (status, body_text) = send_once(false)?;
+    let execute_compatible = |disable_thinking: bool, token_budget: u32| -> Result<Value, String> {
+        let (mut status, mut body_text) =
+            send_once(json_mode, !json_mode, disable_thinking, token_budget)?;
+        // If optional params (frequency_penalty / chat_template_kwargs) are rejected, keep response_format first.
+        if (status.as_u16() == 400 || status.as_u16() == 422) && json_mode {
+            (status, body_text) = send_once(true, false, false, token_budget)?;
+        }
+        if status.as_u16() == 400 || status.as_u16() == 422 {
+            (status, body_text) = send_once(false, false, false, token_budget)?;
+        }
+
+        if !status.is_success() {
+            let preview: String = body_text.chars().take(240).collect();
+            return Err(format!(
+                "AI server error (HTTP {status}): {}",
+                preview.trim()
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&body_text)
+            .map_err(|e| format!("Invalid AI JSON response: {e}"))?;
+        if let Some(err_obj) = parsed.get("error") {
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown provider error");
+            return Err(format!("AI server error: {}", msg.trim()));
+        }
+        Ok(parsed)
+    };
+
+    // For local servers running Qwen3/thinking models, disable thinking upfront when safe, falling back on 400.
+    let mut parsed = execute_compatible(local_endpoint, base_max_tokens)?;
+    let extract_choice = |val: &Value| -> Result<Option<String>, String> {
+        let choice = val
+            .pointer("/choices/0")
+            .ok_or_else(|| "AI response missing choices[0]".to_owned())?;
+        let message = choice
+            .get("message")
+            .ok_or_else(|| "AI response missing choices[0].message".to_owned())?;
+        if let Some(text) = message.get("content").and_then(extract_message_text) {
+            return Ok(Some(text));
+        }
+        Ok(None)
+    };
+
+    if let Some(text) = extract_choice(&parsed)? {
+        return Ok(text);
     }
 
-    if !status.is_success() {
-        let preview: String = body_text.chars().take(240).collect();
-        return Err(format!(
-            "AI server error (HTTP {status}): {}",
-            preview.trim()
-        ));
+    let finish_reason = parsed
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_reasoning = parsed
+        .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| parsed.pointer("/choices/0/message/reasoning"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    // If reasoning/length exhausted the output budget, retry once with a larger budget and thinking disabled.
+    if (finish_reason == "length" || has_reasoning)
+        && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        let retry_budget = base_max_tokens.saturating_mul(2).min(8192);
+        parsed = execute_compatible(true, retry_budget)?;
+        if let Some(text) = extract_choice(&parsed)? {
+            return Ok(text);
+        }
     }
 
-    let parsed: Value =
-        serde_json::from_str(&body_text).map_err(|e| format!("Invalid AI JSON response: {e}"))?;
-    let content = parsed
-        .pointer("/choices/0/message/content")
-        .ok_or_else(|| "AI response missing choices[0].message.content".to_owned())?;
+    Err(diagnose_empty_openai_response(&parsed))
+}
 
-    extract_message_text(content).ok_or_else(|| "AI response returned empty text".to_owned())
+fn diagnose_empty_openai_response(parsed: &Value) -> String {
+    let finish_reason = parsed
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if let Some(refusal) = parsed
+        .pointer("/choices/0/message/refusal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("AI_REFUSAL: {refusal}");
+    }
+    if finish_reason == "content_filter" {
+        return "AI_CONTENT_FILTERED".to_owned();
+    }
+    let has_reasoning = parsed
+        .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| parsed.pointer("/choices/0/message/reasoning"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if finish_reason == "length" || has_reasoning {
+        return "AI_EMPTY_REASONING_LIMIT".to_owned();
+    }
+    format!("AI response returned empty text (finish_reason={finish_reason})")
 }
 
 fn extract_message_text(value: &Value) -> Option<String> {
@@ -624,77 +956,108 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
     if cleaned.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = cleaned.split(':').collect();
+    let first = cleaned.split(['-', '–', '—']).next()?.trim();
+    let parts: Vec<&str> = first.split(':').collect();
+    let parse_sec = |s: &str| -> Option<u64> {
+        let whole = s.trim().split('.').next()?.trim();
+        whole.parse::<u64>().ok()
+    };
     match parts.as_slice() {
         [mm, ss] => {
             let m = mm.trim().parse::<u64>().ok()?;
-            let s = ss.trim().parse::<u64>().ok()?;
-            Some((m * 60 + s) * 1_000)
+            let s = parse_sec(ss)?;
+            Some(m.saturating_mul(60).saturating_add(s).saturating_mul(1_000))
         }
         [hh, mm, ss] => {
             let h = hh.trim().parse::<u64>().ok()?;
             let m = mm.trim().parse::<u64>().ok()?;
-            let s = ss.trim().parse::<u64>().ok()?;
-            Some((h * 3_600 + m * 60 + s) * 1_000)
+            let s = parse_sec(ss)?;
+            Some(
+                h.saturating_mul(3_600)
+                    .saturating_add(m.saturating_mul(60))
+                    .saturating_add(s)
+                    .saturating_mul(1_000),
+            )
         }
         _ => None,
     }
 }
 
-fn strip_think_and_fences(raw: &str) -> String {
-    let mut text = raw.to_owned();
-    while let Some(start) = text.find("<think>") {
-        if let Some(rel_end) = text[start..].find("</think>") {
-            let end = start + rel_end + "</think>".len();
+fn strip_tag_block(text: &mut String, open_tag: &str, close_tag: &str) {
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(start) = lower.find(open_tag) else {
+            break;
+        };
+        if let Some(rel_end) = lower[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
             text.replace_range(start..end, " ");
         } else {
             text.truncate(start);
             break;
         }
     }
+}
+
+fn strip_think_and_fences(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    strip_tag_block(&mut text, "<think>", "</think>");
+    strip_tag_block(&mut text, "<thought>", "</thought>");
     let trimmed = text.trim();
-    if trimmed.starts_with("```") {
-        let mut lines = trimmed.lines();
-        lines.next();
-        let collected: Vec<&str> = lines.collect();
-        let without_closing = collected
-            .into_iter()
-            .take_while(|line| !line.trim_start().starts_with("```"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return without_closing.trim().to_owned();
+    if let Some(fence_start) = trimmed.find("```") {
+        let after_fence = &trimmed[fence_start + 3..];
+        if let Some(nl) = after_fence.find('\n') {
+            let body = &after_fence[nl + 1..];
+            if let Some(fence_end) = body.find("```") {
+                return body[..fence_end].trim().to_owned();
+            }
+            return body.trim().to_owned();
+        }
     }
     trimmed.to_owned()
 }
 
 fn extract_outer_json_object(text: &str) -> Option<&str> {
-    let start = text.find('{')?;
-    let mut depth = 0_usize;
-    let mut in_string = false;
-    let mut escaped = false;
+    let mut search_from = 0_usize;
+    while let Some(rel_start) = text[search_from..].find('{') {
+        let start = search_from + rel_start;
+        let mut depth = 0_usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut found_end = None;
 
-    for (idx, ch) in text[start..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let end = start + idx + ch.len_utf8();
-                    return Some(&text[start..end]);
+        for (idx, ch) in text[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
                 }
+                continue;
             }
-            _ => {}
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        found_end = Some(start + idx + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = found_end {
+            let candidate = &text[start..end];
+            if serde_json::from_str::<Value>(candidate).is_ok() {
+                return Some(candidate);
+            }
+            search_from = start + 1;
+        } else {
+            break;
         }
     }
     None
@@ -929,10 +1292,15 @@ pub fn parse_analysis_payload(
     })
 }
 
-pub fn render_analysis_markdown(analysis: &AnalysisV1) -> String {
+pub fn render_analysis_markdown(analysis: &AnalysisV1, ui_language: &str) -> String {
+    let is_en = ui_language.eq_ignore_ascii_case("en");
     let mut lines = Vec::new();
     let heading = if analysis.title.trim().is_empty() {
-        "Разбор разговора"
+        if is_en {
+            "Call Analysis"
+        } else {
+            "Разбор разговора"
+        }
     } else {
         analysis.title.trim()
     };
@@ -945,7 +1313,11 @@ pub fn render_analysis_markdown(analysis: &AnalysisV1) -> String {
     }
 
     if !analysis.key_points.is_empty() {
-        lines.push("## Опорные точки".to_owned());
+        lines.push(if is_en {
+            "## Key Points".to_owned()
+        } else {
+            "## Опорные точки".to_owned()
+        });
         for kp in &analysis.key_points {
             let ts = format_timestamp_mm_ss(kp.timestamp_ms);
             if kp.detail.trim().is_empty() {
@@ -958,7 +1330,11 @@ pub fn render_analysis_markdown(analysis: &AnalysisV1) -> String {
     }
 
     if !analysis.action_items.is_empty() {
-        lines.push("## Договорённости".to_owned());
+        lines.push(if is_en {
+            "## Action Items".to_owned()
+        } else {
+            "## Договорённости".to_owned()
+        });
         for item in &analysis.action_items {
             match &item.owner {
                 Some(owner) if !owner.trim().is_empty() => {
@@ -973,7 +1349,11 @@ pub fn render_analysis_markdown(analysis: &AnalysisV1) -> String {
     }
 
     if !analysis.entities.is_empty() {
-        lines.push("## Темы и сущности".to_owned());
+        lines.push(if is_en {
+            "## Topics & Entities".to_owned()
+        } else {
+            "## Темы и сущности".to_owned()
+        });
         let tags = analysis
             .entities
             .iter()
@@ -1028,12 +1408,15 @@ pub fn answer_question(
     let mut prompt = String::new();
     prompt.push_str("=== CALL CONTEXT ===\n");
     for ctx in contexts {
+        if prompt.chars().count() >= 13_500 {
+            break;
+        }
         prompt.push_str(&format!(
             "\nCALL id=\"{}\" title=\"{}\"\n",
             ctx.conversation_id, ctx.title
         ));
         if !ctx.summary.trim().is_empty() {
-            prompt.push_str(&format!("Summary: {}\n", ctx.summary.trim()));
+            prompt.push_str(&format!("Summary: {}\n", cap_text(&ctx.summary, 600)));
         }
         if !ctx.entities.is_empty() {
             prompt.push_str(&format!("Entities: {}\n", ctx.entities.join(", ")));
@@ -1041,43 +1424,51 @@ pub fn answer_question(
         if !ctx.action_items.is_empty() {
             prompt.push_str("Action items:\n");
             for item in ctx.action_items.iter().take(6) {
-                prompt.push_str(&format!("- {item}\n"));
+                prompt.push_str(&format!("- {}\n", cap_text(item, 220)));
             }
         }
         if !ctx.excerpts.is_empty() {
             prompt.push_str("Transcript excerpts:\n");
             for line in &ctx.excerpts {
+                if prompt.chars().count() + line.chars().count() > 14_000 {
+                    break;
+                }
                 prompt.push_str(line);
                 prompt.push('\n');
             }
         }
     }
 
+    let mut messages = Vec::new();
     if !history.is_empty() {
-        prompt.push_str("\n=== RECENT CHAT ===\n");
         let start = history.len().saturating_sub(4);
         for turn in &history[start..] {
             let role = if turn.role == "assistant" {
-                "Assistant"
+                "assistant"
             } else {
-                "User"
+                "user"
             };
-            prompt.push_str(&format!("{role}: {}\n", cap_text(&turn.content, 500)));
+            let content = cap_text(&turn.content, 500);
+            if !content.is_empty() {
+                messages.push(json!({ "role": role, "content": content }));
+            }
         }
     }
-
-    prompt.push_str("\n=== QUESTION ===\n");
-    prompt.push_str(clean_question);
+    messages.push(json!({
+        "role": "user",
+        "content": format!("{prompt}\n=== QUESTION ===\n{clean_question}")
+    }));
 
     let client = build_client(INFERENCE_TIMEOUT)?;
-    let raw = chat_completion(
+    let raw = chat_completion_messages(
         &client,
         &base_url,
         api_key,
         model,
         &system_prompt,
-        &prompt,
+        &messages,
         true,
+        None,
     )?;
 
     Ok(parse_ask_answer(&raw, contexts, model))
@@ -1107,7 +1498,16 @@ pub fn parse_ask_answer(raw: &str, contexts: &[AskCallContext], model: &str) -> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| cleaned.clone());
+        .unwrap_or_else(|| {
+            value
+                .get("response")
+                .or_else(|| value.get("summary"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "Не удалось сформировать текстовый ответ.".to_owned())
+        });
 
     let titles_by_id: std::collections::HashMap<&str, &str> = contexts
         .iter()
@@ -1140,9 +1540,15 @@ pub fn parse_ask_answer(raw: &str, contexts: &[AskCallContext], model: &str) -> 
             let timestamp_ms = item
                 .get("timestamp")
                 .and_then(|v| {
-                    v.as_str()
-                        .and_then(parse_timestamp_ms)
-                        .or_else(|| v.as_u64().map(|s| s.saturating_mul(1_000)))
+                    v.as_str().and_then(parse_timestamp_ms).or_else(|| {
+                        v.as_u64().map(|n| {
+                            if n >= 20_000 {
+                                n
+                            } else {
+                                n.saturating_mul(1_000)
+                            }
+                        })
+                    })
                 })
                 .or_else(|| item.get("timestamp_ms").and_then(Value::as_u64))
                 .unwrap_or(0);
@@ -1196,11 +1602,50 @@ mod tests {
     fn parses_timestamps_cleanly() {
         assert_eq!(parse_timestamp_ms("00:05"), Some(5_000));
         assert_eq!(parse_timestamp_ms("[12:34]"), Some((12 * 60 + 34) * 1_000));
+        assert_eq!(parse_timestamp_ms("01:15.5"), Some(75_000));
+        assert_eq!(parse_timestamp_ms("01:15-01:30"), Some(75_000));
         assert_eq!(
             parse_timestamp_ms("1:02:03"),
             Some((3_600 + 120 + 3) * 1_000)
         );
         assert_eq!(parse_timestamp_ms("invalid"), None);
+    }
+
+    #[test]
+    fn diagnoses_empty_reasoning_responses_and_strips_thought_tags() {
+        let reasoning_exhausted = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "content": "",
+                    "reasoning_content": "long internal chain of thought"
+                }
+            }]
+        });
+        assert_eq!(
+            diagnose_empty_openai_response(&reasoning_exhausted),
+            "AI_EMPTY_REASONING_LIMIT"
+        );
+
+        let filtered = json!({
+            "choices": [{
+                "finish_reason": "content_filter",
+                "message": { "content": null }
+            }]
+        });
+        assert_eq!(
+            diagnose_empty_openai_response(&filtered),
+            "AI_CONTENT_FILTERED"
+        );
+
+        let cleaned = strip_think_and_fences(
+            "<THOUGHT>internal</THOUGHT>Here is the result:\n```json\n{\"a\":1}\n```",
+        );
+        assert_eq!(cleaned, "{\"a\":1}");
+        assert_eq!(
+            extract_outer_json_object("Note {bad} then {\"ok\": true}"),
+            Some("{\"ok\": true}")
+        );
     }
 
     #[test]
@@ -1252,10 +1697,15 @@ mod tests {
             "Обсуждали ту же схему памяти"
         );
 
-        let md = render_analysis_markdown(parsed);
+        let md = render_analysis_markdown(parsed, "ru");
         assert!(md.contains("# Архитектура Этапа 2"));
         assert!(md.contains("`[01:15]`"));
         assert!(md.contains("- [ ] **You:** Добавить chunking"));
+
+        let md_en = render_analysis_markdown(parsed, "en");
+        assert!(md_en.contains("## Key Points"));
+        assert!(md_en.contains("## Action Items"));
+        assert!(md_en.contains("## Topics & Entities"));
 
         let mem_block = format_memory_context_block(&AiMemoryContext {
             known_entities: vec![("project".to_owned(), "Voxi".to_owned())],
@@ -1331,5 +1781,39 @@ mod tests {
             assert!(seen.insert(ru));
             assert!(seen.insert(en));
         }
+    }
+
+    #[test]
+    fn ai_settings_supports_legacy_and_profile_memory_serialization() {
+        let legacy: AiSettings = serde_json::from_str(
+            r#"{
+              "provider": "local",
+              "base_url": "http://127.0.0.1:11434/v1",
+              "model": "qwen3:8b",
+              "api_key": "",
+              "auto_analyze": true
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.profiles.is_empty());
+        assert!(legacy.recent_models.is_empty());
+
+        let mut with_profiles = legacy.clone();
+        with_profiles.recent_models = vec!["qwen3:14b".to_owned(), "gpt-4o-mini".to_owned()];
+        with_profiles.profiles.insert(
+            "cloud:openai".to_owned(),
+            AiProviderProfile {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                api_key: "sk-test".to_owned(),
+                cached_models: vec!["gpt-4o-mini".to_owned(), "gpt-4.1".to_owned()],
+            },
+        );
+        let roundtrip: AiSettings =
+            serde_json::from_str(&serde_json::to_string(&with_profiles).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_profiles);
+
+        let probes = probe_local_servers();
+        assert_eq!(probes.len(), 4);
     }
 }

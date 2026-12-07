@@ -53,7 +53,11 @@ private final class SystemCaptureStreamFactory: CaptureStreamFactory {
         configuration.excludesCurrentProcessAudio = plan.excludesCurrentProcessAudio
         configuration.sampleRate = plan.systemSampleRate
         configuration.microphoneCaptureDeviceID = microphoneID
-        let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: configuration, delegate: nil)
+        let stream = SCStream(
+            filter: SCContentFilter(display: display, excludingWindows: []),
+            configuration: configuration,
+            delegate: output as? SCStreamDelegate
+        )
         try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
         try stream.addStreamOutput(output, type: .microphone, sampleHandlerQueue: queue)
         return stream
@@ -95,7 +99,7 @@ enum CaptureSessionEvent: Equatable {
     }
 }
 
-final class CaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
+final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private enum LifecycleState {
         case stopped
         case starting
@@ -283,15 +287,44 @@ final class CaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
-        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { emit(.gap, role: role(outputType), timestamp: 0); return }
         guard outputType == .audio || outputType == .microphone else { return }
-        guard acceptsPcm(from: ObjectIdentifier(stream), role: role(outputType)) else { return }
-        let timestamp = UInt64(max(0, CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)) * 1_000_000_000))
         let outputRole = role(outputType)
+        guard acceptsPcm(from: ObjectIdentifier(stream), role: outputRole) else { return }
+        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else {
+            emit(.gap, role: outputRole, timestamp: 0)
+            return
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let timestamp: UInt64
+        if CMTIME_IS_NUMERIC(pts) {
+            let seconds = CMTimeGetSeconds(pts)
+            if seconds.isFinite && seconds >= 0 && seconds * 1_000_000_000.0 < Double(UInt64.max) {
+                timestamp = UInt64(seconds * 1_000_000_000.0)
+            } else {
+                timestamp = lastTimestamp[outputRole] ?? 0
+            }
+        } else {
+            timestamp = lastTimestamp[outputRole] ?? 0
+        }
         if let previous = lastTimestamp[outputRole], timestamp > previous + 1_000_000_000 { emit(.gap, role: outputRole, timestamp: timestamp) }
         lastTimestamp[outputRole] = timestamp
         emitFormatIfChanged(sampleBuffer, role: outputRole, timestamp: timestamp)
         copyPcm(sampleBuffer, role: outputRole, timestamp: timestamp)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        let source = ObjectIdentifier(stream)
+        let isActive = outputStateQueue.sync {
+            let matched = activeOutputStream == source
+            if matched {
+                microphonePcmArmed = false
+                activeOutputStream = nil
+            }
+            return matched
+        }
+        if isActive {
+            emit(.fatal, role: 0, timestamp: 0, detail: 9)
+        }
     }
 
     private func copyPcm(_ sampleBuffer: CMSampleBuffer, role: UInt32, timestamp: UInt64) {
@@ -514,6 +547,10 @@ final class CaptureSession: NSObject, SCStreamOutput, @unchecked Sendable {
     // by ScreenCaptureKit has run. Disarming on the same serial queue both drains those handlers
     // and prevents any later callback from crossing the zero-status ownership boundary.
     private func stopAndQuiesce(_ stream: any CaptureStream) async throws {
+        if let scStream = stream as? SCStream {
+            try? scStream.removeStreamOutput(self, type: .audio)
+            try? scStream.removeStreamOutput(self, type: .microphone)
+        }
         try await stream.stopCapture()
         let source = ObjectIdentifier(stream)
         outputStateQueue.sync {
@@ -571,6 +608,10 @@ enum AudioBufferListPcmExtractor {
         format: AudioStreamBasicDescription
     ) -> [Float]? {
         guard supports(format) else { return nil }
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        if frameCount == 0 {
+            return []
+        }
         var requiredSize = 0
         var status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
@@ -602,11 +643,13 @@ enum AudioBufferListPcmExtractor {
             blockBufferOut: &retainedBlockBuffer
         )
         guard status == noErr, retainedBlockBuffer != nil else { return nil }
-        return copySamples(
-            from: UnsafePointer(audioBufferList),
-            format: format,
-            frameCount: CMSampleBufferGetNumSamples(sampleBuffer)
-        )
+        return withExtendedLifetime(retainedBlockBuffer) {
+            copySamples(
+                from: UnsafePointer(audioBufferList),
+                format: format,
+                frameCount: frameCount
+            )
+        }
     }
 
     static func copySamples(

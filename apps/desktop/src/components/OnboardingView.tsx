@@ -24,7 +24,7 @@ export interface OnboardingViewProps {
   pendingDownload: boolean;
   onComplete: () => void;
   onStartRecording: () => void;
-  onUpdateSettings: (settings: AppSettings) => Promise<void>;
+  onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
   onDownloadModel: (modelId: ModelId) => void;
   onDownloadEngine: (kind: WindowsEngineKind) => void;
   onDownloadSherpaEngine: () => void;
@@ -66,9 +66,15 @@ export function OnboardingView({
   const activeModel =
     ASR_MODELS.find((m) => m.id === view.settings.model_id) ?? ASR_MODELS[0];
   const isGigaAm = activeEngine === "giga_am";
+  const activeEngineReady = isGigaAm
+    ? view.engine.sherpa_found
+    : view.engine.whisper_found;
+  const activeEnginePath = isGigaAm
+    ? view.engine.sherpa_path
+    : view.engine.whisper_path;
   const visibleModels = modelsForEngine(activeEngine);
   const readyForAsr =
-    view.engine.server_found && view.engine.active_model_installed;
+    activeEngineReady && view.engine.active_model_installed;
 
   const updateSettingsField = (patch: Partial<AppSettings>) => {
     void onUpdateSettings({
@@ -157,6 +163,40 @@ export function OnboardingView({
 
         <div className="onboard-panel">
           <div key={step} className="onboard-panel__body">
+          {download && (
+            <div className="download-banner">
+              <div className="download-banner__head">
+                <span>{setS.downloading(download.item)}</span>
+                <span>
+                  {formatStorageSize(download.received_bytes, lang)}
+                  {download.total_bytes > 0
+                    ? ` / ${formatStorageSize(download.total_bytes, lang)} (${downloadPercent}%)`
+                    : ""}
+                </span>
+              </div>
+              <div
+                className="processing-progress"
+                role="progressbar"
+                aria-label={setS.downloading(download.item)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={downloadPercent}
+              >
+                <div
+                  className="processing-progress__fill"
+                  style={{ width: `${downloadPercent}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={onCancelDownload}
+              >
+                <span>{setS.cancelDownload}</span>
+              </button>
+            </div>
+          )}
+
           {step === 0 && (
             <>
               <span className="onboard-tag">{s.welcomeTag}</span>
@@ -250,8 +290,11 @@ export function OnboardingView({
                       {isGigaAm ? "sherpa-onnx-offline" : "whisper-server"}
                     </div>
                     <div className="onboard-check-row__sub">
-                      {view.engine.server_found
-                        ? s.engineReadyLabel(view.engine.server_path)
+                      {activeEngineReady
+                        ? s.engineReadyLabel(
+                            activeEnginePath,
+                            isGigaAm ? "sherpa-onnx-offline" : "whisper-server",
+                          )
                         : isGigaAm
                           ? setS.gigaAmMissingHint
                           : s.engineMissingLabel}
@@ -259,15 +302,15 @@ export function OnboardingView({
                   </div>
                   <span
                     className={`onboard-badge ${
-                      view.engine.server_found ? "is-ok" : "is-warn"
+                      activeEngineReady ? "is-ok" : "is-warn"
                     }`}
                   >
-                    {view.engine.server_found ? "OK" : "SETUP"}
+                    {activeEngineReady ? "OK" : "SETUP"}
                   </span>
                 </div>
 
                 {!isGigaAm &&
-                  !view.engine.server_found &&
+                  !activeEngineReady &&
                   view.engine.platform === "macos" && (
                     <p className="onboard-hint">{s.macInstallHint}</p>
                   )}
@@ -380,40 +423,6 @@ export function OnboardingView({
               <span className="onboard-tag">{s.modelTag}</span>
               <h2 className="onboard-title">{s.modelTitle}</h2>
               <p className="onboard-copy">{s.modelCopy}</p>
-
-              {download && (
-                <div className="download-banner">
-                  <div className="download-banner__head">
-                    <span>{setS.downloading(download.item)}</span>
-                    <span>
-                      {formatStorageSize(download.received_bytes, lang)}
-                      {download.total_bytes > 0
-                        ? ` / ${formatStorageSize(download.total_bytes, lang)} (${downloadPercent}%)`
-                        : ""}
-                    </span>
-                  </div>
-                  <div
-                    className="processing-progress"
-                    role="progressbar"
-                    aria-label={setS.downloading(download.item)}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={downloadPercent}
-                  >
-                    <div
-                      className="processing-progress__fill"
-                      style={{ width: `${downloadPercent}%` }}
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--compact"
-                    onClick={onCancelDownload}
-                  >
-                    <span>{setS.cancelDownload}</span>
-                  </button>
-                </div>
-              )}
 
               <div className="onboard-lang-row">
                 <span className="onboard-check-row__sub">
@@ -557,7 +566,7 @@ export function OnboardingView({
                           }
                         >
                           <span>
-                            {mode === "live" ? "Live" : "Post-call"}
+                            {mode === "live" ? setS.modeLive : setS.modePostCall}
                           </span>
                         </button>
                       ),

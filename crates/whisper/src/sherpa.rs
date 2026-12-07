@@ -1,9 +1,11 @@
 use std::{
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Deserialize;
@@ -99,6 +101,43 @@ pub fn parse_sherpa_stdout(stdout: &str) -> Result<Vec<String>, ServerError> {
     Ok(results)
 }
 
+fn build_sherpa_args(
+    model: &SherpaModelKind,
+    wav_paths: &[PathBuf],
+    threads: usize,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--decoding-method=greedy_search".into(),
+        format!("--num-threads={}", threads.clamp(1, 8)).into(),
+    ];
+    match model {
+        SherpaModelKind::GigaAmCtc {
+            model_path,
+            tokens_path,
+        } => {
+            args.push(format!("--nemo-ctc-model={}", model_path.display()).into());
+            args.push(format!("--tokens={}", tokens_path.display()).into());
+            args.push("--model-type=nemo_ctc".into());
+        }
+        SherpaModelKind::GigaAmRnnt {
+            encoder_path,
+            decoder_path,
+            joiner_path,
+            tokens_path,
+        } => {
+            args.push(format!("--encoder={}", encoder_path.display()).into());
+            args.push(format!("--decoder={}", decoder_path.display()).into());
+            args.push(format!("--joiner={}", joiner_path.display()).into());
+            args.push(format!("--tokens={}", tokens_path.display()).into());
+            args.push("--model-type=nemo_transducer".into());
+        }
+    }
+    for wav_path in wav_paths {
+        args.push(wav_path.as_os_str().to_os_string());
+    }
+    args
+}
+
 /// Runs a batch of 16 kHz mono WAV segments through `sherpa-onnx-offline`.
 pub fn transcribe_wav_batch(
     binary_path: &Path,
@@ -120,36 +159,10 @@ pub fn transcribe_wav_batch(
 
     let mut cmd = Command::new(binary_path);
     configure_sherpa_library_env(&mut cmd, binary_path);
-    cmd.arg("--decoding-method=greedy_search")
-        .arg(format!("--num-threads={}", threads.clamp(1, 8)));
-
-    match model {
-        SherpaModelKind::GigaAmCtc {
-            model_path,
-            tokens_path,
-        } => {
-            cmd.arg(format!("--nemo-ctc-model={}", model_path.display()))
-                .arg(format!("--tokens={}", tokens_path.display()));
-        }
-        SherpaModelKind::GigaAmRnnt {
-            encoder_path,
-            decoder_path,
-            joiner_path,
-            tokens_path,
-        } => {
-            cmd.arg(format!("--encoder={}", encoder_path.display()))
-                .arg(format!("--decoder={}", decoder_path.display()))
-                .arg(format!("--joiner={}", joiner_path.display()))
-                .arg(format!("--tokens={}", tokens_path.display()))
-                .arg("--model-type=nemo_transducer");
-        }
-    }
-
-    for wav_path in &wav_paths {
-        cmd.arg(wav_path);
-    }
-
-    cmd.stdin(Stdio::null());
+    cmd.args(build_sherpa_args(model, &wav_paths, threads));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -158,12 +171,59 @@ pub fn transcribe_wav_batch(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| ServerError::Spawn(format!("failed to launch sherpa-onnx-offline: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let timeout = Duration::from_secs(120);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(ServerError::Spawn(
+                        "sherpa-onnx-offline timed out after 120s".to_owned(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ServerError::Spawn(format!(
+                    "sherpa-onnx-offline wait failed: {err}"
+                )));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let tail: String = stderr
             .lines()
             .rev()
@@ -175,12 +235,12 @@ pub fn transcribe_wav_batch(
             .join(" | ");
         return Err(ServerError::Spawn(format!(
             "sherpa-onnx-offline exited with {}: {}",
-            output.status,
+            status,
             tail.trim()
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let parsed = parse_sherpa_stdout(&stdout)?;
     if parsed.len() != wav_chunks.len() {
         return Err(ServerError::Parse(format!(
@@ -196,6 +256,23 @@ pub fn transcribe_wav_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_nemo_ctc_flag_for_gigaam_ctc() {
+        let args = build_sherpa_args(
+            &SherpaModelKind::GigaAmCtc {
+                model_path: PathBuf::from("/m/model.int8.onnx"),
+                tokens_path: PathBuf::from("/m/tokens.txt"),
+            },
+            &[PathBuf::from("/tmp/seg_0000.wav")],
+            4,
+        );
+        let rendered: Vec<String> = args
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(rendered.contains(&"--model-type=nemo_ctc".to_owned()));
+    }
 
     #[test]
     fn parses_sherpa_json_lines_and_ignores_blanks() {

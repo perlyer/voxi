@@ -5,8 +5,8 @@ use voxi_whisper::{ModelId, WindowsEngineKind};
 
 use crate::{
     ai::{
-        test_connection as run_ai_connection_test, AiConnectionCheck, AiSettings, AnalysisPreset,
-        AskAnswer, AskHistoryTurn,
+        probe_local_servers, test_connection as run_ai_connection_test, AiConnectionCheck,
+        AiSettings, AnalysisPreset, AskAnswer, AskHistoryTurn, LocalAiProbe,
     },
     graph::{KnowledgeGraphView, ObsidianExportResult},
     platform::{self, UpdateCheckResult},
@@ -45,6 +45,11 @@ pub async fn analyze_recording(
     preset: Option<AnalysisPreset>,
 ) -> Result<DesktopViewState, String> {
     backend.analyze_recording(conversation_id, preset)
+}
+
+#[tauri::command]
+pub async fn cancel_analysis(backend: Backend<'_>) -> Result<DesktopViewState, String> {
+    Ok(backend.cancel_analysis())
 }
 
 #[tauri::command]
@@ -110,6 +115,20 @@ pub async fn test_ai_connection(ai: AiSettings) -> Result<AiConnectionCheck, Str
 }
 
 #[tauri::command]
+pub async fn probe_local_ai_servers() -> Result<Vec<LocalAiProbe>, String> {
+    tokio::task::spawn_blocking(probe_local_servers)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_default_microphone() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(platform::detect_default_microphone_name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn select_recording(
     backend: Backend<'_>,
     conversation_id: String,
@@ -131,7 +150,10 @@ pub async fn delete_recording(
     backend: Backend<'_>,
     conversation_id: String,
 ) -> Result<DesktopViewState, String> {
-    backend.delete_recording(conversation_id)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.delete_recording(conversation_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -143,6 +165,12 @@ pub async fn copy_transcript(app: AppHandle, backend: Backend<'_>) -> Result<(),
 #[tauri::command]
 pub async fn copy_analysis(app: AppHandle, backend: Backend<'_>) -> Result<(), String> {
     let text = backend.selected_analysis_markdown()?;
+    copy_on_main_if_macos(&app, text).await
+}
+
+#[tauri::command]
+pub async fn copy_full_note(app: AppHandle, backend: Backend<'_>) -> Result<(), String> {
+    let text = backend.selected_full_note_markdown()?;
     copy_on_main_if_macos(&app, text).await
 }
 
@@ -170,7 +198,10 @@ pub async fn update_settings(
     backend: Backend<'_>,
     settings: AppSettings,
 ) -> Result<DesktopViewState, String> {
-    let view = backend.update_settings(settings)?;
+    let backend = Arc::clone(backend.inner());
+    let view = tokio::task::spawn_blocking(move || backend.update_settings(settings))
+        .await
+        .map_err(|e| e.to_string())??;
     crate::sync_global_shortcut(&app, view.settings.global_shortcut_enabled);
     Ok(view)
 }
@@ -198,7 +229,10 @@ pub async fn download_sherpa_engine(backend: Backend<'_>) -> Result<DesktopViewS
 
 #[tauri::command]
 pub async fn get_storage_usage(backend: Backend<'_>) -> Result<Vec<StorageItem>, String> {
-    Ok(backend.list_storage_items())
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.list_storage_items())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -206,7 +240,10 @@ pub async fn delete_storage_items(
     backend: Backend<'_>,
     item_ids: Vec<String>,
 ) -> Result<DesktopViewState, String> {
-    backend.delete_storage_items(item_ids)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.delete_storage_items(item_ids))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -225,7 +262,10 @@ pub async fn check_preflight(backend: Backend<'_>) -> Result<DesktopViewState, S
 
 #[tauri::command]
 pub async fn copy_diagnostics(app: AppHandle, backend: Backend<'_>) -> Result<(), String> {
-    let report = backend.diagnostics_report();
+    let backend = Arc::clone(backend.inner());
+    let report = tokio::task::spawn_blocking(move || backend.diagnostics_report())
+        .await
+        .map_err(|e| e.to_string())?;
     copy_on_main_if_macos(&app, report).await
 }
 
@@ -242,7 +282,10 @@ pub async fn get_knowledge_graph(
     query: Option<String>,
     entity_kind: Option<String>,
 ) -> Result<KnowledgeGraphView, String> {
-    Ok(backend.knowledge_graph(query, entity_kind))
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.knowledge_graph(query, entity_kind))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

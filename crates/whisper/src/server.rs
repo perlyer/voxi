@@ -81,6 +81,11 @@ impl WhisperServer {
         let port = pick_free_port().map_err(|e| ServerError::Spawn(e.to_string()))?;
         let threads = recommended_threads(backend);
 
+        let log_path = std::env::temp_dir().join(format!("voxi-whisper-{port}.log"));
+        let stderr_cfg = std::fs::File::create(&log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+
         let mut cmd = Command::new(&server_path);
         cmd.arg("--host")
             .arg("127.0.0.1")
@@ -98,7 +103,7 @@ impl WhisperServer {
             .arg("0.60")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_cfg);
 
         if backend == BackendMode::Cpu {
             cmd.arg("-ng");
@@ -113,6 +118,10 @@ impl WhisperServer {
 
         let mut child = cmd.spawn().map_err(|e| ServerError::Spawn(e.to_string()))?;
 
+        let probe_client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .map_err(|e| ServerError::Spawn(e.to_string()))?;
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
@@ -122,21 +131,42 @@ impl WhisperServer {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(ServerError::Spawn(format!(
-                    "whisper-server exited during startup ({status})"
-                )));
+                let tail = std::fs::read_to_string(&log_path)
+                    .ok()
+                    .map(|t| {
+                        t.lines()
+                            .rev()
+                            .filter(|l| !l.trim().is_empty())
+                            .take(3)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .unwrap_or_default();
+                let _ = std::fs::remove_file(&log_path);
+                let msg = if tail.is_empty() {
+                    format!("whisper-server exited during startup ({status})")
+                } else {
+                    format!("whisper-server exited during startup ({status}): {tail}")
+                };
+                return Err(ServerError::Spawn(msg));
             }
-            if client
+            if let Ok(resp) = probe_client
                 .get(&probe_url)
                 .header("connection", "close")
                 .send()
-                .is_ok()
             {
-                break;
+                if resp.status().is_success() {
+                    let _ = std::fs::remove_file(&log_path);
+                    break;
+                }
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = std::fs::remove_file(&log_path);
                 return Err(ServerError::StartupTimeout);
             }
             std::thread::sleep(Duration::from_millis(120));
@@ -163,6 +193,7 @@ impl WhisperServer {
         &mut self,
         wav_bytes: Vec<u8>,
         language: &str,
+        prompt: Option<&str>,
     ) -> Result<Vec<RawWhisperSegment>, ServerError> {
         self.last_used = Instant::now();
         let url = format!("http://127.0.0.1:{}/inference", self.port);
@@ -172,13 +203,16 @@ impl WhisperServer {
             .map_err(|e| ServerError::Http(e.to_string()))?;
 
         let lang = normalize_whisper_language(language);
-        let form = Form::new()
+        let mut form = Form::new()
             .part("file", file_part)
             .text("response_format", "verbose_json")
             .text("language", lang.to_owned())
             .text("translate", "false")
             .text("temperature", "0.0")
             .text("temperature_inc", "0.2");
+        if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("prompt", p.to_owned());
+        }
 
         let response = self
             .client
@@ -265,26 +299,53 @@ impl WhisperServerManager {
         wav_bytes: Vec<u8>,
         language: &str,
     ) -> Result<Vec<RawWhisperSegment>, ServerError> {
+        self.transcribe_wav_with_prompt(server_path, model_path, backend, wav_bytes, language, None)
+    }
+
+    pub fn transcribe_wav_with_prompt(
+        &self,
+        server_path: &Path,
+        model_path: &Path,
+        backend: BackendMode,
+        wav_bytes: Vec<u8>,
+        language: &str,
+        prompt: Option<&str>,
+    ) -> Result<Vec<RawWhisperSegment>, ServerError> {
         let desired_key = ServerKey {
             server_path: server_path.to_path_buf(),
             model_path: model_path.to_path_buf(),
             backend,
         };
-        let mut guard = self.inner.lock().unwrap();
-        let needs_spawn = match guard.as_mut() {
-            Some(server) => server.key != desired_key || !server.is_alive(),
-            None => true,
-        };
-        if needs_spawn {
-            *guard = None;
-            let server =
-                WhisperServer::spawn(server_path.to_path_buf(), model_path.to_path_buf(), backend)?;
-            *guard = Some(server);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for attempt in 0..2 {
+            let needs_spawn = match guard.as_mut() {
+                Some(server) => server.key != desired_key || !server.is_alive(),
+                None => true,
+            };
+            if needs_spawn {
+                *guard = None;
+                let server = WhisperServer::spawn(
+                    server_path.to_path_buf(),
+                    model_path.to_path_buf(),
+                    backend,
+                )?;
+                *guard = Some(server);
+            }
+            let res = guard.as_mut().expect("server initialized").transcribe_wav(
+                wav_bytes.clone(),
+                language,
+                prompt,
+            );
+            match res {
+                Ok(segs) => return Ok(segs),
+                Err(ServerError::Http(_)) if attempt == 0 => {
+                    *guard = None;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        guard
-            .as_mut()
-            .expect("server initialized")
-            .transcribe_wav(wav_bytes, language)
+        unreachable!()
     }
 
     pub fn stop_if_idle(&self) {

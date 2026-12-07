@@ -320,12 +320,12 @@ pub fn sherpa_engine_asset() -> Option<SherpaEngineAsset> {
             sha256: "9fa9f41b28b961a32ff538ae640dd54f7e92c3c2942d1a41728f36153e747ce5",
             size_mb: 43,
         }),
-        ("windows", _) => Some(SherpaEngineAsset {
+        ("windows", "x86_64") => Some(SherpaEngineAsset {
             file_name: "sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-no-tts.tar.bz2",
             sha256: "e1536db1fcd1dde829f3cf26dfdbf60909aee6984983f6cd16b03b1352ac43fc",
             size_mb: 30,
         }),
-        ("linux", _) => Some(SherpaEngineAsset {
+        ("linux", "x86_64") => Some(SherpaEngineAsset {
             file_name: "sherpa-onnx-v2.0.3-linux-x64-shared-no-tts.tar.bz2",
             sha256: "c16987540bc90cd10bab271023b2dcfb0864892b5af74cb1c9a9c7f1c4efe3af",
             size_mb: 27,
@@ -796,13 +796,12 @@ impl WhisperAssets {
             )
         })?;
         let sherpa_root = self.managed_sherpa_engine_dir();
-        if sherpa_root.exists() {
-            fs::remove_dir_all(&sherpa_root)?;
-        }
-        fs::create_dir_all(&sherpa_root)?;
-        let archive_path = sherpa_root.join(asset.file_name);
+        let staging_dir = sherpa_root.with_file_name("sherpa.downloading");
+        let _ = fs::remove_dir_all(&staging_dir);
+        fs::create_dir_all(&staging_dir)?;
+        let archive_path = staging_dir.join(asset.file_name);
         let url = asset.download_url();
-        download_verified_file(
+        let res = download_verified_file(
             &url,
             &archive_path,
             asset.sha256,
@@ -810,9 +809,26 @@ impl WhisperAssets {
             cancel,
             &mut on_progress,
         )
-        .await?;
-        extract_tar_bz2_safely(&archive_path, &sherpa_root)?;
+        .await;
+        if let Err(err) = res {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+        if let Err(err) = extract_tar_bz2_safely(&archive_path, &staging_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
         let _ = fs::remove_file(&archive_path);
+        if find_file_recursive(&staging_dir, sherpa_binary_name()).is_none() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(AssetError::Archive(
+                "sherpa-onnx-offline binary not found in archive".to_owned(),
+            ));
+        }
+        if sherpa_root.exists() {
+            fs::remove_dir_all(&sherpa_root)?;
+        }
+        fs::rename(&staging_dir, &sherpa_root)?;
         find_file_recursive(&sherpa_root, sherpa_binary_name()).ok_or_else(|| {
             AssetError::Archive("sherpa-onnx-offline binary not found in archive".to_owned())
         })
@@ -870,14 +886,23 @@ where
 
     let client = reqwest::Client::builder()
         .user_agent("Voxi/0.1")
+        .connect_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| AssetError::Network(e.to_string()))?;
 
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| AssetError::Network(e.to_string()))?;
+    let send_fut = client.get(url).send();
+    tokio::pin!(send_fut);
+    let mut response = loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(AssetError::Cancelled);
+        }
+        tokio::select! {
+            res = &mut send_fut => {
+                break res.map_err(|e| AssetError::Network(e.to_string()))?;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+    };
 
     if !response.status().is_success() {
         return Err(AssetError::Network(format!("HTTP {}", response.status())));
@@ -887,6 +912,8 @@ where
     let mut file = tokio::fs::File::create(&part).await?;
     let mut hasher = Sha256::new();
     let mut received_bytes = 0_u64;
+    let mut last_emit = std::time::Instant::now();
+    let mut idle_elapsed = std::time::Duration::ZERO;
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -894,26 +921,52 @@ where
             let _ = fs::remove_file(&part);
             return Err(AssetError::Cancelled);
         }
-        match response
-            .chunk()
-            .await
-            .map_err(|e| AssetError::Network(e.to_string()))?
-        {
+        let next_chunk = tokio::select! {
+            chunk = response.chunk() => {
+                idle_elapsed = std::time::Duration::ZERO;
+                chunk.map_err(|e| {
+                    let _ = fs::remove_file(&part);
+                    AssetError::Network(e.to_string())
+                })?
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                idle_elapsed += std::time::Duration::from_millis(250);
+                if idle_elapsed >= std::time::Duration::from_secs(60) {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                    return Err(AssetError::Network("download read timed out".to_owned()));
+                }
+                continue;
+            }
+        };
+        match next_chunk {
             Some(chunk) => {
-                file.write_all(&chunk).await?;
+                if let Err(err) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                    return Err(err.into());
+                }
                 hasher.update(&chunk);
                 received_bytes += chunk.len() as u64;
-                on_progress(DownloadProgress {
-                    item: item_label.to_owned(),
-                    received_bytes,
-                    total_bytes,
-                });
+                if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                    on_progress(DownloadProgress {
+                        item: item_label.to_owned(),
+                        received_bytes,
+                        total_bytes,
+                    });
+                    last_emit = std::time::Instant::now();
+                }
             }
             None => break,
         }
     }
 
-    file.flush().await?;
+    on_progress(DownloadProgress {
+        item: item_label.to_owned(),
+        received_bytes,
+        total_bytes,
+    });
+    file.sync_all().await?;
     drop(file);
 
     let actual_sha = format!("{:x}", hasher.finalize());

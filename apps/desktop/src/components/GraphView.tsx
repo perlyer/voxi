@@ -15,7 +15,7 @@ import {
 import { IconClose, IconSearch, IconSparkles } from "./icons";
 
 export interface GraphViewProps {
-  refreshKey: number;
+  refreshKey: string | number;
   uiLanguage?: string;
   aiConfigured?: boolean;
   analyzingConversationId?: string | null;
@@ -302,6 +302,10 @@ export function GraphView({
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const panRef = useRef(pan);
+  panRef.current = pan;
   const [draggedPositions, setDraggedPositions] = useState<
     Record<string, { x: number; y: number }>
   >({});
@@ -335,7 +339,22 @@ export function GraphView({
       .then((data) => {
         if (cancelled) return;
         setRawGraph(data);
-        setDraggedPositions({});
+        setDraggedPositions((prev) => {
+          const validKeys = new Set<string>([
+            ...data.entities.map((e) => `e:${e.id}`),
+            ...data.conversations.map((c) => `c:${c.conversation_id}`),
+          ]);
+          const next: Record<string, { x: number; y: number }> = {};
+          let changed = false;
+          for (const [k, pos] of Object.entries(prev)) {
+            if (validKeys.has(k)) {
+              next[k] = pos;
+            } else {
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
         setLoading(false);
         setSelected((prev) => {
           if (!prev) return null;
@@ -485,10 +504,12 @@ export function GraphView({
       const width = Math.max(320, wrap.clientWidth);
       const height = Math.max(260, wrap.clientHeight);
       const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetW = Math.round(width * dpr);
+      const targetH = Math.round(height * dpr);
 
-      if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-        canvas.width = width * dpr;
-        canvas.height = height * dpr;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
 
       ctx.save();
@@ -749,11 +770,17 @@ export function GraphView({
     const rect = canvas.getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
-    const cx = wrap.clientWidth / 2 + pan.x;
-    const cy = wrap.clientHeight / 2 + pan.y;
+    const width = Math.max(320, wrap.clientWidth);
+    const height = Math.max(260, wrap.clientHeight);
+    const cx = width / 2 + pan.x;
+    const cy = height / 2 + pan.y;
 
-    for (let i = layout.nodes.length - 1; i >= 0; i -= 1) {
-      const node = layout.nodes[i];
+    const orderedNodes = [
+      ...layout.nodes.filter((n) => n.type === "conversation"),
+      ...layout.nodes.filter((n) => n.type === "entity"),
+    ];
+    for (let i = orderedNodes.length - 1; i >= 0; i -= 1) {
+      const node = orderedNodes[i];
       const pos = mergedPositions.get(node.key);
       if (!pos) continue;
       const sx = cx + pos.x * zoom;
@@ -791,7 +818,11 @@ export function GraphView({
         moved: false,
       };
     }
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore if pointer capture isn't supported.
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -825,9 +856,13 @@ export function GraphView({
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = dragStateRef.current;
     dragStateRef.current = null;
-    e.currentTarget.releasePointerCapture?.(e.pointerId);
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore if pointer capture wasn't active.
+    }
 
-    if (drag && !drag.moved) {
+    if (drag && !drag.moved && e.type !== "pointercancel") {
       const hit = hitTestNode(e.clientX, e.clientY);
       if (hit) {
         if (hit.type === "entity") {
@@ -897,10 +932,9 @@ export function GraphView({
 
   const quickCallHits = useMemo(() => {
     if (!trimmedInput) return [];
-    const matches = graph.conversations.filter((c) =>
-      c.title.toLowerCase().includes(trimmedInput),
-    );
-    return (matches.length > 0 ? matches : graph.conversations).slice(0, 6);
+    return graph.conversations
+      .filter((c) => c.title.toLowerCase().includes(trimmedInput))
+      .slice(0, 6);
   }, [graph.conversations, trimmedInput]);
 
   const hasFilters =
@@ -916,8 +950,25 @@ export function GraphView({
     if (!canvas || isEmpty) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const delta = e.deltaY < 0 ? 1.08 : 0.92;
-      setZoom((z) => Math.max(0.42, Math.min(2.6, z * delta)));
+      const wrap = wrapRef.current;
+      const curZoom = zoomRef.current;
+      const curPan = panRef.current;
+      const factor = e.deltaY < 0 ? 1.08 : 0.92;
+      const nextZoom = Math.max(0.42, Math.min(2.6, curZoom * factor));
+      if (wrap && nextZoom !== curZoom) {
+        const rect = canvas.getBoundingClientRect();
+        const width = Math.max(320, wrap.clientWidth);
+        const height = Math.max(260, wrap.clientHeight);
+        const px = e.clientX - rect.left;
+        const py = e.clientY - rect.top;
+        const wx = (px - width / 2 - curPan.x) / curZoom;
+        const wy = (py - height / 2 - curPan.y) / curZoom;
+        setPan({
+          x: px - width / 2 - wx * nextZoom,
+          y: py - height / 2 - wy * nextZoom,
+        });
+      }
+      setZoom(nextZoom);
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
@@ -942,6 +993,7 @@ export function GraphView({
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
             onPointerLeave={() => setHoveredKey(null)}
             onDoubleClick={handleDoubleClick}
           />

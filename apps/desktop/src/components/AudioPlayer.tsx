@@ -35,6 +35,78 @@ export interface AudioPlayerProps {
   onTimeChange?: (ms: number, playing: boolean) => void;
 }
 
+const PLAYER_SPEED_KEY = "voxi.player_speed";
+const PLAYER_POSITIONS_KEY = "voxi.player_positions";
+const LONG_CALL_RESUME_MIN_MS = 60_000;
+
+function readSavedSpeedIdx(): number {
+  try {
+    const raw = window.localStorage.getItem(PLAYER_SPEED_KEY);
+    if (!raw) return 0;
+    const speed = Number(raw);
+    const idx = SPEEDS.indexOf(speed as (typeof SPEEDS)[number]);
+    return idx >= 0 ? idx : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeSavedSpeedIdx(idx: number): void {
+  try {
+    const speed = SPEEDS[idx];
+    if (speed) {
+      window.localStorage.setItem(PLAYER_SPEED_KEY, String(speed));
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function readPositionsMap(): Record<string, { ms: number; at: number }> {
+  try {
+    const raw = window.localStorage.getItem(PLAYER_POSITIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readSavedPositionMs(conversationId: string, durationMs: number): number {
+  if (durationMs < LONG_CALL_RESUME_MIN_MS) return 0;
+  const entry = readPositionsMap()[conversationId];
+  if (!entry || typeof entry.ms !== "number") return 0;
+  if (entry.ms <= 2_000 || entry.ms >= durationMs - 3_000) return 0;
+  return entry.ms;
+}
+
+function writeSavedPositionMs(
+  conversationId: string,
+  ms: number,
+  durationMs: number,
+): void {
+  if (!conversationId || durationMs < LONG_CALL_RESUME_MIN_MS) return;
+  try {
+    const map = readPositionsMap();
+    if (ms <= 2_000 || ms >= durationMs - 3_000) {
+      if (!(conversationId in map)) return;
+      delete map[conversationId];
+    } else {
+      map[conversationId] = { ms: Math.round(ms), at: Date.now() };
+      const entries = Object.entries(map).sort((a, b) => b[1].at - a[1].at);
+      if (entries.length > 50) {
+        for (const [oldId] of entries.slice(50)) {
+          delete map[oldId];
+        }
+      }
+    }
+    window.localStorage.setItem(PLAYER_POSITIONS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 const SPEEDS = [1, 1.25, 1.5, 2] as const;
 const WAVE_BAR_COUNT = 64;
 
@@ -202,24 +274,41 @@ export function AudioPlayer({
   const waveRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
   const wantPlayingRef = useRef(false);
+  const playTokenRef = useRef(0);
   const retriedRef = useRef<{ mic: boolean; sys: boolean }>({ mic: false, sys: false });
   const retryTimersRef = useRef<{ mic: number | null; sys: number | null }>({
     mic: null,
     sys: null,
   });
   const prevConvIdRef = useRef(conversationId);
+  const lastAppliedSeekSeqRef = useRef<number | null>(null);
+  const lastReportedTimeRef = useRef<{ ms: number; playing: boolean; at: number }>({
+    ms: -1,
+    playing: false,
+    at: 0,
+  });
+  const initialResumeMs = useRef<number | null>(null);
+  if (initialResumeMs.current === null) {
+    initialResumeMs.current =
+      seekRequest?.ms ?? readSavedPositionMs(conversationId, durationMs);
+  }
+  const lastSavedPosAtRef = useRef(0);
+  const currentMsRef = useRef(initialResumeMs.current);
   const pendingMediaSeekRef = useRef<{ sec: number; autoplay: boolean } | null>(
     seekRequest
       ? { sec: Math.max(0, seekRequest.ms / 1000), autoplay: seekRequest.autoplay }
-      : null,
+      : initialResumeMs.current > 0
+        ? { sec: initialResumeMs.current / 1000, autoplay: false }
+        : null,
   );
 
   const [playing, setPlaying] = useState(false);
-  const [currentMs, setCurrentMs] = useState(() => seekRequest?.ms ?? 0);
+  const [currentMs, setCurrentMs] = useState(() => initialResumeMs.current ?? 0);
+  currentMsRef.current = currentMs;
   const [mediaDurationMs, setMediaDurationMs] = useState(durationMs);
   const [micMuted, setMicMuted] = useState(false);
   const [sysMuted, setSysMuted] = useState(false);
-  const [speedIdx, setSpeedIdx] = useState(0);
+  const [speedIdx, setSpeedIdx] = useState(readSavedSpeedIdx);
   const [micReady, setMicReady] = useState(!audioTracks.microphone);
   const [sysReady, setSysReady] = useState(!audioTracks.system);
   const [micError, setMicError] = useState(false);
@@ -260,22 +349,39 @@ export function AudioPlayer({
     return els;
   }, [audioTracks.microphone, audioTracks.system]);
 
+  const effectiveDurationMs = Math.max(mediaDurationMs, durationMs);
+  const effectiveDurationRef = useRef(effectiveDurationMs);
+  effectiveDurationRef.current = effectiveDurationMs;
+
   const pauseAll = useCallback(() => {
+    playTokenRef.current += 1;
     wantPlayingRef.current = false;
     for (const el of getActiveElements()) {
       el.pause?.();
     }
+    writeSavedPositionMs(
+      conversationId,
+      currentMsRef.current,
+      effectiveDurationRef.current,
+    );
     setPlaying(false);
-  }, [getActiveElements]);
+  }, [getActiveElements, conversationId]);
 
   const playAll = useCallback(async () => {
     const els = getActiveElements();
     if (els.length === 0) return;
+    const token = ++playTokenRef.current;
     wantPlayingRef.current = true;
     setMicError(false);
     setSysError(false);
     retriedRef.current = { mic: false, sys: false };
-    const targetSec = Math.max(0, currentMs / 1000);
+    const atEnd =
+      effectiveDurationMs > 0 && currentMs >= effectiveDurationMs - 150;
+    const startMs = atEnd ? 0 : currentMs;
+    if (atEnd) {
+      setCurrentMs(0);
+    }
+    const targetSec = Math.max(0, startMs / 1000);
     for (const el of els) {
       if (el.error) {
         try {
@@ -303,6 +409,12 @@ export function AudioPlayer({
         return res instanceof Promise ? res : Promise.resolve();
       }),
     );
+    if (token !== playTokenRef.current || !wantPlayingRef.current) {
+      for (const el of els) {
+        el.pause?.();
+      }
+      return;
+    }
     const anyPlayed = results.some((r) => r.status === "fulfilled");
     setPlaying(anyPlayed);
     if (!anyPlayed) {
@@ -310,10 +422,18 @@ export function AudioPlayer({
       if (audioTracks.microphone) setMicError(true);
       if (audioTracks.system) setSysError(true);
     }
-  }, [audioTracks.microphone, audioTracks.system, getActiveElements, currentMs, speed]);
+  }, [
+    audioTracks.microphone,
+    audioTracks.system,
+    getActiveElements,
+    currentMs,
+    effectiveDurationMs,
+    speed,
+  ]);
 
   const seekTo = useCallback(
     async (ms: number, autoplay: boolean) => {
+      const token = ++playTokenRef.current;
       const total = Math.max(mediaDurationMs, durationMs);
       const clampedMs = Math.max(0, total > 0 ? Math.min(ms, total) : ms);
       setCurrentMs(clampedMs);
@@ -342,6 +462,12 @@ export function AudioPlayer({
             return res instanceof Promise ? res : Promise.resolve();
           }),
         );
+        if (token !== playTokenRef.current || !wantPlayingRef.current) {
+          for (const el of els) {
+            el.pause?.();
+          }
+          return;
+        }
         setPlaying(results.some((r) => r.status === "fulfilled"));
       }
     },
@@ -361,18 +487,35 @@ export function AudioPlayer({
 
   useEffect(() => clearRetryTimers, [clearRetryTimers]);
 
+  useEffect(() => {
+    const micEl = micRef.current;
+    const sysEl = sysRef.current;
+    const convId = conversationId;
+    return () => {
+      wantPlayingRef.current = false;
+      writeSavedPositionMs(convId, currentMsRef.current, effectiveDurationRef.current);
+      if (micEl && !micEl.paused) micEl.pause?.();
+      if (sysEl && !sysEl.paused) sysEl.pause?.();
+    };
+  }, [micSrc, sysSrc, conversationId]);
+
   // Reset state cleanly only when switching to another conversation.
   useEffect(() => {
     if (prevConvIdRef.current === conversationId) return;
     prevConvIdRef.current = conversationId;
+    playTokenRef.current += 1;
     clearRetryTimers();
     wantPlayingRef.current = false;
+    lastAppliedSeekSeqRef.current = null;
     retriedRef.current = { mic: false, sys: false };
+    const resumedMs = seekRequest?.ms ?? readSavedPositionMs(conversationId, durationMs);
     pendingMediaSeekRef.current = seekRequest
       ? { sec: Math.max(0, seekRequest.ms / 1000), autoplay: seekRequest.autoplay }
-      : null;
+      : resumedMs > 0
+        ? { sec: resumedMs / 1000, autoplay: false }
+        : null;
     setPlaying(false);
-    setCurrentMs(seekRequest?.ms ?? 0);
+    setCurrentMs(resumedMs);
     setMediaDurationMs(durationMs);
     setMicReady(!audioTracks.microphone);
     setSysReady(!audioTracks.system);
@@ -404,16 +547,34 @@ export function AudioPlayer({
       sysRef.current.muted = sysMuted;
       sysRef.current.playbackRate = speed;
     }
-  }, [micMuted, sysMuted, speed]);
+  }, [micMuted, sysMuted, speed, micSrc, sysSrc]);
 
   useEffect(() => {
     if (!seekRequest) return;
+    if (lastAppliedSeekSeqRef.current === seekRequest.seq) return;
+    lastAppliedSeekSeqRef.current = seekRequest.seq;
     void seekTo(seekRequest.ms, seekRequest.autoplay);
   }, [seekRequest, seekTo]);
 
   useEffect(() => {
-    onTimeChange?.(currentMs, playing);
-  }, [currentMs, playing, onTimeChange]);
+    const now = Date.now();
+    if (
+      playing &&
+      effectiveDurationMs >= LONG_CALL_RESUME_MIN_MS &&
+      now - lastSavedPosAtRef.current >= 2_000
+    ) {
+      lastSavedPosAtRef.current = now;
+      writeSavedPositionMs(conversationId, currentMs, effectiveDurationMs);
+    }
+    if (!onTimeChange) return;
+    const prev = lastReportedTimeRef.current;
+    const playingChanged = prev.playing !== playing;
+    const jumped = Math.abs(currentMs - prev.ms) > 1000;
+    if (!playing || playingChanged || jumped || now - prev.at >= 250) {
+      lastReportedTimeRef.current = { ms: currentMs, playing, at: now };
+      onTimeChange(currentMs, playing);
+    }
+  }, [currentMs, playing, onTimeChange, conversationId, effectiveDurationMs]);
 
   const shortcutRef = useRef({
     playing,
@@ -428,6 +589,9 @@ export function AudioPlayer({
     if (!micSrc && !sysSrc) return;
     const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+        return;
+      }
       const target = e.target;
       if (
         target instanceof HTMLElement &&
@@ -437,7 +601,9 @@ export function AudioPlayer({
           target.tagName === "BUTTON" ||
           target.tagName === "A" ||
           target.isContentEditable ||
-          target.closest('[role="dialog"], [role="menu"], [role="listbox"]') !== null)
+          target.closest(
+            '[role="dialog"], [role="menu"], [role="listbox"], [role="slider"], [role="tab"], [role="combobox"], [role="switch"]',
+          ) !== null)
       ) {
         return;
       }
@@ -466,7 +632,6 @@ export function AudioPlayer({
     return () => window.removeEventListener("keydown", onWindowKeyDown);
   }, [micSrc, sysSrc]);
 
-  const effectiveDurationMs = Math.max(mediaDurationMs, durationMs);
   const safeSliderMax = Math.max(1000, effectiveDurationMs);
   const progressRatio =
     effectiveDurationMs > 0
@@ -477,7 +642,7 @@ export function AudioPlayer({
     WAVE_BAR_COUNT - 1,
     Math.floor(progressRatio * WAVE_BAR_COUNT),
   );
-  const masterTrack = audioTracks.microphone ? "mic" : "sys";
+  const masterTrack = audioTracks.microphone && !micError ? "mic" : "sys";
 
   useEffect(() => {
     if (!playing || typeof requestAnimationFrame !== "function") return;
@@ -556,18 +721,16 @@ export function AudioPlayer({
     }
 
     const pending = pendingMediaSeekRef.current;
-    const els = getActiveElements();
-    if (pending) {
-      for (const item of els) {
-        if (item.readyState >= 1) {
-          try {
-            item.currentTime = pending.sec;
-          } catch {
-            // Ignore transient seek errors.
-          }
+    if (pending && el) {
+      if (el.readyState >= 1) {
+        try {
+          el.currentTime = pending.sec;
+        } catch {
+          // Ignore transient seek errors.
         }
-        item.playbackRate = speed;
       }
+      el.playbackRate = speed;
+      const els = getActiveElements();
       if (els.length > 0 && els.every((item) => item.readyState >= 1)) {
         pendingMediaSeekRef.current = null;
       }
@@ -589,7 +752,9 @@ export function AudioPlayer({
       el.playbackRate = speed;
       void Promise.resolve(el.play?.())
         .then(() => {
-          setPlaying(true);
+          if (wantPlayingRef.current) {
+            setPlaying(true);
+          }
         })
         .catch(() => {});
     }
@@ -641,7 +806,20 @@ export function AudioPlayer({
     const ratio = ratioFromClientX(e.clientX);
     setHoverRatio(ratio);
     if (draggingRef.current) {
-      void seekTo(Math.round(ratio * safeSliderMax), playing);
+      const total = Math.max(mediaDurationMs, durationMs);
+      const rawMs = Math.round(ratio * safeSliderMax);
+      const clampedMs = Math.max(0, total > 0 ? Math.min(rawMs, total) : rawMs);
+      setCurrentMs(clampedMs);
+      const sec = clampedMs / 1000;
+      for (const el of getActiveElements()) {
+        if (el.readyState >= 1) {
+          try {
+            el.currentTime = sec;
+          } catch {
+            // Safe before metadata ready.
+          }
+        }
+      }
     }
   };
 
@@ -659,23 +837,41 @@ export function AudioPlayer({
   const handleWaveKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "ArrowLeft") {
       e.preventDefault();
+      e.stopPropagation();
       void seekTo(currentMs - 5_000, playing);
     } else if (e.key === "ArrowRight") {
       e.preventDefault();
+      e.stopPropagation();
       void seekTo(currentMs + 5_000, playing);
     } else if (e.key === "Home") {
       e.preventDefault();
+      e.stopPropagation();
       void seekTo(0, playing);
     } else if (e.key === "End") {
       e.preventDefault();
+      e.stopPropagation();
       void seekTo(safeSliderMax, playing);
     } else if (e.key === " " || e.key === "Enter") {
       e.preventDefault();
+      e.stopPropagation();
       if (playing) {
         pauseAll();
       } else {
         void playAll();
       }
+    }
+  };
+
+  const handleTrackEnded = () => {
+    const mic = audioTracks.microphone ? micRef.current : null;
+    const sys = audioTracks.system ? sysRef.current : null;
+    const micDone = !mic || mic.ended || mic.paused || micError;
+    const sysDone = !sys || sys.ended || sys.paused || sysError;
+    if (micDone && sysDone) {
+      wantPlayingRef.current = false;
+      writeSavedPositionMs(conversationId, 0, effectiveDurationMs);
+      setPlaying(false);
+      setCurrentMs(effectiveDurationMs);
     }
   };
 
@@ -704,11 +900,7 @@ export function AudioPlayer({
           onLoadedMetadata={() => handleTrackReady("mic")}
           onCanPlay={() => handleTrackReady("mic")}
           onTimeUpdate={() => handleTimeUpdate("mic")}
-          onEnded={() => {
-            wantPlayingRef.current = false;
-            setPlaying(false);
-            setCurrentMs(effectiveDurationMs);
-          }}
+          onEnded={handleTrackEnded}
           onError={() => handleTrackError("mic")}
         />
       )}
@@ -720,13 +912,7 @@ export function AudioPlayer({
           onLoadedMetadata={() => handleTrackReady("sys")}
           onCanPlay={() => handleTrackReady("sys")}
           onTimeUpdate={() => handleTimeUpdate("sys")}
-          onEnded={() => {
-            if (!audioTracks.microphone) {
-              wantPlayingRef.current = false;
-              setPlaying(false);
-              setCurrentMs(effectiveDurationMs);
-            }
-          }}
+          onEnded={handleTrackEnded}
           onError={() => handleTrackError("sys")}
         />
       )}
@@ -819,7 +1005,13 @@ export function AudioPlayer({
             className={`audio-player__speed${speed !== 1 ? " is-boosted" : ""}`}
             aria-label={s.speedLabel}
             title={s.speedLabel}
-            onClick={() => setSpeedIdx((i) => (i + 1) % SPEEDS.length)}
+            onClick={() =>
+              setSpeedIdx((i) => {
+                const next = (i + 1) % SPEEDS.length;
+                writeSavedSpeedIdx(next);
+                return next;
+              })
+            }
           >
             {speed}×
           </button>

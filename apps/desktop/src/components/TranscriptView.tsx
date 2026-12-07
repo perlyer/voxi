@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 
 import { exportObsidian } from "../api";
 import type { PendingAction } from "../hooks/useDesktopState";
@@ -37,18 +45,27 @@ export interface TranscriptViewProps {
   recordingStatus: string | null;
   canTranscribe: boolean;
   aiConfigured: boolean;
+  aiModel?: string;
+  aiModelChoices?: readonly string[];
   defaultAnalysisPreset?: AnalysisPreset;
   analyzing: boolean;
+  analysisStage?: string | null;
   initialSeek?: { ms: number; seq: number } | null;
   pending: PendingAction;
   copyFlashKey: number;
   pathCopyFlashKey: number;
   uiLanguage?: string;
+  searchInputRef?: RefObject<HTMLInputElement>;
   onRenameRecording: (title: string | null) => void;
   onRenameSpeaker?: (oldName: string, newName: string) => void;
   onReTranscribe: () => void;
   onAnalyze: (preset?: AnalysisPreset) => void;
+  onChangeAiModel?: (model: string) => void;
+  onChangeDefaultPreset?: (preset: AnalysisPreset) => void;
+  onCancelAnalyze?: () => void;
+  onSeekConsumed?: () => void;
   onCopyAnalysis: () => void;
+  onCopyFullNote?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
   onOpenSettings: (category?: "speech" | "ai") => void;
   onOpenRecording: (conversationId: string) => void;
@@ -86,6 +103,33 @@ function findTurnIndexForTimestamp(
     }
   }
   return bestIdx;
+}
+
+function renderHighlightedText(text: string, normalizedQuery: string): ReactNode {
+  if (!normalizedQuery) return text;
+  const lower = text.toLowerCase();
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let matchIdx = lower.indexOf(normalizedQuery, cursor);
+  let key = 0;
+  while (matchIdx !== -1) {
+    if (matchIdx > cursor) {
+      nodes.push(text.slice(cursor, matchIdx));
+    }
+    const end = matchIdx + normalizedQuery.length;
+    nodes.push(
+      <mark key={key++} className="turn-mark">
+        {text.slice(matchIdx, end)}
+      </mark>,
+    );
+    cursor = end;
+    matchIdx = lower.indexOf(normalizedQuery, cursor);
+  }
+  if (nodes.length === 0) return text;
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return nodes;
 }
 
 function IconCopy() {
@@ -160,18 +204,27 @@ export function TranscriptView({
   recordingStatus,
   canTranscribe,
   aiConfigured,
+  aiModel,
+  aiModelChoices,
   defaultAnalysisPreset = "auto",
   analyzing,
+  analysisStage = null,
   initialSeek = null,
   pending,
   copyFlashKey,
   pathCopyFlashKey,
   uiLanguage,
+  searchInputRef,
   onRenameRecording,
   onRenameSpeaker,
   onReTranscribe,
   onAnalyze,
+  onChangeAiModel,
+  onChangeDefaultPreset,
+  onCancelAnalyze,
+  onSeekConsumed,
   onCopyAnalysis,
+  onCopyFullNote,
   onNotify,
   onOpenSettings,
   onOpenRecording,
@@ -202,6 +255,9 @@ export function TranscriptView({
   );
   const [playbackMs, setPlaybackMs] = useState(0);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
+  const [followPlayback, setFollowPlayback] = useState(true);
+  const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
+  const [actionsCopied, setActionsCopied] = useState(false);
   const [exportingObsidian, setExportingObsidian] = useState(false);
   const [analysisPreset, setAnalysisPreset] = useState<AnalysisPreset>(
     defaultAnalysisPreset,
@@ -240,6 +296,23 @@ export function TranscriptView({
   const lastConvIdRef = useRef(conversationId);
   const lastAppliedSeekSeqRef = useRef<number | null>(initialSeek?.seq ?? null);
   const turnRefs = useRef<Array<HTMLLIElement | null>>([]);
+  const onSeekConsumedRef = useRef(onSeekConsumed);
+  onSeekConsumedRef.current = onSeekConsumed;
+  const lastAutoScrolledTurnRef = useRef<number | null>(null);
+  const programmaticScrollAtRef = useRef(0);
+  const turnCopiedTimerRef = useRef<number | null>(null);
+  const actionsCopiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (turnCopiedTimerRef.current !== null) {
+        window.clearTimeout(turnCopiedTimerRef.current);
+      }
+      if (actionsCopiedTimerRef.current !== null) {
+        window.clearTimeout(actionsCopiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setDraftTitle(recordingTitle ?? "");
@@ -261,6 +334,11 @@ export function TranscriptView({
     );
     setPlaybackMs(0);
     setIsAudioPlaying(false);
+    lastAutoScrolledTurnRef.current = null;
+    if (initialSeek) {
+      lastAppliedSeekSeqRef.current = initialSeek.seq;
+      onSeekConsumedRef.current?.();
+    }
   }, [conversationId, initialSeek, audioTracks.microphone, audioTracks.system]);
 
   const hasAudio =
@@ -286,9 +364,11 @@ export function TranscriptView({
     }
     lastAppliedSeekSeqRef.current = initialSeek.seq;
     setQuery("");
+    setSpeakerFilter(null);
     setActiveTab("transcript");
     setPendingJumpTs(initialSeek.ms);
     triggerAudioSeek(initialSeek.ms, true);
+    onSeekConsumedRef.current?.();
   }, [initialSeek, triggerAudioSeek]);
 
   useEffect(() => {
@@ -305,6 +385,7 @@ export function TranscriptView({
     if (idx < 0) return;
 
     setHighlightedIdx(idx);
+    programmaticScrollAtRef.current = Date.now();
     turnRefs.current[idx]?.scrollIntoView?.({
       block: "center",
       behavior: "smooth",
@@ -318,6 +399,7 @@ export function TranscriptView({
 
   const jumpToTimestamp = (timestampMs: number) => {
     setQuery("");
+    setSpeakerFilter(null);
     setActiveTab("transcript");
     setPendingJumpTs(timestampMs);
     triggerAudioSeek(timestampMs, true);
@@ -356,14 +438,47 @@ export function TranscriptView({
       ? s.transcribe
       : s.reTranscribe;
   const analyzeLabel = analysis ? s.reAnalyzeBtn : s.analyzeBtn;
-  const filteredTurns = turns.filter((t) => {
-    if (speakerFilter !== null && t.speaker !== speakerFilter) return false;
-    if (!normalizedQuery) return true;
-    return (
-      t.text.toLowerCase().includes(normalizedQuery) ||
-      t.speaker.toLowerCase().includes(normalizedQuery)
+  const indexedFilteredTurns = useMemo(
+    () =>
+      turns
+        .map((turn, origIndex) => ({ turn, origIndex }))
+        .filter(({ turn }) => {
+          if (speakerFilter !== null && turn.speaker !== speakerFilter) {
+            return false;
+          }
+          if (!normalizedQuery) return true;
+          return (
+            turn.text.toLowerCase().includes(normalizedQuery) ||
+            turn.speaker.toLowerCase().includes(normalizedQuery)
+          );
+        }),
+    [turns, speakerFilter, normalizedQuery],
+  );
+  const activePlayingOrigIdx = useMemo(() => {
+    if (!isAudioPlaying) return null;
+    const found = indexedFilteredTurns.find(
+      ({ turn }) => playbackMs >= turn.start_ms && playbackMs <= turn.end_ms + 350,
     );
-  });
+    return found ? found.origIndex : null;
+  }, [isAudioPlaying, indexedFilteredTurns, playbackMs]);
+
+  useEffect(() => {
+    if (
+      activeTab !== "transcript" ||
+      !followPlayback ||
+      activePlayingOrigIdx === null ||
+      lastAutoScrolledTurnRef.current === activePlayingOrigIdx
+    ) {
+      return;
+    }
+    lastAutoScrolledTurnRef.current = activePlayingOrigIdx;
+    programmaticScrollAtRef.current = Date.now();
+    turnRefs.current[activePlayingOrigIdx]?.scrollIntoView?.({
+      block: "nearest",
+      behavior: "smooth",
+    });
+  }, [activePlayingOrigIdx, followPlayback, activeTab]);
+
   const showTabs = turns.length > 0 || analysis !== null || analyzing;
 
   const entityKindLabel = (kind: string): string => {
@@ -428,7 +543,6 @@ export function TranscriptView({
                   ? s.analyzeTooltipReady
                   : s.analyzeTooltipSetup
             }
-            title={aiConfigured ? s.analyzeTooltipReady : s.analyzeTooltipSetup}
             onClick={
               aiConfigured
                 ? () => onAnalyze(analysisPreset)
@@ -442,8 +556,11 @@ export function TranscriptView({
             type="button"
             className={`transcript-icon-btn${pending === "re_transcribe" ? " is-spinning" : ""}`}
             aria-label={retranscribeLabel}
-            data-tooltip={retranscribeLabel}
-            title={canTranscribe ? s.reTranscribeTooltipReady : s.reTranscribeTooltipSetup}
+            data-tooltip={
+              canTranscribe
+                ? s.reTranscribeTooltipReady
+                : s.reTranscribeTooltipSetup
+            }
             onClick={canTranscribe ? onReTranscribe : () => onOpenSettings("speech")}
             disabled={pending === "re_transcribe"}
           >
@@ -454,7 +571,6 @@ export function TranscriptView({
             className={`transcript-icon-btn${copied ? " is-copied" : ""}`}
             aria-label={copied ? s.copied : s.copyLabel}
             data-tooltip={copied ? s.copied : s.copyTitle}
-            title={copied ? s.copied : s.copyTitle}
             onClick={onCopy}
             disabled={pending === "copy" || turns.length === 0}
           >
@@ -479,7 +595,6 @@ export function TranscriptView({
             className="transcript-icon-btn"
             aria-label={s.openFolder}
             data-tooltip={s.openFolder}
-            title={s.openFolder}
             onClick={onOpenFolder}
             disabled={pending === "open_folder"}
           >
@@ -525,19 +640,36 @@ export function TranscriptView({
               <span className="transcript-tab__inner">
                 <IconSparkles />
                 <span>{s.tabAnalysis}</span>
+                {analysis !== null && (
+                  <span className="transcript-tab__dot" aria-hidden="true" />
+                )}
               </span>
             </button>
           </div>
-          {turns.length > 0 && onAskAboutCall && (
-            <button
-              type="button"
-              className="pill-btn pill-btn--sm transcript-ask-btn"
-              onClick={onAskAboutCall}
-            >
-              <IconSparkles />
-              <span>{s.askAboutCall}</span>
-            </button>
-          )}
+          <div className="transcript-tabs-actions">
+            {hasAudio && turns.length > 0 && activeTab === "transcript" && (
+              <button
+                type="button"
+                aria-pressed={followPlayback}
+                className={`pill-btn pill-btn--sm transcript-follow-btn${
+                  followPlayback ? " is-active" : ""
+                }`}
+                onClick={() => setFollowPlayback((prev) => !prev)}
+              >
+                <span>{s.followPlayback}</span>
+              </button>
+            )}
+            {turns.length > 0 && onAskAboutCall && (
+              <button
+                type="button"
+                className="pill-btn pill-btn--sm transcript-ask-btn"
+                onClick={onAskAboutCall}
+              >
+                <IconSparkles />
+                <span>{s.askAboutCall}</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -548,6 +680,7 @@ export function TranscriptView({
               <IconSearch />
             </span>
             <input
+              ref={searchInputRef}
               type="search"
               className="transcript-search__input"
               placeholder={s.searchPlaceholder}
@@ -557,7 +690,7 @@ export function TranscriptView({
             {normalizedQuery.length > 0 && (
               <div className="transcript-search__end">
                 <span className="transcript-search__count">
-                  {s.searchCount(filteredTurns.length, turns.length)}
+                  {s.searchCount(indexedFilteredTurns.length, turns.length)}
                 </span>
                 <button
                   type="button"
@@ -623,14 +756,42 @@ export function TranscriptView({
             <div className="analysis-empty">
               <p className="analysis-empty__title">{s.analyzingTitle}</p>
               <p className="analysis-empty__copy">{s.analyzingCopy}</p>
+              {analysisStage && (
+                <p className="analysis-empty__stage" role="status">
+                  {s.analysisStagePart(analysisStage)}
+                </p>
+              )}
               <div className="processing-progress analysis-progress">
                 <div className="processing-progress__fill processing-progress__fill--indeterminate" />
               </div>
+              {onCancelAnalyze && (
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--compact"
+                  onClick={onCancelAnalyze}
+                >
+                  {s.cancelAnalyzeBtn}
+                </button>
+              )}
             </div>
           ) : analysis === null ? (
             <div className="analysis-empty">
               <p className="analysis-empty__copy">{s.analysisEmptyCopy}</p>
               <div className="analysis-preset-row">
+                {aiConfigured && aiModel && aiModelChoices && aiModelChoices.length > 0 && onChangeAiModel && (
+                  <div className="analysis-model-select">
+                    <SelectMenu
+                      ariaLabel={s.aiModelLabel}
+                      searchable={aiModelChoices.length > 6}
+                      value={aiModel}
+                      options={aiModelChoices.map((id) => ({
+                        value: id,
+                        label: id,
+                      }))}
+                      onChange={onChangeAiModel}
+                    />
+                  </div>
+                )}
                 {aiConfigured && (
                   <div className="analysis-preset-select">
                     <SelectMenu
@@ -640,7 +801,11 @@ export function TranscriptView({
                         value: preset,
                         label: s.analysisPresets[preset],
                       }))}
-                      onChange={(val) => setAnalysisPreset(val as AnalysisPreset)}
+                      onChange={(val) => {
+                        const next = val as AnalysisPreset;
+                        setAnalysisPreset(next);
+                        onChangeDefaultPreset?.(next);
+                      }}
                     />
                   </div>
                 )}
@@ -673,6 +838,16 @@ export function TranscriptView({
                   >
                     {s.analysisCopyBtn}
                   </button>
+                  {onCopyFullNote && turns.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--compact"
+                      disabled={pending === "copy_analysis"}
+                      onClick={onCopyFullNote}
+                    >
+                      {s.copyAllBtn}
+                    </button>
+                  )}
                   {conversationId && (
                     <button
                       type="button"
@@ -697,6 +872,20 @@ export function TranscriptView({
                       <span>{s.exportObsidian}</span>
                     </button>
                   )}
+                  {aiConfigured && aiModel && aiModelChoices && aiModelChoices.length > 0 && onChangeAiModel && (
+                    <div className="analysis-model-select">
+                      <SelectMenu
+                        ariaLabel={s.aiModelLabel}
+                        searchable={aiModelChoices.length > 6}
+                        value={aiModel}
+                        options={aiModelChoices.map((id) => ({
+                          value: id,
+                          label: id,
+                        }))}
+                        onChange={onChangeAiModel}
+                      />
+                    </div>
+                  )}
                   {aiConfigured && (
                     <div className="analysis-preset-select">
                       <SelectMenu
@@ -706,13 +895,18 @@ export function TranscriptView({
                           value: preset,
                           label: s.analysisPresets[preset],
                         }))}
-                        onChange={(val) => setAnalysisPreset(val as AnalysisPreset)}
+                        onChange={(val) => {
+                          const next = val as AnalysisPreset;
+                          setAnalysisPreset(next);
+                          onChangeDefaultPreset?.(next);
+                        }}
                       />
                     </div>
                   )}
                   <button
                     type="button"
                     className="btn btn--ghost btn--compact"
+                    disabled={analyzing || turns.length === 0}
                     onClick={
                       aiConfigured
                         ? () => onAnalyze(analysisPreset)
@@ -783,9 +977,40 @@ export function TranscriptView({
               )}
 
               <section className="analysis-card">
-                <h3 className="analysis-card__heading">
-                  {s.analysisActionsHeading}
-                </h3>
+                <div className="analysis-card__head">
+                  <h3 className="analysis-card__heading">
+                    {s.analysisActionsHeading}
+                  </h3>
+                  {analysis.action_items.length > 0 && (
+                    <button
+                      type="button"
+                      className={`btn btn--ghost btn--compact${
+                        actionsCopied ? " is-copied" : ""
+                      }`}
+                      onClick={() => {
+                        const md = analysis.action_items
+                          .map((item) =>
+                            item.owner
+                              ? `- [ ] ${item.owner}: ${item.task}`
+                              : `- [ ] ${item.task}`,
+                          )
+                          .join("\n");
+                        void navigator.clipboard?.writeText(md).catch(() => {});
+                        setActionsCopied(true);
+                        if (actionsCopiedTimerRef.current !== null) {
+                          window.clearTimeout(actionsCopiedTimerRef.current);
+                        }
+                        actionsCopiedTimerRef.current = window.setTimeout(
+                          () => setActionsCopied(false),
+                          1_600,
+                        );
+                        onNotify?.(s.actionsCopied);
+                      }}
+                    >
+                      <span>{actionsCopied ? s.copied : s.copyActionsBtn}</span>
+                    </button>
+                  )}
+                </div>
                 {analysis.action_items.length === 0 ? (
                   <p className="analysis-muted">{s.analysisNoActions}</p>
                 ) : (
@@ -878,20 +1103,31 @@ export function TranscriptView({
               {canTranscribe ? s.transcribeNow : s.setupWhisper}
             </button>
           </div>
-        ) : filteredTurns.length === 0 ? (
+        ) : indexedFilteredTurns.length === 0 ? (
           <p className="transcript-empty">{s.noSearchResults(query)}</p>
         ) : (
           <>
-            <ol className="transcript-list">
-              {filteredTurns.map((turn, index) => {
-                const isActivePlayback =
+            <ol
+              className="transcript-list"
+              onWheel={() => {
+                if (isAudioPlaying && followPlayback) {
+                  setFollowPlayback(false);
+                }
+              }}
+              onScroll={() => {
+                if (
                   isAudioPlaying &&
-                  playbackMs >= turn.start_ms &&
-                  playbackMs <= turn.end_ms + 350;
+                  followPlayback &&
+                  Date.now() - programmaticScrollAtRef.current > 400
+                ) {
+                  setFollowPlayback(false);
+                }
+              }}
+            >
+              {indexedFilteredTurns.map(({ turn, origIndex }) => {
+                const isActivePlayback = origIndex === activePlayingOrigIdx;
                 const itemClasses = [
-                  !normalizedQuery && highlightedIdx === index
-                    ? "is-highlighted"
-                    : "",
+                  highlightedIdx === origIndex ? "is-highlighted" : "",
                   isActivePlayback ? "is-playing" : "",
                 ]
                   .filter(Boolean)
@@ -899,11 +1135,9 @@ export function TranscriptView({
 
                 return (
                   <li
-                    key={`${turn.start_ms}-${turn.end_ms}-${index}`}
+                    key={`${turn.start_ms}-${turn.end_ms}-${origIndex}`}
                     ref={(node) => {
-                      if (!normalizedQuery) {
-                        turnRefs.current[index] = node;
-                      }
+                      turnRefs.current[origIndex] = node;
                     }}
                     className={itemClasses || undefined}
                   >
@@ -935,7 +1169,7 @@ export function TranscriptView({
                                 (speakerIndexMap.get(turn.speaker) ?? 0) % 4
                               }`;
 
-                        if (editingSpeaker && editingSpeaker.turnIndex === index) {
+                        if (editingSpeaker && editingSpeaker.turnIndex === origIndex) {
                           return (
                             <input
                               type="text"
@@ -971,7 +1205,7 @@ export function TranscriptView({
                               title={s.renameSpeakerHint}
                               onClick={() =>
                                 setEditingSpeaker({
-                                  turnIndex: index,
+                                  turnIndex: origIndex,
                                   oldName: turn.speaker,
                                   draft: turn.speaker,
                                 })
@@ -988,8 +1222,37 @@ export function TranscriptView({
                           </strong>
                         );
                       })()}
+                      <button
+                        type="button"
+                        className={`turn-copy-btn${
+                          copiedTurnIdx === origIndex ? " is-copied" : ""
+                        }`}
+                        aria-label={s.copyTurn}
+                        title={s.copyTurn}
+                        onClick={() => {
+                          const line = `[${formatMmSs(turn.start_ms)}] ${turn.speaker}: ${turn.text}`;
+                          void navigator.clipboard?.writeText(line).catch(() => {});
+                          setCopiedTurnIdx(origIndex);
+                          if (turnCopiedTimerRef.current !== null) {
+                            window.clearTimeout(turnCopiedTimerRef.current);
+                          }
+                          turnCopiedTimerRef.current = window.setTimeout(() => {
+                            setCopiedTurnIdx((cur) =>
+                              cur === origIndex ? null : cur,
+                            );
+                          }, 1_400);
+                        }}
+                      >
+                        {copiedTurnIdx === origIndex ? (
+                          <IconCheck />
+                        ) : (
+                          <IconCopy />
+                        )}
+                      </button>
                     </div>
-                    <p className="turn-text">{turn.text}</p>
+                    <p className="turn-text">
+                      {renderHighlightedText(turn.text, normalizedQuery)}
+                    </p>
                   </li>
                 );
               })}

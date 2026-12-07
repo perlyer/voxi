@@ -53,38 +53,103 @@ public enum PcmConverter {
     public static func convertPlanarBytes(_ planes: [[Float]], channels: Int) -> [Float] {
         guard channels > 0, planes.count == channels, let frames = planes.first?.count,
               planes.allSatisfy({ $0.count == frames }) else { return [] }
-        return (0..<frames).flatMap { frame in (0..<channels).map { planes[$0][frame] } }
+        var out = [Float]()
+        out.reserveCapacity(frames * channels)
+        for frame in 0..<frames {
+            for ch in 0..<channels {
+                out.append(planes[ch][frame])
+            }
+        }
+        return out
     }
     public static func convertInterleaved(_ input: [Float], inputChannels: Int, outputChannels: Int) -> [Float] {
         guard inputChannels > 0, outputChannels > 0 else { return [] }
-        return input.chunked(into: inputChannels).flatMap { frame in
-            if outputChannels == 1 { return [frame.reduce(0, +) / Float(frame.count)] }
-            return (0..<outputChannels).map { $0 < frame.count ? frame[$0] : 0 }
+        if inputChannels == outputChannels {
+            let validCount = input.count - (input.count % inputChannels)
+            return validCount == input.count ? input : Array(input[0..<validCount])
         }
+        let frames = input.count / inputChannels
+        guard frames > 0 else { return [] }
+        var out = [Float]()
+        out.reserveCapacity(frames * outputChannels)
+        if outputChannels == 1 {
+            let inv = 1.0 / Float(inputChannels)
+            for frame in 0..<frames {
+                let base = frame * inputChannels
+                var sum: Float = 0
+                for ch in 0..<inputChannels {
+                    sum += input[base + ch]
+                }
+                out.append(sum * inv)
+            }
+            return out
+        }
+        if inputChannels == 1 {
+            for frame in 0..<frames {
+                let s = input[frame]
+                for _ in 0..<outputChannels {
+                    out.append(s)
+                }
+            }
+            return out
+        }
+        for frame in 0..<frames {
+            let base = frame * inputChannels
+            for ch in 0..<outputChannels {
+                out.append(ch < inputChannels ? input[base + ch] : 0)
+            }
+        }
+        return out
     }
 
     public static func convertPlanar(_ input: [[Float]], outputChannels: Int) -> [Float] {
-        guard let frames = input.first?.count, outputChannels > 0 else { return [] }
+        guard let frames = input.first?.count, outputChannels > 0, !input.isEmpty else { return [] }
+        var out = [Float]()
+        out.reserveCapacity(frames * outputChannels)
         if outputChannels == 1 {
-            return (0..<frames).map { index in input.reduce(0) { $0 + $1[index] } / Float(input.count) }
+            let inv = 1.0 / Float(input.count)
+            for index in 0..<frames {
+                var sum: Float = 0
+                for ch in 0..<input.count {
+                    sum += input[ch][index]
+                }
+                out.append(sum * inv)
+            }
+            return out
         }
-        return (0..<frames).flatMap { frame in (0..<outputChannels).map { channel in channel < input.count ? input[channel][frame] : 0 } }
+        if input.count == 1 {
+            for index in 0..<frames {
+                let s = input[0][index]
+                for _ in 0..<outputChannels {
+                    out.append(s)
+                }
+            }
+            return out
+        }
+        for frame in 0..<frames {
+            for ch in 0..<outputChannels {
+                out.append(ch < input.count ? input[ch][frame] : 0)
+            }
+        }
+        return out
     }
 
     public static func resample(_ input: [Float], channels: Int, inputRate: Double, outputRate: Double) -> [Float] {
         guard channels > 0, inputRate > 0, outputRate > 0, inputRate != outputRate else { return input }
         let frames = input.count / channels
+        guard frames > 0 else { return [] }
         let outputFrames = Int((Double(frames) * outputRate / inputRate).rounded())
-        return (0..<outputFrames).flatMap { outputFrame in
+        guard outputFrames > 0 else { return [] }
+        var out = [Float]()
+        out.reserveCapacity(outputFrames * channels)
+        for outputFrame in 0..<outputFrames {
             let inputFrame = min(frames - 1, Int(Double(outputFrame) * inputRate / outputRate))
-            return Array(input[(inputFrame * channels)..<(inputFrame * channels + channels)])
+            let base = inputFrame * channels
+            for ch in 0..<channels {
+                out.append(input[base + ch])
+            }
         }
-    }
-}
-
-private extension Array {
-    func chunked(into size: Int) -> [[Element]] {
-        stride(from: 0, to: count - (count % size), by: size).map { Array(self[$0..<$0 + size]) }
+        return out
     }
 }
 

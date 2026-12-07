@@ -82,6 +82,7 @@ pub fn downsample_i16_48k_to_16k_mono(samples: &[i16], channels: usize) -> Vec<i
 }
 
 /// Decodes a FLAC file to 16 kHz mono `i16` PCM and returns `(pcm_16k, duration_ms)`.
+/// Streams FLAC blocks incrementally so long 1h-3h recordings avoid multi-GB 48 kHz allocations.
 pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error> {
     let file = File::open(path)?;
     let mut reader =
@@ -96,23 +97,111 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
         ));
     }
 
-    let total_samples = info.samples.unwrap_or(0) as usize;
-    let mut interleaved_i16 = Vec::with_capacity(total_samples * channels);
-    let shift = info.bits_per_sample.saturating_sub(16);
-    for sample in reader.samples() {
-        let raw = sample.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let scaled = if shift > 0 { raw >> shift } else { raw };
-        interleaved_i16.push(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+    let down_shift = info.bits_per_sample.saturating_sub(16);
+    let up_shift = 16_u32.saturating_sub(info.bits_per_sample);
+    let mut total_src_frames = 0_u64;
+    let mut block_reader = reader.blocks();
+    let mut block_buf = Vec::new();
+
+    if sample_rate == CAPTURE_SAMPLE_RATE {
+        let est_16k = info
+            .samples
+            .map(|s| (s as usize / 3).min(48_000 * 60 * 4))
+            .unwrap_or(0);
+        let mut pcm_16k = Vec::with_capacity(est_16k);
+        let mut carry_i16: Vec<i16> = Vec::new();
+        while let Some(block) = block_reader
+            .read_next_or_eof(block_buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        {
+            let frames = block.duration() as usize;
+            total_src_frames = total_src_frames.saturating_add(frames as u64);
+            for frame_idx in 0..frames {
+                for ch in 0..channels {
+                    let raw = block.sample(ch as u32, frame_idx as u32);
+                    let scaled = if down_shift > 0 {
+                        raw >> down_shift
+                    } else if up_shift > 0 {
+                        raw << up_shift
+                    } else {
+                        raw
+                    };
+                    carry_i16.push(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+                }
+            }
+            let consumable = (carry_i16.len() / (channels * 3)) * (channels * 3);
+            if consumable > 0 {
+                pcm_16k.extend(downsample_i16_48k_to_16k_mono(
+                    &carry_i16[..consumable],
+                    channels,
+                ));
+                carry_i16.drain(..consumable);
+            }
+            block_buf = block.into_buffer();
+        }
+        let duration_ms = (total_src_frames * 1_000) / sample_rate as u64;
+        return Ok((pcm_16k, duration_ms));
     }
 
-    let duration_ms = ((interleaved_i16.len() / channels) as u64 * 1_000) / sample_rate as u64;
-    let pcm_16k = if sample_rate == CAPTURE_SAMPLE_RATE {
-        downsample_i16_48k_to_16k_mono(&interleaved_i16, channels)
-    } else if sample_rate == WHISPER_SAMPLE_RATE && channels == 1 {
-        interleaved_i16
-    } else {
-        resample_linear_i16_to_16k_mono(&interleaved_i16, channels, sample_rate)
-    };
+    if sample_rate == WHISPER_SAMPLE_RATE && channels == 1 {
+        let est = info
+            .samples
+            .map(|s| (s as usize).min(16_000 * 60 * 4))
+            .unwrap_or(0);
+        let mut pcm_16k = Vec::with_capacity(est);
+        while let Some(block) = block_reader
+            .read_next_or_eof(block_buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        {
+            let frames = block.duration() as usize;
+            total_src_frames = total_src_frames.saturating_add(frames as u64);
+            for frame_idx in 0..frames {
+                let raw = block.sample(0, frame_idx as u32);
+                let scaled = if down_shift > 0 {
+                    raw >> down_shift
+                } else if up_shift > 0 {
+                    raw << up_shift
+                } else {
+                    raw
+                };
+                pcm_16k.push(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+            }
+            block_buf = block.into_buffer();
+        }
+        let duration_ms = (total_src_frames * 1_000) / sample_rate as u64;
+        return Ok((pcm_16k, duration_ms));
+    }
+
+    let est_mono = info
+        .samples
+        .map(|s| (s as usize).min(48_000 * 60 * 4))
+        .unwrap_or(0);
+    let mut mono_i16 = Vec::with_capacity(est_mono);
+    while let Some(block) = block_reader
+        .read_next_or_eof(block_buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    {
+        let frames = block.duration() as usize;
+        total_src_frames = total_src_frames.saturating_add(frames as u64);
+        for frame_idx in 0..frames {
+            let mut sum = 0_i64;
+            for ch in 0..channels {
+                let raw = block.sample(ch as u32, frame_idx as u32);
+                let scaled = if down_shift > 0 {
+                    raw >> down_shift
+                } else if up_shift > 0 {
+                    raw << up_shift
+                } else {
+                    raw
+                };
+                sum += i64::from(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+            }
+            mono_i16.push((sum / channels as i64) as i16);
+        }
+        block_buf = block.into_buffer();
+    }
+    let duration_ms = (total_src_frames * 1_000) / sample_rate as u64;
+    let pcm_16k = resample_linear_i16_to_16k_mono(&mono_i16, 1, sample_rate);
     Ok((pcm_16k, duration_ms))
 }
 
@@ -258,11 +347,13 @@ pub fn segment_speech(pcm_16k: &[i16], config: VadConfig) -> Vec<SpeechSegment> 
 /// Stateful per-track VAD for live streaming transcription during calls.
 pub struct LiveVadTracker {
     config: VadConfig,
+    carry_48k: Vec<f32>,
     pending_pcm: Vec<i16>,
     processed_frames: usize,
     pre_roll: Vec<Vec<i16>>,
     utterance_frames: Vec<i16>,
     utterance_start_frame: usize,
+    active_speech_frames: usize,
     in_speech: bool,
     silence_frames: usize,
 }
@@ -271,18 +362,30 @@ impl LiveVadTracker {
     pub fn new(config: VadConfig) -> Self {
         Self {
             config,
+            carry_48k: Vec::new(),
             pending_pcm: Vec::new(),
             processed_frames: 0,
             pre_roll: Vec::new(),
             utterance_frames: Vec::new(),
             utterance_start_frame: 0,
+            active_speech_frames: 0,
             in_speech: false,
             silence_frames: 0,
         }
     }
 
     pub fn push_48k_pcm(&mut self, samples: &[f32], channels: usize) -> Vec<SpeechSegment> {
-        let downsampled = downsample_48k_to_16k_mono(samples, channels);
+        if channels == 0 || samples.is_empty() {
+            return Vec::new();
+        }
+        self.carry_48k.extend_from_slice(samples);
+        let group = channels * 3;
+        let consumable = (self.carry_48k.len() / group) * group;
+        if consumable == 0 {
+            return Vec::new();
+        }
+        let downsampled = downsample_48k_to_16k_mono(&self.carry_48k[..consumable], channels);
+        self.carry_48k.drain(..consumable);
         self.push_16k_pcm(&downsampled)
     }
 
@@ -304,6 +407,7 @@ impl LiveVadTracker {
                 if active {
                     self.in_speech = true;
                     self.silence_frames = 0;
+                    self.active_speech_frames = 1;
                     let pre_count = self.pre_roll.len();
                     self.utterance_start_frame = self.processed_frames.saturating_sub(pre_count);
                     self.utterance_frames.clear();
@@ -321,6 +425,7 @@ impl LiveVadTracker {
                 self.utterance_frames.extend_from_slice(frame);
                 if active {
                     self.silence_frames = 0;
+                    self.active_speech_frames += 1;
                 } else {
                     self.silence_frames += 1;
                 }
@@ -330,20 +435,24 @@ impl LiveVadTracker {
                 let reached_max = current_frames >= max_frames;
 
                 if reached_silence || reached_max {
-                    let speech_frames = current_frames.saturating_sub(self.silence_frames);
-                    if speech_frames >= min_speech_frames {
+                    if self.active_speech_frames >= min_speech_frames {
+                        let trim_silence = self.silence_frames.saturating_sub(pad_frames);
+                        let keep_frames = current_frames.saturating_sub(trim_silence);
+                        let mut pcm = std::mem::take(&mut self.utterance_frames);
+                        pcm.truncate(keep_frames * FRAME_SAMPLES_16K);
                         let start_ms = self.utterance_start_frame as u64 * FRAME_MS;
-                        let end_ms = (self.processed_frames + 1) as u64 * FRAME_MS;
+                        let end_ms = start_ms + keep_frames as u64 * FRAME_MS;
                         emitted.push(SpeechSegment {
                             start_ms,
                             end_ms,
-                            pcm: std::mem::take(&mut self.utterance_frames),
+                            pcm,
                         });
                     } else {
                         self.utterance_frames.clear();
                     }
                     self.in_speech = false;
                     self.silence_frames = 0;
+                    self.active_speech_frames = 0;
                 }
             }
 
@@ -358,14 +467,16 @@ impl LiveVadTracker {
     }
 
     pub fn flush(&mut self) -> Option<SpeechSegment> {
-        let min_speech_samples =
-            (self.config.min_speech_ms / FRAME_MS) as usize * FRAME_SAMPLES_16K;
-        if self.in_speech && self.utterance_frames.len() >= min_speech_samples {
+        let min_speech_frames = (self.config.min_speech_ms / FRAME_MS).max(1) as usize;
+        self.pending_pcm.clear();
+        self.carry_48k.clear();
+        if self.in_speech && self.active_speech_frames >= min_speech_frames {
             let total_frames = self.utterance_frames.len() / FRAME_SAMPLES_16K;
             let start_ms = self.utterance_start_frame as u64 * FRAME_MS;
             let end_ms = start_ms + total_frames as u64 * FRAME_MS;
             self.in_speech = false;
             self.silence_frames = 0;
+            self.active_speech_frames = 0;
             return Some(SpeechSegment {
                 start_ms,
                 end_ms,
@@ -373,8 +484,9 @@ impl LiveVadTracker {
             });
         }
         self.in_speech = false;
+        self.silence_frames = 0;
+        self.active_speech_frames = 0;
         self.utterance_frames.clear();
-        self.pending_pcm.clear();
         None
     }
 }

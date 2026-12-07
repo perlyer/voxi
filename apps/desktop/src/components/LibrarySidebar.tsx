@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 
 import { getStrings } from "../i18n";
@@ -34,14 +40,18 @@ export interface LibrarySidebarProps {
   activeView: SidebarView;
   newRecordingPending: boolean;
   selectionLocked: boolean;
+  searchInputRef?: RefObject<HTMLInputElement>;
   onChangeView: (view: SidebarView) => void;
   onToggleAsk: () => void;
   onSelectRecording: (conversationId: string) => void;
   onRenameRecording: (conversationId: string, title: string | null) => void;
   onDeleteRecording: (conversationId: string) => void;
+  onAnalyzeRecording?: (conversationId: string) => void;
+  onCopyTranscript?: (conversationId: string) => void;
+  onOpenFolder?: (conversationId: string) => void;
   onNewRecording: () => void;
   onOpenSettings: (category?: SettingsCategory) => void;
-  onUpdateSettings: (settings: AppSettings) => Promise<void>;
+  onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
 }
 
 function boundedTitle(value: string): string {
@@ -53,11 +63,15 @@ export function LibrarySidebar({
   activeView,
   newRecordingPending,
   selectionLocked,
+  searchInputRef,
   onChangeView,
   onToggleAsk,
   onSelectRecording,
   onRenameRecording,
   onDeleteRecording,
+  onAnalyzeRecording,
+  onCopyTranscript,
+  onOpenFolder,
   onNewRecording,
   onOpenSettings,
   onUpdateSettings,
@@ -79,6 +93,7 @@ export function LibrarySidebar({
   const [sidebarQuery, setSidebarQuery] = useState("");
 
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const escapePressedRef = useRef(false);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const asrTriggerRef = useRef<HTMLButtonElement>(null);
   const asrMenuRef = useRef<HTMLDivElement>(null);
@@ -124,8 +139,22 @@ export function LibrarySidebar({
       }
       setContextMenu(null);
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setContextMenu(null);
+      }
+    };
+    const dismiss = () => setContextMenu(null);
     document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("scroll", dismiss, true);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("scroll", dismiss, true);
+    };
   }, [contextMenu]);
 
   useEffect(() => {
@@ -177,6 +206,7 @@ export function LibrarySidebar({
 
   const beginRename = (recording: RecordingSummary) => {
     if (selectionLocked) return;
+    escapePressedRef.current = false;
     setContextMenu(null);
     setDraftTitle(recording.title);
     setEditingId(recording.conversation_id);
@@ -276,6 +306,10 @@ export function LibrarySidebar({
                             ...view.settings,
                             asr_engine: model.engine,
                             model_id: model.id,
+                            engine_models: {
+                              ...(view.settings.engine_models ?? {}),
+                              [model.engine]: model.id,
+                            },
                           });
                         }}
                       >
@@ -290,7 +324,8 @@ export function LibrarySidebar({
                           {model.name}
                         </span>
                         <span className="quick-menu__item-meta">
-                          {model.badge ?? `${model.sizeMb} MB`}
+                          {model.badge ??
+                            `${model.sizeMb} ${getStrings(lang).settings.modelMb}`}
                         </span>
                         {active && (
                           <span className="quick-menu__check" aria-hidden="true">
@@ -350,6 +385,7 @@ export function LibrarySidebar({
             <IconSearch />
           </span>
           <input
+            ref={searchInputRef}
             type="search"
             className="library-search__input"
             aria-label={s.searchPlaceholder}
@@ -401,13 +437,21 @@ export function LibrarySidebar({
                   aria-label={s.renameInputLabel(recording.title)}
                   value={draftTitle}
                   onChange={(e) => setDraftTitle(boundedTitle(e.currentTarget.value))}
-                  onBlur={() => setEditingId(null)}
+                  onBlur={() => {
+                    if (escapePressedRef.current) {
+                      escapePressedRef.current = false;
+                      setEditingId(null);
+                      return;
+                    }
+                    finishRename(recording);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
                       finishRename(recording);
                     } else if (e.key === "Escape") {
                       e.preventDefault();
+                      escapePressedRef.current = true;
                       setEditingId(null);
                     }
                   }}
@@ -417,6 +461,12 @@ export function LibrarySidebar({
             );
           }
 
+          const isAnalyzing =
+            view.analyzing_conversation_id === recording.conversation_id;
+          const isError =
+            recording.status === "error" || recording.status === "failed";
+          const isUntranscribed = recording.status === "recorded";
+
           return (
             <button
               key={recording.conversation_id}
@@ -425,17 +475,53 @@ export function LibrarySidebar({
               aria-current={selected ? "true" : undefined}
               disabled={selectionLocked}
               onClick={() => onSelectRecording(recording.conversation_id)}
+              onKeyDown={(e) => {
+                if (e.key === "F2" && !selectionLocked) {
+                  e.preventDefault();
+                  beginRename(recording);
+                }
+              }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 if (selectionLocked) return;
                 setDeleteArmed(false);
-                const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 184));
-                const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 132));
+                const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 196));
+                const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 230));
                 setContextMenu({ recording, x, y });
               }}
             >
               <span className="library-card__title-row">
-                <span className="library-card__title">{recording.title}</span>
+                <span
+                  className="library-card__title"
+                  onDoubleClick={(e) => {
+                    if (selectionLocked) return;
+                    e.stopPropagation();
+                    beginRename(recording);
+                  }}
+                >
+                  {recording.title}
+                </span>
+                {isAnalyzing && (
+                  <span
+                    className="library-card__status-dot is-analyzing"
+                    title={s.statusAnalyzing}
+                    aria-label={s.statusAnalyzing}
+                  />
+                )}
+                {!isAnalyzing && isError && (
+                  <span
+                    className="library-card__status-dot is-error"
+                    title={s.statusError}
+                    aria-label={s.statusError}
+                  />
+                )}
+                {!isAnalyzing && !isError && isUntranscribed && (
+                  <span
+                    className="library-card__status-dot is-recorded"
+                    title={s.statusUntranscribed}
+                    aria-label={s.statusUntranscribed}
+                  />
+                )}
                 {recording.has_analysis && (
                   <span
                     className="library-card__ai-badge"
@@ -498,10 +584,59 @@ export function LibrarySidebar({
                 >
                   {s.renameBtn}
                 </button>
+                {onAnalyzeRecording && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={
+                      view.analyzing_conversation_id !== null ||
+                      view.settings.ai.provider === "disabled"
+                    }
+                    onClick={() => {
+                      const id = contextMenu.recording.conversation_id;
+                      setContextMenu(null);
+                      onAnalyzeRecording(id);
+                    }}
+                  >
+                    {s.analyzeAction}
+                  </button>
+                )}
+                {onCopyTranscript && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const id = contextMenu.recording.conversation_id;
+                      setContextMenu(null);
+                      onCopyTranscript(id);
+                    }}
+                  >
+                    {s.copyTranscriptAction}
+                  </button>
+                )}
+                {onOpenFolder && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const id = contextMenu.recording.conversation_id;
+                      setContextMenu(null);
+                      onOpenFolder(id);
+                    }}
+                  >
+                    {s.revealFolderAction}
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
                   className="library-context-menu__danger"
+                  disabled={
+                    view.processing?.conversation_id ===
+                      contextMenu.recording.conversation_id ||
+                    view.analyzing_conversation_id ===
+                      contextMenu.recording.conversation_id
+                  }
                   onClick={() => setDeleteArmed(true)}
                 >
                   {s.deleteBtn}

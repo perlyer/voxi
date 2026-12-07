@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   stopRecording: vi.fn(),
   reTranscribe: vi.fn(),
   analyzeRecording: vi.fn(),
+  cancelAnalysis: vi.fn(),
   batchAnalyzeUnanalyzed: vi.fn(),
   cancelBatch: vi.fn(),
   renameSpeaker: vi.fn(),
@@ -14,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   stopLlamaServer: vi.fn(),
   downloadLlamaModel: vi.fn(),
   testAiConnection: vi.fn(),
+  probeLocalAiServers: vi.fn(),
+  getDefaultMicrophone: vi.fn(),
   getKnowledgeGraph: vi.fn(),
   askVoxi: vi.fn(),
   exportObsidian: vi.fn(),
@@ -23,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   deleteRecording: vi.fn(),
   copyTranscript: vi.fn(),
   copyAnalysis: vi.fn(),
+  copyFullNote: vi.fn(),
   copyResultPath: vi.fn(),
   openResultFolder: vi.fn(),
   updateSettings: vi.fn(),
@@ -45,6 +49,7 @@ vi.mock("./api", () => mocks);
 import { App } from "./App";
 import { installScrambleHover } from "./asciiFx";
 import { AudioPlayer } from "./components/AudioPlayer";
+import { RecordingView } from "./components/RecordingView";
 import { SelectMenu } from "./components/SelectMenu";
 import type { DesktopViewState } from "./model";
 
@@ -124,6 +129,9 @@ describe("App", () => {
       links: [],
     });
     mocks.getStorageUsage.mockResolvedValue([]);
+    mocks.probeLocalAiServers.mockResolvedValue([]);
+    mocks.getDefaultMicrophone.mockResolvedValue(null);
+    mocks.copyFullNote.mockResolvedValue(undefined);
     window.localStorage.clear();
   });
 
@@ -236,7 +244,16 @@ describe("App", () => {
     const search = screen.getByPlaceholderText("Поиск по расшифровке…");
     fireEvent.change(search, { target: { value: "кластер" } });
     expect(screen.queryByText("Деплоим на Kubernetes")).not.toBeInTheDocument();
-    expect(screen.getByText("Хорошо, проверяю кластер")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, node) =>
+          node?.tagName === "P" &&
+          node.classList.contains("turn-text") &&
+          node.textContent === "Хорошо, проверяю кластер",
+      ),
+    ).toBeInTheDocument();
+    const mark = document.querySelector("mark.turn-mark");
+    expect(mark?.textContent).toBe("кластер");
   });
 
   it("auto-opens onboarding on first unconfigured run and completes to ReadyView", async () => {
@@ -1851,5 +1868,478 @@ describe("App", () => {
         value: origInnerWidth,
       });
     }
+  });
+
+  it("localizes AI_EMPTY_REASONING_LIMIT error toast and lets user dismiss it", async () => {
+    mocks.getState.mockResolvedValue(
+      makeView({
+        stage: "result_ready",
+        selected_conversation_id: "c-err",
+        recordings: [
+          {
+            conversation_id: "c-err",
+            created_at_ms: 1_710_000_000_000,
+            duration_ms: 12_000,
+            status: "completed",
+            title: "Звонок",
+            storage_bytes: 2048,
+            has_transcript: true,
+            has_analysis: false,
+            error_message: null,
+          },
+        ],
+        turns: [
+          {
+            start_ms: 0,
+            end_ms: 2000,
+            speaker: "You",
+            track: "microphone",
+            text: "Привет",
+          },
+        ],
+        settings: {
+          ...makeView().settings,
+          ai: {
+            provider: "cloud",
+            base_url: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            api_key: "sk-test",
+            auto_analyze: false,
+            analysis_preset: "auto",
+            managed_gguf_path: null,
+          },
+        },
+      }),
+    );
+    mocks.analyzeRecording.mockRejectedValue(
+      new Error("AI_EMPTY_REASONING_LIMIT"),
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Разобрать с ИИ" }));
+
+    const alertText = await screen.findByText(/Модель ИИ потратила весь лимит ответа/i);
+    expect(alertText).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Закрыть уведомление" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Модель ИИ потратила весь лимит ответа/i),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("does not re-apply old seekRequest when AudioPlayer playback speed changes", async () => {
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockResolvedValue(undefined);
+    const pauseSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "pause")
+      .mockImplementation(() => {});
+
+    try {
+      render(
+        <AudioPlayer
+          conversationId="c-speed"
+          audioBaseUrl="http://127.0.0.1:41234/tok"
+          audioTracks={{ microphone: true, system: false }}
+          durationMs={60_000}
+          seekRequest={{ ms: 10_000, autoplay: false, seq: 1 }}
+          uiLanguage="ru"
+        />,
+      );
+
+      const audio = document.querySelector("audio") as HTMLAudioElement;
+      Object.defineProperty(audio, "readyState", {
+        configurable: true,
+        value: 2,
+      });
+
+      fireEvent.loadedMetadata(audio);
+      await waitFor(() => {
+        expect(audio.currentTime).toBe(10);
+      });
+
+      // Simulate playback moving forward to 28s, then toggle speed.
+      audio.currentTime = 28;
+      fireEvent.click(screen.getByRole("button", { name: /Скорость/i }));
+
+      expect(audio.playbackRate).toBe(1.25);
+      expect(audio.currentTime).toBe(28);
+    } finally {
+      playSpy.mockRestore();
+      pauseSpy.mockRestore();
+    }
+  });
+
+  it("saves sidebar inline rename on blur and cancels on Escape", async () => {
+    const view = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c-ren",
+      recordings: [
+        {
+          conversation_id: "c-ren",
+          created_at_ms: 1_710_000_000_000,
+          duration_ms: 10_000,
+          status: "completed",
+          title: "Старое имя",
+          storage_bytes: 1024,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+    });
+    mocks.getState.mockResolvedValue(view);
+    mocks.renameRecording.mockResolvedValue(view);
+
+    render(<App />);
+    const card = await screen.findByRole("button", { name: /Старое имя/i });
+
+    // Escape should cancel without calling renameRecording.
+    fireEvent.keyDown(card, { key: "F2" });
+    const input = await screen.findByLabelText("Название записи Старое имя");
+    fireEvent.change(input, { target: { value: "Отменённое" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.blur(input);
+    expect(mocks.renameRecording).not.toHaveBeenCalled();
+
+    // Re-open rename and blur should save.
+    const cardAgain = await screen.findByRole("button", { name: /Старое имя/i });
+    fireEvent.keyDown(cardAgain, { key: "F2" });
+    const input2 = await screen.findByLabelText("Название записи Старое имя");
+    fireEvent.change(input2, { target: { value: "Новое имя" } });
+    fireEvent.blur(input2);
+
+    await waitFor(() => {
+      expect(mocks.renameRecording).toHaveBeenCalledWith("c-ren", "Новое имя");
+    });
+  });
+
+  it("supports Cmd+K, Cmd+F, and Cmd+, shortcuts", async () => {
+    mocks.getState.mockResolvedValue(
+      makeView({
+        stage: "result_ready",
+        selected_conversation_id: "c-keys",
+        recordings: [
+          {
+            conversation_id: "c-keys",
+            created_at_ms: 1_710_000_000_000,
+            duration_ms: 10_000,
+            status: "completed",
+            title: "Планёрка",
+            storage_bytes: 1024,
+            has_transcript: true,
+            has_analysis: false,
+            error_message: null,
+          },
+        ],
+        turns: [
+          {
+            start_ms: 0,
+            end_ms: 2000,
+            speaker: "You",
+            track: "microphone",
+            text: "Тест шорткатов",
+          },
+        ],
+      }),
+    );
+
+    render(<App />);
+    await screen.findByText("Тест шорткатов");
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    expect(document.activeElement).toBe(
+      screen.getByPlaceholderText("Поиск по записям…"),
+    );
+
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(document.activeElement).toBe(
+      screen.getByPlaceholderText("Поиск по расшифровке…"),
+    );
+
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    expect(
+      await screen.findByRole("dialog", { name: "Настройки Voxi" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows sustained-silence watchdog warning when microphone is muted while other audio plays", () => {
+    const onStop = vi.fn();
+    const onOpenPermissions = vi.fn();
+    const { rerender } = render(
+      <RecordingView
+        recording={{
+          conversation_id: "rec-1",
+          elapsed_ms: 0,
+          microphone_level: 0,
+          system_level: 32,
+          microphone_active: false,
+          system_active: true,
+          live_turns: [],
+        }}
+        transcriptionMode="live"
+        asrEngine="giga_am"
+        pending={false}
+        uiLanguage="ru"
+        platform="macos"
+        onStop={onStop}
+        onOpenPermissionSettings={onOpenPermissions}
+      />,
+    );
+
+    expect(screen.getByText(/Live GigaAM/)).toBeInTheDocument();
+
+    rerender(
+      <RecordingView
+        recording={{
+          conversation_id: "rec-1",
+          elapsed_ms: 21_000,
+          microphone_level: 0,
+          system_level: 35,
+          microphone_active: false,
+          system_active: true,
+          live_turns: [],
+        }}
+        transcriptionMode="live"
+        asrEngine="giga_am"
+        pending={false}
+        uiLanguage="ru"
+        platform="macos"
+        onStop={onStop}
+        onOpenPermissionSettings={onOpenPermissions}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/Микрофон молчит уже 20 сек/);
+    fireEvent.click(screen.getByRole("button", { name: "Проверить права" }));
+    expect(onOpenPermissions).toHaveBeenCalledWith("microphone");
+  });
+
+  it("auto-probes local AI servers and auto-selects installed model when default is absent", async () => {
+    mocks.getState.mockResolvedValue(
+      makeView({
+        settings: {
+          ...makeView().settings,
+          ai: {
+            provider: "local",
+            base_url: "http://127.0.0.1:11434/v1",
+            model: "qwen3:8b",
+            api_key: "",
+            auto_analyze: false,
+            analysis_preset: "auto",
+            managed_gguf_path: null,
+          },
+        },
+      }),
+    );
+    mocks.probeLocalAiServers.mockResolvedValue([
+      {
+        id: "ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        available: true,
+        models: ["gemma3:12b", "deepseek-r1:14b"],
+      },
+      {
+        id: "lm_studio",
+        base_url: "http://127.0.0.1:1234/v1",
+        available: false,
+        models: [],
+      },
+    ]);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "ИИ-разбор" }));
+
+    expect(
+      await screen.findByText(/Автовыбрана доступная модель: gemma3:12b/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Модель ИИ" })).toHaveTextContent(
+      "gemma3:12b",
+    );
+    expect(screen.getByLabelText("Сервер запущен")).toBeInTheDocument();
+  });
+
+  it("preserves separate AI provider profiles and recent models when switching Ollama and Cloud", async () => {
+    mocks.getState.mockResolvedValue(makeView());
+    mocks.updateSettings.mockImplementation(async (next) =>
+      makeView({ revision: 2, settings: next }),
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "ИИ-разбор" }));
+
+    // Configure Cloud OpenAI with custom API key and switch model.
+    fireEvent.click(screen.getByRole("button", { name: "Облачный API" }));
+    fireEvent.click(screen.getByRole("button", { name: "OpenAI" }));
+    fireEvent.change(screen.getByLabelText("API-ключ"), {
+      target: { value: "sk-openai-secret" },
+    });
+
+    // Switch to Local Ollama, then back to Cloud OpenAI -> key & model must return.
+    fireEvent.click(screen.getByRole("button", { name: "Локальный сервер" }));
+    expect(screen.queryByLabelText("API-ключ")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Облачный API" }));
+    expect(screen.getByLabelText("Base URL")).toHaveValue(
+      "https://api.openai.com/v1",
+    );
+    expect(screen.getByLabelText("API-ключ")).toHaveValue("sk-openai-secret");
+
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ai: expect.objectContaining({
+            provider: "cloud",
+            recent_models: expect.arrayContaining(["gpt-4.1-mini"]),
+            profiles: expect.objectContaining({
+              "cloud:openai": expect.objectContaining({
+                api_key: "sk-openai-secret",
+                model: "gpt-4.1-mini",
+              }),
+            }),
+          }),
+        }),
+      );
+    });
+  });
+
+  it("remembers AudioPlayer speed and resumes long-call playback position", () => {
+    const first = render(
+      <AudioPlayer
+        conversationId="long-call-1"
+        audioBaseUrl="http://127.0.0.1:41234/tok"
+        audioTracks={{ microphone: true, system: false }}
+        durationMs={300_000}
+        seekRequest={null}
+        uiLanguage="ru"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Скорость/i }));
+    expect(window.localStorage.getItem("voxi.player_speed")).toBe("1.25");
+
+    // Seek forward to 00:45 and unmount so AudioPlayer saves checkpoint cleanly.
+    const slider = screen.getByRole("slider");
+    for (let i = 0; i < 9; i += 1) {
+      fireEvent.keyDown(slider, { key: "ArrowRight" });
+    }
+    expect(screen.getByText("00:45")).toBeInTheDocument();
+    first.unmount();
+
+    render(
+      <AudioPlayer
+        conversationId="long-call-1"
+        audioBaseUrl="http://127.0.0.1:41234/tok"
+        audioTracks={{ microphone: true, system: false }}
+        durationMs={300_000}
+        seekRequest={null}
+        uiLanguage="ru"
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: /Скорость/i })).toHaveTextContent(
+      "1.25×",
+    );
+    expect(screen.getByText("00:45")).toBeInTheDocument();
+  });
+
+  it("shows inline AI model switcher and Copy All button on analyzed call, plus active microphone on Ready", async () => {
+    mocks.getDefaultMicrophone.mockResolvedValue("Shure MV7");
+    mocks.getState.mockResolvedValue(makeView());
+
+    const readyRender = render(<App />);
+    expect(
+      await screen.findByText("Микрофон: Shure MV7"),
+    ).toBeInTheDocument();
+    readyRender.unmount();
+
+    const baseCallView = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c-note",
+      recordings: [
+        {
+          conversation_id: "c-note",
+          created_at_ms: 1_710_000_000_000,
+          duration_ms: 25_000,
+          status: "completed",
+          title: "Релиз",
+          storage_bytes: 4096,
+          has_transcript: true,
+          has_analysis: true,
+          error_message: null,
+        },
+      ],
+      turns: [
+        {
+          start_ms: 0,
+          end_ms: 3000,
+          speaker: "You",
+          track: "microphone",
+          text: "Готовим выпуск",
+        },
+      ],
+      analysis: {
+        schema_version: 1,
+        conversation_id: "c-note",
+        generated_at_ms: 1_710_000_010_000,
+        model: "qwen3:8b",
+        title: "Релиз 0.3.0",
+        summary: "Итоговая сводка.",
+        key_points: [],
+        action_items: [],
+        entities: [],
+      },
+      settings: {
+        ...makeView().settings,
+        ai: {
+          provider: "local",
+          base_url: "http://127.0.0.1:11434/v1",
+          model: "qwen3:8b",
+          api_key: "",
+          auto_analyze: false,
+          analysis_preset: "auto",
+          managed_gguf_path: null,
+          profiles: {
+            "local:ollama": {
+              base_url: "http://127.0.0.1:11434/v1",
+              model: "qwen3:8b",
+              api_key: "",
+              cached_models: ["qwen3:8b", "qwen3:14b"],
+            },
+          },
+          recent_models: ["qwen3:8b"],
+        },
+      },
+    });
+    mocks.getState.mockResolvedValue(baseCallView);
+    mocks.updateSettings.mockResolvedValue(baseCallView);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/i }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Копировать всё" }));
+    await waitFor(() => {
+      expect(mocks.copyFullNote).toHaveBeenCalledTimes(1);
+    });
+
+    const modelCombo = screen.getByRole("combobox", { name: "Модель ИИ" });
+    fireEvent.click(modelCombo);
+    fireEvent.click(await screen.findByRole("option", { name: "qwen3:14b" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ai: expect.objectContaining({
+            model: "qwen3:14b",
+          }),
+        }),
+      );
+    });
   });
 });

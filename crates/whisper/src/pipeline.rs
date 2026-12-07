@@ -20,7 +20,20 @@ use crate::{
     },
 };
 
-const SHERPA_BATCH_SIZE: usize = 12;
+const SHERPA_BATCH_SIZE: usize = 48;
+
+fn format_vocabulary_prompt(vocab: &[String]) -> Option<String> {
+    let items: Vec<&str> = vocab
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let joined: String = items.join(", ").chars().take(600).collect();
+    Some(joined)
+}
 
 #[derive(Clone, Debug)]
 pub enum TranscribeEngine {
@@ -102,6 +115,8 @@ where
     let vad = VadConfig::default();
     let mic_segments = segment_speech(&mic_pcm, vad);
     let sys_segments = segment_speech(&sys_pcm, vad);
+    drop(mic_pcm);
+    drop(sys_pcm);
 
     let total_segments = (mic_segments.len() + sys_segments.len()) as u32;
     if total_segments == 0 {
@@ -125,6 +140,7 @@ where
             backend,
             language,
         } => {
+            let prompt = format_vocabulary_prompt(&options.vocabulary);
             for (track, segment) in work {
                 on_progress(TranscriptionProgress {
                     stage_label: "Transcribing speech...".to_owned(),
@@ -132,15 +148,30 @@ where
                     total_segments,
                 });
                 let wav = encode_wav_16k_mono(&segment.pcm);
-                let decoded =
-                    manager.transcribe_wav(server_path, model_path, *backend, wav, language)?;
+                let decoded = manager.transcribe_wav_with_prompt(
+                    server_path,
+                    model_path,
+                    *backend,
+                    wav,
+                    language,
+                    prompt.as_deref(),
+                )?;
+                let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
                 for item in decoded {
                     if item.no_speech_prob > 0.8 {
                         continue;
                     }
                     if let Some(text) = clean_segment_text(&item.text, &options.vocabulary) {
-                        let start_ms = segment.start_ms + item.start_ms;
-                        let end_ms = (segment.start_ms + item.end_ms).max(start_ms + 100);
+                        let start_ms = segment.start_ms.saturating_add(item.start_ms);
+                        let item_end = if item.end_ms == 0 && item.start_ms == 0 {
+                            seg_duration_ms
+                        } else {
+                            item.end_ms
+                        };
+                        let end_ms = segment
+                            .start_ms
+                            .saturating_add(item_end)
+                            .max(start_ms.saturating_add(100));
                         raw_turns.push(TranscriptTurn {
                             start_ms,
                             end_ms,
@@ -202,6 +233,7 @@ enum LiveMsg {
 /// Real-time background transcriber fed by non-blocking PCM frames during a call.
 pub struct LiveTranscriber {
     tx: SyncSender<LiveMsg>,
+    aborted: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<JoinHandle<Result<Vec<TranscriptTurn>, PipelineError>>>,
 }
 
@@ -215,6 +247,8 @@ impl LiveTranscriber {
         F: FnMut(TranscriptTurn) + Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel::<LiveMsg>(512);
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let aborted_worker = Arc::clone(&aborted);
         let handle = thread::Builder::new()
             .name("voxi-live-asr".to_owned())
             .spawn(move || -> Result<Vec<TranscriptTurn>, PipelineError> {
@@ -238,12 +272,14 @@ impl LiveTranscriber {
                             backend,
                             language,
                         } => {
-                            let segments = manager.transcribe_wav(
+                            let prompt = format_vocabulary_prompt(&options.vocabulary);
+                            let segments = manager.transcribe_wav_with_prompt(
                                 server_path,
                                 model_path,
                                 *backend,
                                 wav,
                                 language,
+                                prompt.as_deref(),
                             )?;
                             for item in segments {
                                 if item.no_speech_prob > 0.8 {
@@ -252,10 +288,14 @@ impl LiveTranscriber {
                                 if let Some(text) =
                                     clean_segment_text(&item.text, &options.vocabulary)
                                 {
+                                    let start_ms = seg.start_ms.saturating_add(item.start_ms);
+                                    let end_ms = seg
+                                        .start_ms
+                                        .saturating_add(item.end_ms)
+                                        .max(start_ms.saturating_add(100));
                                     let turn = TranscriptTurn {
-                                        start_ms: seg.start_ms + item.start_ms,
-                                        end_ms: (seg.start_ms + item.end_ms)
-                                            .max(seg.start_ms + 100),
+                                        start_ms,
+                                        end_ms,
                                         speaker: default_speaker_label(track).to_owned(),
                                         track,
                                         text,
@@ -293,6 +333,9 @@ impl LiveTranscriber {
                 };
 
                 while let Ok(msg) = rx.recv() {
+                    if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(assemble_dialogue(collected));
+                    }
                     match msg {
                         LiveMsg::Audio { track, samples } => {
                             let segments = match track {
@@ -300,6 +343,9 @@ impl LiveTranscriber {
                                 TrackRole::System => sys_vad.push_48k_pcm(&samples, 2),
                             };
                             for seg in segments {
+                                if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                                    return Ok(assemble_dialogue(collected));
+                                }
                                 process_segment(track, seg)?;
                             }
                         }
@@ -307,10 +353,17 @@ impl LiveTranscriber {
                     }
                 }
 
+                if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(assemble_dialogue(collected));
+                }
+
                 for (track, opt) in [
                     (TrackRole::Microphone, mic_vad.flush()),
                     (TrackRole::System, sys_vad.flush()),
                 ] {
+                    if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     if let Some(seg) = opt {
                         process_segment(track, seg)?;
                     }
@@ -322,6 +375,7 @@ impl LiveTranscriber {
 
         Self {
             tx,
+            aborted,
             handle: Some(handle),
         }
     }
@@ -341,6 +395,14 @@ impl LiveTranscriber {
                 .map_err(|_| ServerError::Http("live worker panicked".to_owned()))?;
         }
         Ok(Vec::new())
+    }
+
+    /// Signals the live worker to stop immediately without draining remaining segments.
+    pub fn abort(mut self) {
+        self.aborted
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.tx.try_send(LiveMsg::Finish);
+        drop(self.handle.take());
     }
 }
 

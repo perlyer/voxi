@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+use std::process::Child;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Stdio;
 use std::{path::Path, process::Command, time::Duration};
 
 use reqwest::blocking::Client;
@@ -34,20 +38,116 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 pub fn reveal_folder(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err("Target path is not a directory".to_owned());
+    }
+
     #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(path).status();
+    {
+        let status = Command::new("open")
+            .arg(path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("file manager exited with status {status}"))
+        }
+    }
 
     #[cfg(windows)]
-    let status = Command::new("explorer").arg(path).status();
+    {
+        // explorer.exe frequently exits with status 1 even on success.
+        Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
-    let status = Command::new("xdg-open").arg(path).status();
+    {
+        let status = Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("file manager exited with status {status}"))
+        }
+    }
+}
 
-    let status = status.map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("file manager exited with status {status}"))
+/// Prevents idle OS sleep while held (best-effort; automatically released on drop).
+pub struct KeepAwakeGuard {
+    #[cfg(target_os = "macos")]
+    child: Option<Child>,
+}
+
+impl KeepAwakeGuard {
+    pub fn acquire() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = std::process::id().to_string();
+            let child = Command::new("caffeinate")
+                .args(["-i", "-w", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            Some(Self { child: Some(child) })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Some(Self {})
+        }
+    }
+}
+
+impl Drop for KeepAwakeGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Fires a non-blocking native OS notification (best-effort).
+pub fn send_os_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv)",
+                "-e",
+                "end run",
+                body,
+                title,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("notify-send")
+            .args([title, body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(windows)]
+    {
+        let _ = (title, body);
     }
 }
 
@@ -111,13 +211,20 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err("Only http:// or https:// URLs can be opened".to_owned());
     }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '"' | '\'' | '`')
+    }) {
+        return Err("URL contains unsupported characters".to_owned());
+    }
 
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(trimmed).status();
 
     #[cfg(windows)]
-    let status = Command::new("cmd")
-        .args(["/C", "start", "", trimmed])
+    let status = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", trimmed])
         .status();
 
     #[cfg(target_os = "linux")]
@@ -268,6 +375,148 @@ pub fn check_github_updates(current_version: &str) -> UpdateCheckResult {
     }
 }
 
+/// Returns the current OS default input microphone device name, if available.
+pub fn detect_default_microphone_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_default_microphone_name()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("pactl")
+            .arg("get-default-source")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if name.is_empty() || name.ends_with(".monitor") {
+            return None;
+        }
+        Some(name)
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_default_microphone_name() -> Option<String> {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        m_selector: u32,
+        m_scope: u32,
+        m_element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 = 0x6449_6e20; // 'dIn '
+    const K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING: u32 = 0x6c6e_616d; // 'lnam'
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    let mut device_id: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let default_addr = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+
+    // SAFETY: Standard CoreAudio C API writing a 32-bit AudioObjectID into stack storage.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &default_addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&mut device_id as *mut u32).cast(),
+        )
+    };
+    if status != 0 || device_id == 0 {
+        return None;
+    }
+
+    let mut cf_name: *const c_void = std::ptr::null();
+    let mut name_size = std::mem::size_of::<*const c_void>() as u32;
+    let name_addr = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+
+    // SAFETY: CoreAudio retains and writes a CFStringRef pointer into `cf_name`, released below.
+    let name_status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            &name_addr,
+            0,
+            std::ptr::null(),
+            &mut name_size,
+            (&mut cf_name as *mut *const c_void).cast(),
+        )
+    };
+    if name_status != 0 || cf_name.is_null() {
+        return None;
+    }
+
+    let mut buf = vec![0_u8; 512];
+    // SAFETY: `cf_name` is a valid non-null CFStringRef and `buf` holds `buf.len()` writable bytes.
+    let ok = unsafe {
+        let converted = CFStringGetCString(
+            cf_name,
+            buf.as_mut_ptr().cast(),
+            buf.len() as isize,
+            K_CFSTRING_ENCODING_UTF8,
+        );
+        CFRelease(cf_name);
+        converted != 0
+    };
+    if !ok {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +535,15 @@ mod tests {
     fn rejects_non_http_external_urls() {
         assert!(open_external_url("javascript:alert(1)").is_err());
         assert!(open_external_url("file:///etc/passwd").is_err());
+        assert!(open_external_url("https://example.com/?a=1&calc.exe").is_err());
+        assert!(open_external_url("https://example.com/foo bar").is_err());
+    }
+
+    #[test]
+    fn default_microphone_detection_never_panics() {
+        let detected = detect_default_microphone_name();
+        if let Some(name) = detected {
+            assert!(!name.trim().is_empty());
+        }
     }
 }

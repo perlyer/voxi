@@ -116,7 +116,6 @@ export function CopyPathMenu({
         className={`transcript-icon-btn${copied ? " is-copied" : ""}`}
         aria-label={label}
         data-tooltip={open ? undefined : label}
-        title={label}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}

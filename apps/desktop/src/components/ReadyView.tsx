@@ -3,6 +3,7 @@ import { engineBadgeLabel, type DesktopViewState } from "../model";
 import { BrandMark } from "./BrandMark";
 import {
   IconChevronRight,
+  IconMic,
   IconOpenAi,
   IconRecordDot,
   IconSber,
@@ -12,6 +13,7 @@ import {
 export interface ReadyViewProps {
   view: DesktopViewState;
   pending: boolean;
+  defaultMicrophone?: string | null;
   onStart: () => void;
   onOpenSettings: () => void;
   onOpenOnboarding?: () => void;
@@ -20,6 +22,7 @@ export interface ReadyViewProps {
 export function ReadyView({
   view,
   pending,
+  defaultMicrophone = null,
   onStart,
   onOpenSettings,
   onOpenOnboarding,
@@ -59,6 +62,13 @@ export function ReadyView({
       </button>
 
       <p className="hero-copy">{s.subtitle}</p>
+
+      {defaultMicrophone && (
+        <p className="ready-mic-pill" title={defaultMicrophone}>
+          <IconMic />
+          <span>{s.activeMicLabel(defaultMicrophone)}</span>
+        </p>
+      )}
 
       {!readyForAsr && (
         <p className="ready-hint">

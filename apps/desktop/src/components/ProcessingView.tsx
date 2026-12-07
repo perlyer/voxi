@@ -1,12 +1,14 @@
 import { getStrings } from "../i18n";
-import type { ProcessingStatusView } from "../model";
+import type { AsrEngine, ProcessingStatusView } from "../model";
 import { BrandMark } from "./BrandMark";
 
 export function ProcessingView({
   processing,
+  asrEngine,
   uiLanguage,
 }: {
   processing: ProcessingStatusView;
+  asrEngine?: AsrEngine;
   uiLanguage?: string;
 }) {
   const s = getStrings(uiLanguage).processing;
@@ -18,7 +20,9 @@ export function ProcessingView({
         variant="wide"
         mood="processing"
       />
-      <p className="meta-label">{s.localWhisper}</p>
+      <p className="meta-label">
+        {asrEngine === "giga_am" ? s.localGigaAm : s.localWhisper}
+      </p>
       <p className="processing-percent">{processing.percent}%</p>
       <h2 className="hero-title processing-stage">{processing.stage_label}</h2>
       <div

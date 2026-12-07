@@ -306,6 +306,27 @@ fn canonical_pair(a: &str, b: &str) -> (String, String) {
     }
 }
 
+fn with_savepoint<T, F>(conn: &Connection, name: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    conn.execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(|e| e.to_string())?;
+    match f() {
+        Ok(val) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(|e| e.to_string())?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(err)
+        }
+    }
+}
+
 pub fn index_conversation_analysis(
     conn: &Connection,
     conversation_id: &str,
@@ -313,6 +334,28 @@ pub fn index_conversation_analysis(
     analysis: &AnalysisV1,
     turns: &[TranscriptTurn],
     suggested_links: &[SuggestedConversationLink],
+) -> Result<(), String> {
+    with_savepoint(conn, "sp_index_analysis", || {
+        index_conversation_analysis_inner(
+            conn,
+            conversation_id,
+            title,
+            analysis,
+            turns,
+            suggested_links,
+            true,
+        )
+    })
+}
+
+fn index_conversation_analysis_inner(
+    conn: &Connection,
+    conversation_id: &str,
+    title: &str,
+    analysis: &AnalysisV1,
+    turns: &[TranscriptTurn],
+    suggested_links: &[SuggestedConversationLink],
+    replace_ai_links: bool,
 ) -> Result<(), String> {
     conn.execute(
         "DELETE FROM conversation_entities WHERE conversation_id = ?1",
@@ -414,12 +457,14 @@ pub fn index_conversation_analysis(
     }
 
     // Store AI-identified semantic links to known existing conversations.
-    conn.execute(
-        "DELETE FROM conversation_links
-         WHERE relation = 'ai_related' AND (source_id = ?1 OR target_id = ?1)",
-        params![conversation_id],
-    )
-    .map_err(|e| e.to_string())?;
+    if replace_ai_links {
+        conn.execute(
+            "DELETE FROM conversation_links
+             WHERE relation = 'ai_related' AND (source_id = ?1 OR target_id = ?1)",
+            params![conversation_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     for link in suggested_links {
         let target = link.target_id.trim();
@@ -489,7 +534,6 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
             )
             .unwrap_or(false);
 
-        let turns = load_turns_from_disk(recordings_root, &id);
         if let Some(raw_json) = payload_json {
             let entities_indexed: bool = conn
                 .query_row(
@@ -506,8 +550,20 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
                         |row| row.get(0),
                     )
                     .unwrap_or(false);
-                if !fts_exists || !entities_indexed {
-                    index_conversation_analysis(conn, &id, &title, &analysis, &turns, &[])?;
+                let needs_entities = !entities_indexed && !analysis.entities.is_empty();
+                if !fts_exists || needs_entities {
+                    let turns = load_turns_from_disk(recordings_root, &id);
+                    with_savepoint(conn, "sp_backfill_analysis", || {
+                        index_conversation_analysis_inner(
+                            conn,
+                            &id,
+                            &title,
+                            &analysis,
+                            &turns,
+                            &[],
+                            false,
+                        )
+                    })?;
                 } else if !actions_indexed && !analysis.action_items.is_empty() {
                     sync_action_items_for_conversation(
                         conn,
@@ -517,8 +573,11 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
                     )?;
                 }
             }
-        } else if !fts_exists && !turns.is_empty() {
-            index_conversation_transcript(conn, &id, &title, &turns)?;
+        } else if !fts_exists {
+            let turns = load_turns_from_disk(recordings_root, &id);
+            if !turns.is_empty() {
+                index_conversation_transcript(conn, &id, &title, &turns)?;
+            }
         }
     }
 
@@ -537,6 +596,36 @@ fn load_turns_from_disk(recordings_root: &Path, id: &str) -> Vec<TranscriptTurn>
 
 fn extract_search_tokens(raw: &str, max_tokens: usize) -> Vec<String> {
     const STOPWORDS: &[&str] = &[
+        "in",
+        "on",
+        "to",
+        "of",
+        "at",
+        "by",
+        "is",
+        "or",
+        "as",
+        "an",
+        "be",
+        "it",
+        "we",
+        "he",
+        "на",
+        "по",
+        "не",
+        "да",
+        "но",
+        "за",
+        "от",
+        "до",
+        "из",
+        "во",
+        "со",
+        "об",
+        "мы",
+        "вы",
+        "он",
+        "ты",
         "это",
         "как",
         "что",
@@ -576,7 +665,7 @@ fn extract_search_tokens(raw: &str, max_tokens: usize) -> Vec<String> {
     let mut out = Vec::new();
     for piece in raw.split(|c: char| !c.is_alphanumeric()) {
         let lower = piece.trim().to_lowercase();
-        if lower.chars().count() < 3 || STOPWORDS.contains(&lower.as_str()) {
+        if lower.chars().count() < 2 || STOPWORDS.contains(&lower.as_str()) {
             continue;
         }
         if seen.insert(lower.clone()) {
@@ -1149,7 +1238,32 @@ fn select_ask_excerpts(
 
     let mut chosen: Vec<usize> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
+    let mut total_chars = 0usize;
 
+    let format_turn = |idx: usize| -> Option<(usize, String)> {
+        let turn = &turns[idx];
+        let text: String = turn
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(360)
+            .collect();
+        if text.is_empty() {
+            return None;
+        }
+        let line = format!(
+            "[{}] {}: {}",
+            format_timestamp_mm_ss(turn.start_ms),
+            turn.speaker.trim(),
+            text
+        );
+        let len = line.chars().count();
+        Some((len, line))
+    };
+
+    // Prioritize high-scoring keyword hits first so matches from the end of long calls are kept.
     if !tokens.is_empty() {
         let mut scored: Vec<(usize, usize)> = turns
             .iter()
@@ -1165,8 +1279,14 @@ fn select_ask_excerpts(
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         for (_, idx) in scored.into_iter().take(max_turns / 2 + 2) {
-            if seen.insert(idx) {
-                chosen.push(idx);
+            if let Some((len, _)) = format_turn(idx) {
+                if total_chars + len > max_chars && !chosen.is_empty() {
+                    break;
+                }
+                if seen.insert(idx) {
+                    total_chars += len;
+                    chosen.push(idx);
+                }
             }
         }
     }
@@ -1176,41 +1296,22 @@ fn select_ask_excerpts(
         if chosen.len() >= max_turns {
             break;
         }
-        if seen.insert(idx) {
-            chosen.push(idx);
+        if let Some((len, _)) = format_turn(idx) {
+            if total_chars + len > max_chars && !chosen.is_empty() {
+                continue;
+            }
+            if seen.insert(idx) {
+                total_chars += len;
+                chosen.push(idx);
+            }
         }
     }
     chosen.sort_unstable();
 
-    let mut total_chars = 0usize;
-    let mut lines = Vec::new();
-    for idx in chosen {
-        let turn = &turns[idx];
-        let text: String = turn
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(360)
-            .collect();
-        if text.is_empty() {
-            continue;
-        }
-        let line = format!(
-            "[{}] {}: {}",
-            format_timestamp_mm_ss(turn.start_ms),
-            turn.speaker.trim(),
-            text
-        );
-        let len = line.chars().count();
-        if total_chars + len > max_chars && !lines.is_empty() {
-            break;
-        }
-        total_chars += len;
-        lines.push(line);
-    }
-    lines
+    chosen
+        .into_iter()
+        .filter_map(|idx| format_turn(idx).map(|(_, line)| line))
+        .collect()
 }
 
 fn load_ask_context_for_id(
@@ -1372,6 +1473,21 @@ fn format_date_iso(ms: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+fn format_date_iso_local(conn: &Connection, ms: i64) -> String {
+    conn.query_row(
+        "SELECT strftime('%Y-%m-%d', ?1 / 1000.0, 'unixepoch', 'localtime')",
+        params![ms],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .filter(|s| s.len() == 10)
+    .unwrap_or_else(|| format_date_iso(ms))
+}
+
+fn escape_yaml_quoted(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 pub fn export_obsidian_vault(
     conn: &Connection,
     recordings_root: &Path,
@@ -1421,13 +1537,10 @@ pub fn export_obsidian_vault(
     }
 
     let mut used_stems: HashSet<String> = HashSet::new();
-    let mut exported_calls = 0usize;
-    let mut exported_tasks = 0usize;
-    let mut moc_entries: Vec<(String, String, String)> = Vec::new();
-    let mut action_sections: Vec<String> = Vec::new();
-
-    for (conv_id, title, created_at_ms, duration_ms, payload_json) in rows {
-        let base_stem = sanitize_obsidian_filename(&title, &conv_id);
+    let mut stem_by_id: HashMap<String, String> = HashMap::new();
+    let mut all_stems = Vec::with_capacity(rows.len());
+    for (conv_id, title, _, _, _) in &rows {
+        let base_stem = sanitize_obsidian_filename(title, conv_id);
         let stem = if used_stems.insert(base_stem.to_lowercase()) {
             base_stem
         } else {
@@ -1436,8 +1549,19 @@ pub fn export_obsidian_vault(
             used_stems.insert(unique.to_lowercase());
             unique
         };
+        stem_by_id.insert(conv_id.clone(), stem.clone());
+        all_stems.push(stem);
+    }
 
-        let date_str = format_date_iso(created_at_ms);
+    let mut exported_calls = 0usize;
+    let mut exported_tasks = 0usize;
+    let mut moc_entries: Vec<(String, String, String)> = Vec::new();
+    let mut action_sections: Vec<String> = Vec::new();
+
+    for ((conv_id, title, created_at_ms, duration_ms, payload_json), stem) in
+        rows.into_iter().zip(all_stems)
+    {
+        let date_str = format_date_iso_local(conn, created_at_ms);
         let analysis = payload_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<AnalysisV1>(raw).ok());
@@ -1458,7 +1582,7 @@ pub fn export_obsidian_vault(
         if !entities.is_empty() {
             md.push_str("entities:\n");
             for entity in &entities {
-                md.push_str(&format!("  - \"[[{entity}]]\"\n"));
+                md.push_str(&format!("  - \"[[{}]]\"\n", escape_yaml_quoted(entity)));
             }
         }
         md.push_str("---\n\n");
@@ -1490,7 +1614,10 @@ pub fn export_obsidian_vault(
             for item in &conv_tasks {
                 let mark = if item.done { "x" } else { " " };
                 let line = match &item.owner {
-                    Some(owner) => format!("- [{mark}] **[[{owner}]]:** {}\n", item.task),
+                    Some(owner) if !crate::ai::is_placeholder_entity_name(owner) => {
+                        format!("- [{mark}] **[[{owner}]]:** {}\n", item.task)
+                    }
+                    Some(owner) => format!("- [{mark}] **{owner}:** {}\n", item.task),
                     None => format!("- [{mark}] {}\n", item.task),
                 };
                 md.push_str(&line);
@@ -1513,7 +1640,12 @@ pub fn export_obsidian_vault(
         if !related.is_empty() {
             md.push_str("## Related Calls\n\n");
             for peer in &related {
-                let peer_stem = sanitize_obsidian_filename(&peer.title, &peer.conversation_id);
+                let peer_stem = stem_by_id
+                    .get(&peer.conversation_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        sanitize_obsidian_filename(&peer.title, &peer.conversation_id)
+                    });
                 md.push_str(&format!(
                     "- [[{peer_stem}|{}]] — {}\n",
                     peer.title, peer.reason

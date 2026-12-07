@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import * as api from "../api";
-import { getStrings } from "../i18n";
+import { getStrings, localizeBackendError } from "../i18n";
 import {
   parseDesktopViewState,
   type AnalysisPreset,
@@ -44,24 +44,26 @@ export interface UseDesktopStateResult {
   stopRecording: () => void;
   reTranscribe: (conversationId: string) => void;
   analyzeRecording: (conversationId: string, preset?: AnalysisPreset | null) => void;
+  cancelAnalysis: () => void;
   batchAnalyzeUnanalyzed: (preset?: AnalysisPreset | null) => void;
   cancelBatch: () => void;
-  renameSpeaker: (conversationId: string, oldSpeaker: string, newSpeaker: string) => Promise<void>;
-  startLlamaServer: (modelPath: string) => Promise<void>;
+  renameSpeaker: (conversationId: string, oldSpeaker: string, newSpeaker: string) => Promise<boolean>;
+  startLlamaServer: (modelPath: string) => Promise<boolean>;
   stopLlamaServer: () => void;
   downloadLlamaModel: (modelId: string) => void;
-  selectRecording: (conversationId: string) => void;
+  selectRecording: (conversationId: string) => Promise<boolean>;
   renameRecording: (conversationId: string, title: string | null) => void;
   deleteRecording: (conversationId: string) => void;
   copyTranscript: () => void;
   copyAnalysis: () => void;
+  copyFullNote: () => void;
   copyResultPath: (kind: ResultPathKind) => void;
   openResultFolder: () => void;
-  updateSettings: (settings: AppSettings) => Promise<void>;
+  updateSettings: (settings: AppSettings) => Promise<boolean>;
   downloadModel: (modelId: ModelId) => void;
   downloadEngine: (kind: WindowsEngineKind) => void;
   downloadSherpaEngine: () => void;
-  deleteStorageItems: (itemIds: string[]) => Promise<void>;
+  deleteStorageItems: (itemIds: string[]) => Promise<boolean>;
   cancelDownload: () => void;
   checkPreflight: () => void;
   copyDiagnostics: () => void;
@@ -86,7 +88,7 @@ export function useDesktopState(): UseDesktopStateResult {
   const [copyFlashKey, setCopyFlashKey] = useState(0);
   const [pathCopyFlashKey, setPathCopyFlashKey] = useState(0);
 
-  const pendingRef = useRef<PendingAction>(null);
+  const pendingSetRef = useRef<Set<Exclude<PendingAction, null>>>(new Set());
   const revisionRef = useRef<number>(-1);
   const langRef = useRef<string>("ru");
   const lastViewErrorRef = useRef<string | null>(null);
@@ -101,7 +103,9 @@ export function useDesktopState(): UseDesktopStateResult {
     if (parsed.error_message !== lastViewErrorRef.current) {
       lastViewErrorRef.current = parsed.error_message;
       if (parsed.error_message !== null && parsed.stage !== "error") {
-        setActionError(parsed.error_message);
+        setActionError(
+          localizeBackendError(parsed.error_message, parsed.settings.ui_language),
+        );
       }
     }
     setView(parsed);
@@ -123,10 +127,7 @@ export function useDesktopState(): UseDesktopStateResult {
     };
 
     const receive = (raw: DesktopViewState) => {
-      if (
-        buffered === null ||
-        raw.revision > buffered.revision
-      ) {
+      if (buffered === null || raw.revision > buffered.revision) {
         buffered = raw;
       }
       if (cancelFrame === null) {
@@ -136,14 +137,20 @@ export function useDesktopState(): UseDesktopStateResult {
 
     void (async () => {
       try {
-        unlisten = await api.subscribeState(receive);
+        const fn = await api.subscribeState(receive);
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
         const snapshot = await api.getState();
         if (!cancelled) {
           applyRaw(snapshot);
         }
       } catch (err) {
         if (!cancelled) {
-          setActionError(err instanceof Error ? err.message : String(err));
+          const msg = err instanceof Error ? err.message : String(err);
+          setActionError(localizeBackendError(msg, langRef.current));
         }
       }
     })();
@@ -166,25 +173,40 @@ export function useDesktopState(): UseDesktopStateResult {
       action: Exclude<PendingAction, null>,
       fn: () => Promise<T>,
       onSuccess?: (result: T) => void,
-    ) => {
-      if (pendingRef.current !== null && action !== "download") {
-        return;
+    ): Promise<boolean> => {
+      const active = pendingSetRef.current;
+      // Only guard same-action re-entry or mutually exclusive recording transitions.
+      if (
+        active.has(action) ||
+        ((action === "start" || action === "stop") &&
+          (active.has("start") || active.has("stop")))
+      ) {
+        return false;
       }
-      pendingRef.current = action;
+      active.add(action);
       setPending(action);
       setActionError(null);
       try {
         const res = await fn();
         onSuccess?.(res);
+        return true;
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(localizeBackendError(msg, langRef.current));
+        return false;
       } finally {
-        pendingRef.current = null;
-        setPending(null);
+        active.delete(action);
+        const remaining = Array.from(active);
+        setPending(remaining.length > 0 ? remaining[remaining.length - 1] : null);
       }
     },
     [],
   );
+
+  const reportAsyncError = useCallback((err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    setActionError(localizeBackendError(msg, langRef.current));
+  }, []);
 
   return {
     view,
@@ -206,10 +228,13 @@ export function useDesktopState(): UseDesktopStateResult {
             : api.analyzeRecording(id),
         applyRaw,
       ),
+    cancelAnalysis: () => {
+      void api.cancelAnalysis().then(applyRaw).catch(reportAsyncError);
+    },
     batchAnalyzeUnanalyzed: (preset) =>
       void runAction("batch", () => api.batchAnalyzeUnanalyzed(preset), applyRaw),
     cancelBatch: () => {
-      void api.cancelBatch().then(applyRaw);
+      void api.cancelBatch().then(applyRaw).catch(reportAsyncError);
     },
     renameSpeaker: (id, oldSpeaker, newSpeaker) =>
       runAction(
@@ -226,7 +251,7 @@ export function useDesktopState(): UseDesktopStateResult {
         setNotice(getStrings(langRef.current).notices.modelDownloaded);
       }),
     selectRecording: (id) =>
-      void runAction("select_recording", () => api.selectRecording(id), applyRaw),
+      runAction("select_recording", () => api.selectRecording(id), applyRaw),
     renameRecording: (id, title) =>
       void runAction("rename_recording", () => api.renameRecording(id, title), applyRaw),
     deleteRecording: (id) =>
@@ -238,6 +263,10 @@ export function useDesktopState(): UseDesktopStateResult {
     copyAnalysis: () =>
       void runAction("copy_analysis", api.copyAnalysis, () => {
         setNotice(getStrings(langRef.current).notices.analysisCopied);
+      }),
+    copyFullNote: () =>
+      void runAction("copy_analysis", api.copyFullNote, () => {
+        setNotice(getStrings(langRef.current).notices.fullNoteCopied);
       }),
     copyResultPath: (kind) =>
       void runAction("copy_path", () => api.copyResultPath(kind), () => {
@@ -275,7 +304,7 @@ export function useDesktopState(): UseDesktopStateResult {
         },
       ),
     cancelDownload: () => {
-      void api.cancelDownload();
+      void api.cancelDownload().catch(reportAsyncError);
     },
     checkPreflight: () => void runAction("preflight", api.checkPreflight, applyRaw),
     copyDiagnostics: () =>
@@ -283,8 +312,11 @@ export function useDesktopState(): UseDesktopStateResult {
         setNotice(getStrings(langRef.current).notices.diagnosticsCopied);
       }),
     openPermissionSettings: (kind) => {
-      void api.openPermissionSettings(kind);
+      void api.openPermissionSettings(kind).catch(reportAsyncError);
     },
-    clearError: () => setActionError(null),
+    clearError: () => {
+      lastViewErrorRef.current = null;
+      setActionError(null);
+    },
   };
 }

@@ -13,10 +13,46 @@ export function resolveUiLang(code: string | null | undefined): UiLang {
   return code === "en" ? "en" : "ru";
 }
 
+export function localizeBackendError(raw: string, langCode?: string | null): string {
+  const isEn = resolveUiLang(langCode) === "en";
+  const trimmed = raw.trim();
+  if (trimmed === "AI_EMPTY_REASONING_LIMIT") {
+    return isEn
+      ? "The AI model used its entire output budget on internal reasoning. Try increasing output tokens, choosing a non-reasoning model, or re-running."
+      : "Модель ИИ потратила весь лимит ответа на внутренние размышления. Попробуйте повторить разбор или выбрать не-reasoning модель.";
+  }
+  if (trimmed === "AI_CONTENT_FILTERED") {
+    return isEn
+      ? "The AI provider blocked the response via content filter."
+      : "Провайдер ИИ заблокировал ответ фильтром контента.";
+  }
+  if (trimmed.startsWith("AI_REFUSAL:")) {
+    const detail = trimmed.slice("AI_REFUSAL:".length).trim();
+    return isEn ? `AI refused to respond: ${detail}` : `Модель ИИ отказала в ответе: ${detail}`;
+  }
+  if (trimmed === "AI response returned empty text" || trimmed.startsWith("AI response returned empty text")) {
+    return isEn
+      ? "The AI model returned an empty response. Try running again or switching the model in Settings."
+      : "Модель ИИ вернула пустой ответ. Попробуйте запустить разбор ещё раз или выберите другую модель в Настройках.";
+  }
+  if (trimmed === "AI analysis is disabled in Settings") {
+    return isEn
+      ? "AI analysis is disabled. Enable Local or Cloud AI in Settings."
+      : "ИИ-разбор выключен. Включите локальный или облачный ИИ в Настройках.";
+  }
+  if (trimmed === "No transcript turns available to analyze") {
+    return isEn
+      ? "There are no transcript turns to analyze."
+      : "В записи нет реплик для анализа ИИ.";
+  }
+  return trimmed;
+}
+
 export interface UiStrings {
   booting: string;
   bootingSubtitle: string;
   defaultError: string;
+  closeToast: string;
   notices: {
     settingsSaved: string;
     modelDownloaded: string;
@@ -25,6 +61,7 @@ export interface UiStrings {
     storageCleaned: string;
     diagnosticsCopied: string;
     analysisCopied: string;
+    fullNoteCopied: string;
   };
   sidebar: {
     sidebarLabel: string;
@@ -47,6 +84,12 @@ export interface UiStrings {
     clearSearch: string;
     noSearchMatches: string;
     aiAnalyzedBadge: string;
+    analyzeAction: string;
+    copyTranscriptAction: string;
+    revealFolderAction: string;
+    statusAnalyzing: string;
+    statusError: string;
+    statusUntranscribed: string;
   };
   ready: {
     screenLabel: string;
@@ -56,6 +99,7 @@ export interface UiStrings {
     startRecording: string;
     settings: string;
     setupWizard: string;
+    activeMicLabel: (name: string) => string;
   };
   onboarding: {
     screenLabel: string;
@@ -76,7 +120,7 @@ export interface UiStrings {
     envTag: string;
     envTitle: string;
     envCopy: string;
-    engineReadyLabel: (path: string | null) => string;
+    engineReadyLabel: (path: string | null, binaryName?: string) => string;
     engineMissingLabel: string;
     macInstallHint: string;
     micPermissionBtn: string;
@@ -98,10 +142,16 @@ export interface UiStrings {
     screenLabel: string;
     status: string;
     liveSuffix: string;
+    liveSuffixGigaAm: string;
     microphone: string;
     systemAudio: string;
     active: string;
     silent: string;
+    silenceWarningMic: string;
+    silenceWarningSys: string;
+    silenceWarningBoth: string;
+    checkPermissions: string;
+    dismissWarning: string;
     liveFeedLabel: string;
     liveFeedTitle: string;
     liveFeedEmpty: string;
@@ -110,6 +160,7 @@ export interface UiStrings {
   processing: {
     screenLabel: string;
     localWhisper: string;
+    localGigaAm: string;
     segmentProgress: (done: number, total: number) => string;
   };
   failure: {
@@ -156,10 +207,18 @@ export interface UiStrings {
     analyzeTooltipSetup: string;
     analyzingTitle: string;
     analyzingCopy: string;
+    analysisStagePart: (stage: string) => string;
+    cancelAnalyzeBtn: string;
+    followPlayback: string;
+    copyTurn: string;
+    copyActionsBtn: string;
+    actionsCopied: string;
     analysisEmptyCopy: string;
     analysisEmptyAction: string;
     analysisSetupAction: string;
     analysisCopyBtn: string;
+    copyAllBtn: string;
+    aiModelLabel: string;
     analysisApplyTitle: string;
     analysisModelLabel: string;
     analysisSummaryHeading: string;
@@ -241,6 +300,9 @@ export interface UiStrings {
     aiModelCustomOption: string;
     aiModelCustomLabel: string;
     aiFetchModelsTitle: string;
+    localDetectedBadge: string;
+    aiRecentPrefix: string;
+    aiAutoPickedNotice: (model: string) => string;
     aiApiKeyLabel: string;
     aiApiKeyPlaceholder: string;
     aiApiKeyOptionalToggle: string;
@@ -379,6 +441,7 @@ const RU: UiStrings = {
   booting: "Запуск Voxi",
   bootingSubtitle: "Локальное хранилище и whisper.cpp",
   defaultError: "Произошла ошибка.",
+  closeToast: "Закрыть уведомление",
   notices: {
     settingsSaved: "Настройки сохранены",
     modelDownloaded: "Модель загружена и активирована",
@@ -387,6 +450,7 @@ const RU: UiStrings = {
     storageCleaned: "Выбранные файлы удалены",
     diagnosticsCopied: "Диагностический отчёт скопирован",
     analysisCopied: "Разбор скопирован",
+    fullNoteCopied: "Разбор и транскрипт скопированы",
   },
   sidebar: {
     sidebarLabel: "Библиотека записей",
@@ -409,6 +473,12 @@ const RU: UiStrings = {
     clearSearch: "Очистить поиск",
     noSearchMatches: "Записи не найдены",
     aiAnalyzedBadge: "Есть ИИ-разбор",
+    analyzeAction: "Разобрать с ИИ",
+    copyTranscriptAction: "Копировать транскрипт",
+    revealFolderAction: "Показать в папке",
+    statusAnalyzing: "Идёт ИИ-разбор",
+    statusError: "Ошибка обработки",
+    statusUntranscribed: "Без расшифровки",
   },
   ready: {
     screenLabel: "Готов к записи",
@@ -418,6 +488,7 @@ const RU: UiStrings = {
     startRecording: "Начать запись",
     settings: "Настройки",
     setupWizard: "Мастер установки",
+    activeMicLabel: (name) => `Микрофон: ${name}`,
   },
   onboarding: {
     screenLabel: "Мастер установки Voxi",
@@ -445,7 +516,8 @@ const RU: UiStrings = {
     envTitle: "Права доступа и движок Whisper",
     envCopy:
       "Проверяем доступ к микрофону, системному звуку и наличие локального сервера распознавания.",
-    engineReadyLabel: (path) => `whisper-server найден${path ? `: ${path}` : ""}`,
+    engineReadyLabel: (path, binaryName = "whisper-server") =>
+      `${binaryName} найден${path ? `: ${path}` : ""}`,
     engineMissingLabel: "whisper-server пока не найден",
     macInstallHint: "На macOS с Apple Silicon установите через Homebrew: brew install whisper-cpp",
     micPermissionBtn: "Доступ к микрофону",
@@ -469,10 +541,19 @@ const RU: UiStrings = {
     screenLabel: "Идёт запись",
     status: "Запись",
     liveSuffix: "· Live Whisper",
+    liveSuffixGigaAm: "· Live GigaAM",
     microphone: "Микрофон",
     systemAudio: "Системный звук",
     active: "слышит",
     silent: "тишина",
+    silenceWarningMic:
+      "Микрофон молчит уже 20 сек — проверьте mute гарнитуры или доступ в Системных настройках.",
+    silenceWarningSys:
+      "Системный звук молчит уже 25 сек — проверьте разрешение «Запись экрана» или вывод звука.",
+    silenceWarningBoth:
+      "Обе дорожки молчат более 25 сек — проверьте микрофон и источник звука.",
+    checkPermissions: "Проверить права",
+    dismissWarning: "Скрыть",
     liveFeedLabel: "Живая расшифровка",
     liveFeedTitle: "Live-расшифровка",
     liveFeedEmpty: "Речь распознаётся автоматически во время пауз…",
@@ -481,6 +562,7 @@ const RU: UiStrings = {
   processing: {
     screenLabel: "Обработка записи",
     localWhisper: "Локальный Whisper",
+    localGigaAm: "Локальный GigaAM v3",
     segmentProgress: (done, total) => `Фрагмент ${done} из ${total}`,
   },
   failure: {
@@ -543,11 +625,22 @@ const RU: UiStrings = {
     analyzingTitle: "ИИ анализирует разговор…",
     analyzingCopy:
       "Длинные звонки обрабатываются частями (map-reduce), чтобы уверенно работать даже на слабых ПК.",
+    analysisStagePart: (stage) =>
+      stage === "merge"
+        ? "Финальная сборка разбора…"
+        : `Обработка фрагмента ${stage}…`,
+    cancelAnalyzeBtn: "Остановить разбор",
+    followPlayback: "Следовать",
+    copyTurn: "Копировать реплику",
+    copyActionsBtn: "Копировать задачи",
+    actionsCopied: "Задачи скопированы",
     analysisEmptyCopy:
       "Один компактный проход: осмысленный заголовок, суть встречи, опорные точки с таймкодами, задачи и ключевые сущности.",
     analysisEmptyAction: "Разобрать сейчас",
     analysisSetupAction: "Настроить ИИ",
     analysisCopyBtn: "Копировать разбор",
+    copyAllBtn: "Копировать всё",
+    aiModelLabel: "Модель ИИ",
     analysisApplyTitle: "Применить заголовок",
     analysisModelLabel: "Модель",
     analysisSummaryHeading: "Краткое саммари",
@@ -654,6 +747,9 @@ const RU: UiStrings = {
     aiModelCustomOption: "Указать модель вручную…",
     aiModelCustomLabel: "ID модели вручную",
     aiFetchModelsTitle: "Загрузить список моделей от провайдера",
+    localDetectedBadge: "Сервер запущен",
+    aiRecentPrefix: "Недавняя",
+    aiAutoPickedNotice: (model) => `Автовыбрана доступная модель: ${model}`,
     aiApiKeyLabel: "API-ключ",
     aiApiKeyPlaceholder: "sk-… (опционально для локальных серверов)",
     aiApiKeyOptionalToggle: "Указать API-ключ (опционально)",
@@ -817,6 +913,7 @@ const EN: UiStrings = {
   booting: "Starting Voxi",
   bootingSubtitle: "Local store and whisper.cpp",
   defaultError: "Something went wrong.",
+  closeToast: "Dismiss notification",
   notices: {
     settingsSaved: "Settings saved",
     modelDownloaded: "Model downloaded and activated",
@@ -825,6 +922,7 @@ const EN: UiStrings = {
     storageCleaned: "Selected files deleted",
     diagnosticsCopied: "Diagnostics report copied",
     analysisCopied: "Summary copied",
+    fullNoteCopied: "Analysis and transcript copied",
   },
   sidebar: {
     sidebarLabel: "Recordings library",
@@ -847,6 +945,12 @@ const EN: UiStrings = {
     clearSearch: "Clear filter",
     noSearchMatches: "No matching calls",
     aiAnalyzedBadge: "AI summary ready",
+    analyzeAction: "Analyze with AI",
+    copyTranscriptAction: "Copy transcript",
+    revealFolderAction: "Reveal folder",
+    statusAnalyzing: "AI analysis running",
+    statusError: "Processing error",
+    statusUntranscribed: "Not transcribed yet",
   },
   ready: {
     screenLabel: "Ready to record",
@@ -857,6 +961,7 @@ const EN: UiStrings = {
     startRecording: "Start Recording",
     settings: "Settings",
     setupWizard: "Setup Wizard",
+    activeMicLabel: (name) => `Mic: ${name}`,
   },
   onboarding: {
     screenLabel: "Voxi Setup Wizard",
@@ -884,7 +989,8 @@ const EN: UiStrings = {
     envTitle: "Permissions & Whisper engine",
     envCopy:
       "Verify microphone access, system audio capture, and local speech engine availability.",
-    engineReadyLabel: (path) => `whisper-server detected${path ? `: ${path}` : ""}`,
+    engineReadyLabel: (path, binaryName = "whisper-server") =>
+      `${binaryName} detected${path ? `: ${path}` : ""}`,
     engineMissingLabel: "whisper-server not detected yet",
     macInstallHint: "On Apple Silicon macOS, install via Homebrew: brew install whisper-cpp",
     micPermissionBtn: "Microphone Access",
@@ -908,10 +1014,19 @@ const EN: UiStrings = {
     screenLabel: "Recording in progress",
     status: "Recording",
     liveSuffix: "· Live Whisper",
+    liveSuffixGigaAm: "· Live GigaAM",
     microphone: "Microphone",
     systemAudio: "System Audio",
     active: "active",
     silent: "silent",
+    silenceWarningMic:
+      "Microphone has been silent for 20s — check headset mute or microphone permissions.",
+    silenceWarningSys:
+      "System audio has been silent for 25s — check Screen Recording permission or audio output.",
+    silenceWarningBoth:
+      "Both audio tracks have been silent for 25s — check your mic and output device.",
+    checkPermissions: "Check permissions",
+    dismissWarning: "Dismiss",
     liveFeedLabel: "Live transcript",
     liveFeedTitle: "Live Transcript",
     liveFeedEmpty: "Speech is transcribed automatically during pauses…",
@@ -920,6 +1035,7 @@ const EN: UiStrings = {
   processing: {
     screenLabel: "Processing recording",
     localWhisper: "Local Whisper",
+    localGigaAm: "Local GigaAM v3",
     segmentProgress: (done, total) => `Segment ${done} of ${total}`,
   },
   failure: {
@@ -982,11 +1098,22 @@ const EN: UiStrings = {
     analyzingTitle: "AI is analyzing the conversation…",
     analyzingCopy:
       "Long calls are summarized via map-reduce chunks so lightweight local models stay fast and accurate.",
+    analysisStagePart: (stage) =>
+      stage === "merge"
+        ? "Merging final summary…"
+        : `Processing chunk ${stage}…`,
+    cancelAnalyzeBtn: "Cancel Analysis",
+    followPlayback: "Follow",
+    copyTurn: "Copy turn",
+    copyActionsBtn: "Copy tasks",
+    actionsCopied: "Tasks copied",
     analysisEmptyCopy:
       "Single structured pass: meaningful title, executive summary, clickable timeline key points, action items, and entities.",
     analysisEmptyAction: "Analyze Now",
     analysisSetupAction: "Configure AI",
     analysisCopyBtn: "Copy Summary",
+    copyAllBtn: "Copy All",
+    aiModelLabel: "AI Model",
     analysisApplyTitle: "Apply Suggested Title",
     analysisModelLabel: "Model",
     analysisSummaryHeading: "Summary",
@@ -1093,6 +1220,9 @@ const EN: UiStrings = {
     aiModelCustomOption: "Enter custom model ID…",
     aiModelCustomLabel: "Custom Model ID",
     aiFetchModelsTitle: "Fetch available models from provider",
+    localDetectedBadge: "Running",
+    aiRecentPrefix: "Recent",
+    aiAutoPickedNotice: (model) => `Auto-selected available model: ${model}`,
     aiApiKeyLabel: "API Key",
     aiApiKeyPlaceholder: "sk-… (optional for local servers)",
     aiApiKeyOptionalToggle: "Add API key (optional)",

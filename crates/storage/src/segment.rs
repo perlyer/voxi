@@ -395,7 +395,12 @@ impl<F: DurableFs> SpoolStore<F> {
                 Ok(writer) => writer.staged_frames,
                 Err(error) => return Err((error, staged(cursor))),
             };
-            let available_frames = self.segment_frames - staged_frames;
+            let available_frames = self.segment_frames.saturating_sub(staged_frames);
+            if available_frames == 0 {
+                self.rotate(role, zero_boundary())
+                    .map_err(|error| (error, staged(cursor)))?;
+                continue;
+            }
             let available_samples = (available_frames as usize) * channels;
             let take_samples = available_samples.min(buffer.samples.len() - cursor);
             self.append_staged(role, &buffer.samples[cursor..cursor + take_samples])
@@ -598,7 +603,19 @@ impl<F: DurableFs> SpoolStore<F> {
             )?;
         }
         let mut files: Vec<_> = self.published.into_iter().collect();
-        files.sort();
+        files.sort_by_key(|name| {
+            let role_rank = if name.starts_with("microphone_") {
+                0_u8
+            } else {
+                1_u8
+            };
+            let idx = name
+                .rsplit_once('_')
+                .and_then(|(_, rest)| rest.strip_suffix(".flac"))
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+            (role_rank, idx, name.clone())
+        });
         seal(self.root, self.conversation_id, files)
     }
 

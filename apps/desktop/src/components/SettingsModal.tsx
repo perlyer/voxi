@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
   checkUpdates,
   deleteStorageItems,
   getStorageUsage,
   openExternalUrl,
+  probeLocalAiServers,
   testAiConnection,
 } from "../api";
 import { getStrings } from "../i18n";
@@ -15,12 +16,14 @@ import {
   modelsForEngine,
   type AiConnectionCheck,
   type AiProvider,
+  type AiProviderProfile,
   type AiSettings,
   type AnalysisPreset,
   type AppSettings,
   type AsrEngine,
   type BackendMode,
   type DesktopViewState,
+  type LocalAiProbe,
   type ModelId,
   type StorageItem,
   type TranscriptionMode,
@@ -218,6 +221,49 @@ export function findAiPreset(
   );
 }
 
+export function aiProfileKey(provider: AiProvider, baseUrl: string): string {
+  if (provider === "disabled") return "disabled";
+  const matched = findAiPreset(provider, baseUrl);
+  if (matched) {
+    return `${provider}:${matched.label.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
+  }
+  return `${provider}:custom`;
+}
+
+export function recordRecentModel(
+  recent: readonly string[] | undefined,
+  model: string,
+): string[] {
+  const trimmed = model.trim();
+  const prev = (recent ?? []).filter((m) => m.trim() !== "");
+  if (!trimmed) return prev.slice(0, 8);
+  return [trimmed, ...prev.filter((m) => m !== trimmed)].slice(0, 8);
+}
+
+function withSnapshottedProfile(
+  ai: AiSettings,
+  extraModels?: readonly string[],
+): Record<string, AiProviderProfile> {
+  const profiles: Record<string, AiProviderProfile> = {
+    ...(ai.profiles ?? {}),
+  };
+  if (ai.provider === "disabled") {
+    return profiles;
+  }
+  const key = aiProfileKey(ai.provider, ai.base_url);
+  const prev = profiles[key];
+  profiles[key] = {
+    base_url: ai.base_url,
+    model: ai.model,
+    api_key: ai.api_key,
+    cached_models:
+      extraModels && extraModels.length > 0
+        ? Array.from(new Set(extraModels.map((m) => m.trim()).filter(Boolean)))
+        : (prev?.cached_models ?? []),
+  };
+  return profiles;
+}
+
 function sherpaEstimatedSizeMb(platform: string): number {
   if (platform === "windows") return 30;
   if (platform === "linux") return 27;
@@ -229,16 +275,16 @@ export interface SettingsModalProps {
   pendingDownload: boolean;
   initialCategory?: SettingsCategory;
   onClose: () => void;
-  onSaveSettings: (settings: AppSettings) => Promise<void>;
+  onSaveSettings: (settings: AppSettings) => Promise<boolean | void>;
   onDownloadModel: (modelId: ModelId) => void;
   onDownloadEngine: (kind: WindowsEngineKind) => void;
   onDownloadSherpaEngine: () => void;
-  onDeleteStorageItems?: (itemIds: string[]) => Promise<void>;
+  onDeleteStorageItems?: (itemIds: string[]) => Promise<boolean | void>;
   onCancelDownload: () => void;
   onCheckPreflight: () => void;
   onCopyDiagnostics: () => void;
   onOpenOnboarding?: () => void;
-  onStartLlamaServer?: (modelPath: string) => Promise<void>;
+  onStartLlamaServer?: (modelPath: string) => Promise<boolean | void>;
   onStopLlamaServer?: () => void;
   onDownloadLlamaModel?: (modelId: string) => void;
 }
@@ -280,6 +326,8 @@ export function SettingsModal({
     () => view.settings.ai.api_key.trim() !== "",
   );
   const [customAiModelMode, setCustomAiModelMode] = useState(false);
+  const [localProbes, setLocalProbes] = useState<LocalAiProbe[]>([]);
+  const [autoPickedModel, setAutoPickedModel] = useState<string | null>(null);
 
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
@@ -292,6 +340,50 @@ export function SettingsModal({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deletingStorage, setDeletingStorage] = useState(false);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const aiTestSeqRef = useRef(0);
+  const autoFetchTimerRef = useRef<number | null>(null);
+  const probedLocalUrlsRef = useRef<Set<string>>(new Set());
+  const lastProviderKeyRef = useRef<Partial<Record<AiProvider, string>>>({});
+  const draftAiRef = useRef(draft.ai);
+  draftAiRef.current = draft.ai;
+  const prevSyncedRef = useRef({
+    model_id: view.settings.model_id,
+    asr_engine: view.settings.asr_engine ?? "whisper",
+    managed_gguf_path: view.settings.ai.managed_gguf_path,
+  });
+
+  useEffect(() => {
+    const nextEngine = view.settings.asr_engine ?? "whisper";
+    const prev = prevSyncedRef.current;
+    const modelChanged = view.settings.model_id !== prev.model_id;
+    const engineChanged = nextEngine !== prev.asr_engine;
+    const ggufChanged =
+      view.settings.ai.managed_gguf_path !== prev.managed_gguf_path;
+    if (!modelChanged && !engineChanged && !ggufChanged) return;
+    prevSyncedRef.current = {
+      model_id: view.settings.model_id,
+      asr_engine: nextEngine,
+      managed_gguf_path: view.settings.ai.managed_gguf_path,
+    };
+    setDraft((current) => ({
+      ...current,
+      ...(modelChanged ? { model_id: view.settings.model_id } : {}),
+      ...(engineChanged ? { asr_engine: nextEngine } : {}),
+      ...(ggufChanged
+        ? {
+            ai: {
+              ...current.ai,
+              managed_gguf_path: view.settings.ai.managed_gguf_path,
+            },
+          }
+        : {}),
+    }));
+  }, [
+    view.settings.model_id,
+    view.settings.asr_engine,
+    view.settings.ai.managed_gguf_path,
+  ]);
 
   const updateAi = (patch: Partial<AiSettings>) => {
     const endpointChanged =
@@ -299,7 +391,14 @@ export function SettingsModal({
       patch.base_url !== undefined ||
       patch.api_key !== undefined;
     if (endpointChanged) {
+      aiTestSeqRef.current += 1;
+      if (autoFetchTimerRef.current !== null) {
+        window.clearTimeout(autoFetchTimerRef.current);
+        autoFetchTimerRef.current = null;
+      }
+      setTestingAi(false);
       setAiCheck(null);
+      setAutoPickedModel(null);
     }
     setDraft((prev) => ({
       ...prev,
@@ -312,24 +411,65 @@ export function SettingsModal({
 
   const selectAiProvider = (provider: AiProvider) => {
     setCustomAiModelMode(false);
-    if (provider === "disabled") {
-      updateAi({ provider });
-      return;
+    setAutoPickedModel(null);
+    aiTestSeqRef.current += 1;
+    if (autoFetchTimerRef.current !== null) {
+      window.clearTimeout(autoFetchTimerRef.current);
+      autoFetchTimerRef.current = null;
     }
-    const defaults = AI_PRESETS[provider][0];
-    const shouldReplaceDefaults =
-      draft.ai.provider === "disabled" || draft.ai.provider !== provider;
-    updateAi({
-      provider,
-      ...(shouldReplaceDefaults
-        ? { base_url: defaults.base_url, model: defaults.model }
-        : {}),
+    setTestingAi(false);
+    setAiCheck(null);
+    const currentAi = draftAiRef.current;
+    if (currentAi.provider !== "disabled") {
+      lastProviderKeyRef.current[currentAi.provider] = aiProfileKey(
+        currentAi.provider,
+        currentAi.base_url,
+      );
+    }
+    setDraft((prev) => {
+      const profiles = withSnapshottedProfile(prev.ai);
+      if (provider === "disabled") {
+        return {
+          ...prev,
+          ai: {
+            ...prev.ai,
+            provider,
+            profiles,
+          },
+        };
+      }
+      const nextPreset = AI_PRESETS[provider][0];
+      const preferredKey =
+        lastProviderKeyRef.current[provider] ??
+        aiProfileKey(provider, nextPreset.base_url);
+      const restored =
+        profiles[preferredKey] ??
+        profiles[aiProfileKey(provider, nextPreset.base_url)];
+      const nextUrl =
+        restored?.base_url ||
+        (prev.ai.provider !== provider ? nextPreset.base_url : prev.ai.base_url);
+      return {
+        ...prev,
+        ai: {
+          ...prev.ai,
+          provider,
+          base_url: nextUrl,
+          model: restored?.model || nextPreset.model,
+          api_key: restored?.api_key ?? "",
+          profiles,
+        },
+      };
     });
   };
 
   const selectAsrEngine = (nextEngine: AsrEngine) => {
     const currentEngine: AsrEngine = draft.asr_engine ?? "whisper";
     if (currentEngine === nextEngine) return;
+    const savedForNext = draft.engine_models?.[nextEngine];
+    const savedInstalled =
+      savedForNext !== undefined &&
+      view.engine.installed_models.includes(savedForNext) &&
+      ASR_MODELS.find((m) => m.id === savedForNext)?.engine === nextEngine;
     const installedForEngine = view.engine.installed_models.find(
       (id) => ASR_MODELS.find((m) => m.id === id)?.engine === nextEngine,
     );
@@ -337,30 +477,188 @@ export function SettingsModal({
       ASR_MODELS.find((m) => m.id === draft.model_id)?.engine === nextEngine;
     const nextModel = currentMatches
       ? draft.model_id
-      : (installedForEngine ?? defaultModelForEngine(nextEngine));
+      : savedInstalled
+        ? savedForNext
+        : (installedForEngine ?? defaultModelForEngine(nextEngine));
     setDraft((prev) => ({
       ...prev,
       asr_engine: nextEngine,
       model_id: nextModel,
+      engine_models: {
+        ...(prev.engine_models ?? {}),
+        [currentEngine]: prev.model_id,
+      },
     }));
   };
 
-  const runAiTest = async () => {
+  const executeAiCheck = async (targetAi: AiSettings) => {
+    if (autoFetchTimerRef.current !== null) {
+      window.clearTimeout(autoFetchTimerRef.current);
+      autoFetchTimerRef.current = null;
+    }
+    const seq = ++aiTestSeqRef.current;
     setTestingAi(true);
     setAiCheck(null);
     try {
-      const res = await testAiConnection(draft.ai);
+      const res = await Promise.resolve(testAiConnection(targetAi));
+      if (!res || seq !== aiTestSeqRef.current) return;
       setAiCheck(res);
+      if (res.ok && res.models.length > 0) {
+        const curAi = draftAiRef.current;
+        const shouldAutoPick =
+          !customAiModelMode &&
+          ((curAi.provider === "local" && !res.models.includes(curAi.model)) ||
+            curAi.model.trim() === "");
+        const pickedModel = shouldAutoPick ? res.models[0] : null;
+        if (pickedModel) {
+          setAutoPickedModel(pickedModel);
+        }
+        setDraft((prev) => {
+          const profiles = withSnapshottedProfile(prev.ai, res.models);
+          const nextModel = pickedModel ?? prev.ai.model;
+          if (pickedModel) {
+            profiles[aiProfileKey(prev.ai.provider, prev.ai.base_url)] = {
+              base_url: prev.ai.base_url,
+              model: nextModel,
+              api_key: prev.ai.api_key,
+              cached_models: res.models,
+            };
+          }
+          return {
+            ...prev,
+            ai: {
+              ...prev.ai,
+              model: nextModel,
+              profiles,
+            },
+          };
+        });
+      }
     } catch (err) {
-      setAiCheck({
-        ok: false,
-        message: err instanceof Error ? err.message : String(err),
-        models: [],
-      });
+      if (seq === aiTestSeqRef.current) {
+        setAiCheck({
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+          models: [],
+        });
+      }
     } finally {
-      setTestingAi(false);
+      if (seq === aiTestSeqRef.current) {
+        setTestingAi(false);
+      }
     }
   };
+
+  const runAiTest = () => executeAiCheck(draft.ai);
+
+  useEffect(() => {
+    if (category !== "ai") return;
+    let cancelled = false;
+    void Promise.resolve(probeLocalAiServers())
+      .then((probes) => {
+        if (cancelled || !Array.isArray(probes)) return;
+        setLocalProbes(probes);
+        const reachableWithModels = probes.filter((p) => p.available);
+        if (reachableWithModels.length === 0) return;
+
+        for (const p of reachableWithModels) {
+          if (p.models.length > 0) {
+            probedLocalUrlsRef.current.add(
+              p.base_url.replace(/\/+$/, "").toLowerCase(),
+            );
+          }
+        }
+
+        const curAi = draftAiRef.current;
+        const activeNorm = curAi.base_url
+          .trim()
+          .replace(/\/+$/, "")
+          .toLowerCase();
+        const activeProbe = reachableWithModels.find(
+          (p) => p.base_url.replace(/\/+$/, "").toLowerCase() === activeNorm,
+        );
+        let pickedForActive: string | null = null;
+        if (
+          curAi.provider === "local" &&
+          activeProbe &&
+          activeProbe.models.length > 0
+        ) {
+          setAiCheck((cur) =>
+            cur ?? {
+              ok: true,
+              message: `Connected (${activeProbe.models.length} models available)`,
+              models: activeProbe.models,
+            },
+          );
+          if (!activeProbe.models.includes(curAi.model)) {
+            pickedForActive = activeProbe.models[0];
+            setAutoPickedModel(pickedForActive);
+          }
+        }
+
+        setDraft((prev) => {
+          const nextProfiles: Record<string, AiProviderProfile> = {
+            ...(prev.ai.profiles ?? {}),
+          };
+          for (const probe of reachableWithModels) {
+            if (probe.models.length === 0) continue;
+            const key = aiProfileKey("local", probe.base_url);
+            const existing = nextProfiles[key];
+            nextProfiles[key] = {
+              base_url: probe.base_url,
+              model:
+                existing?.model && probe.models.includes(existing.model)
+                  ? existing.model
+                  : probe.models[0],
+              api_key: existing?.api_key ?? "",
+              cached_models: probe.models,
+            };
+          }
+          return {
+            ...prev,
+            ai: {
+              ...prev.ai,
+              ...(pickedForActive ? { model: pickedForActive } : {}),
+              profiles: nextProfiles,
+            },
+          };
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [category]);
+
+  useEffect(() => {
+    if (category !== "ai") return;
+    if (autoFetchTimerRef.current !== null) {
+      window.clearTimeout(autoFetchTimerRef.current);
+      autoFetchTimerRef.current = null;
+    }
+    const provider = draft.ai.provider;
+    const baseUrl = draft.ai.base_url.trim();
+    const apiKey = draft.ai.api_key.trim();
+    if (provider === "disabled" || !/^https?:\/\//i.test(baseUrl)) return;
+    const normUrl = baseUrl.replace(/\/+$/, "").toLowerCase();
+    if (provider === "local" && probedLocalUrlsRef.current.has(normUrl)) {
+      return;
+    }
+    if (provider === "cloud" && apiKey.length < 8) {
+      return;
+    }
+    const delayMs = provider === "local" ? 450 : 650;
+    autoFetchTimerRef.current = window.setTimeout(() => {
+      autoFetchTimerRef.current = null;
+      void executeAiCheck(draftAiRef.current);
+    }, delayMs);
+    return () => {
+      if (autoFetchTimerRef.current !== null) {
+        window.clearTimeout(autoFetchTimerRef.current);
+        autoFetchTimerRef.current = null;
+      }
+    };
+  }, [category, draft.ai.provider, draft.ai.base_url, draft.ai.api_key]);
 
   const llamaStatus = view.llama;
   const effectiveGgufPath =
@@ -372,13 +670,21 @@ export function SettingsModal({
   const handleStartLlama = async () => {
     if (!onStartLlamaServer || !effectiveGgufPath) return;
     setStartingLlama(true);
+    const nextBaseUrl = llamaStatus?.base_url ?? "http://127.0.0.1:8080/v1";
     try {
-      updateAi({
-        provider: "local",
-        base_url: llamaStatus?.base_url ?? "http://127.0.0.1:8080/v1",
-        managed_gguf_path: effectiveGgufPath,
-      });
-      await onStartLlamaServer(effectiveGgufPath);
+      const ok = await onStartLlamaServer(effectiveGgufPath);
+      if (ok !== false) {
+        probedLocalUrlsRef.current.delete(
+          nextBaseUrl.replace(/\/+$/, "").toLowerCase(),
+        );
+        updateAi({
+          provider: "local",
+          base_url: nextBaseUrl,
+          managed_gguf_path: effectiveGgufPath,
+        });
+      }
+    } catch {
+      // Errors are surfaced by parent state actionError.
     } finally {
       setStartingLlama(false);
     }
@@ -473,14 +779,51 @@ export function SettingsModal({
       .split(/[\n,;]+/)
       .map((item) => item.trim())
       .filter((item) => item.length > 0);
-    await onSaveSettings({
-      ...draft,
-      custom_binary_path: draft.custom_binary_path?.trim() || null,
-      custom_sherpa_path: draft.custom_sherpa_path?.trim() || null,
-      custom_vocabulary,
-    });
-    onClose();
+    const currentEngine: AsrEngine = draft.asr_engine ?? "whisper";
+    const finalAi: AiSettings = {
+      ...draft.ai,
+      profiles: withSnapshottedProfile(draft.ai, aiCheck?.models),
+      recent_models:
+        draft.ai.provider !== "disabled"
+          ? recordRecentModel(draft.ai.recent_models, draft.ai.model)
+          : (draft.ai.recent_models ?? []),
+    };
+    try {
+      const ok = await onSaveSettings({
+        ...draft,
+        engine_models: {
+          ...(draft.engine_models ?? {}),
+          [currentEngine]: draft.model_id,
+        },
+        ai: finalAi,
+        custom_binary_path: draft.custom_binary_path?.trim() || null,
+        custom_sherpa_path: draft.custom_sherpa_path?.trim() || null,
+        custom_vocabulary,
+      });
+      if (ok !== false) {
+        onClose();
+      }
+    } catch {
+      // Leave modal open if saving settings fails.
+    }
   };
+
+  useEffect(() => {
+    const prevFocused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const container = dialogRef.current;
+    if (container && !container.contains(prevFocused)) {
+      const firstFocusable = container.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      firstFocusable?.focus();
+    }
+    return () => {
+      prevFocused?.focus?.();
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -494,6 +837,24 @@ export function SettingsModal({
           return;
         }
         onClose();
+        return;
+      }
+      if (event.key === "Tab" && !cleanupOpen && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -530,17 +891,37 @@ export function SettingsModal({
       p.base_url.replace(/\/+$/, "") === draft.ai.base_url.replace(/\/+$/, ""),
   );
 
+  const activeProfileKey = aiProfileKey(draft.ai.provider, draft.ai.base_url);
+  const activeProfileCachedModels =
+    draft.ai.profiles?.[activeProfileKey]?.cached_models ?? [];
+
   const aiModelChoices = useMemo(() => {
     const unique = new Set<string>();
     const list: Array<{ value: string; label: string }> = [];
-    const addModel = (id: string) => {
+    const availablePool = new Set<string>([
+      ...(aiCheck?.models ?? []),
+      ...activeProfileCachedModels,
+      ...(matchedPreset?.recommendedModels ?? []),
+    ]);
+    const addModel = (id: string, badge?: string) => {
       const trimmed = id.trim();
       if (!trimmed || unique.has(trimmed)) return;
       unique.add(trimmed);
-      list.push({ value: trimmed, label: trimmed });
+      list.push({
+        value: trimmed,
+        label: badge ? `${trimmed} · ${badge}` : trimmed,
+      });
     };
 
+    for (const id of draft.ai.recent_models ?? []) {
+      if (availablePool.size === 0 || availablePool.has(id)) {
+        addModel(id, s.aiRecentPrefix);
+      }
+    }
     for (const id of aiCheck?.models ?? []) {
+      addModel(id);
+    }
+    for (const id of activeProfileCachedModels) {
       addModel(id);
     }
     for (const id of matchedPreset?.recommendedModels ?? []) {
@@ -553,10 +934,13 @@ export function SettingsModal({
     return list;
   }, [
     aiCheck?.models,
+    activeProfileCachedModels,
     matchedPreset?.recommendedModels,
+    draft.ai.recent_models,
     customAiModelMode,
     draft.ai.model,
     s.aiModelCustomOption,
+    s.aiRecentPrefix,
   ]);
 
   const selectedCleanupBytes = storageItems
@@ -582,7 +966,7 @@ export function SettingsModal({
     },
   ];
 
-  const currentVersion = updateInfo?.current_version ?? "0.2.0";
+  const currentVersion = updateInfo?.current_version ?? "0.3.0";
 
   return (
     <div
@@ -594,7 +978,7 @@ export function SettingsModal({
         if (e.target === e.currentTarget && !cleanupOpen) onClose();
       }}
     >
-      <div className="modal-card modal-card--settings">
+      <div className="modal-card modal-card--settings" ref={dialogRef}>
         <header className="modal-header">
           <h2>{s.title}</h2>
           <button
@@ -833,7 +1217,14 @@ export function SettingsModal({
                                   type="button"
                                   className="btn btn--ghost btn--compact"
                                   onClick={() =>
-                                    setDraft({ ...draft, model_id: m.id })
+                                    setDraft({
+                                      ...draft,
+                                      model_id: m.id,
+                                      engine_models: {
+                                        ...(draft.engine_models ?? {}),
+                                        [activeEngine]: m.id,
+                                      },
+                                    })
                                   }
                                 >
                                   {s.selectBtn}
@@ -966,9 +1357,20 @@ export function SettingsModal({
                       <span>{s.aiPresetsLabel}</span>
                       <div className="settings-row">
                         {AI_PRESETS[draft.ai.provider].map((preset) => {
+                          const normalizedPresetUrl = preset.base_url
+                            .replace(/\/+$/, "")
+                            .toLowerCase();
                           const active =
-                            draft.ai.base_url.replace(/\/+$/, "") ===
-                            preset.base_url.replace(/\/+$/, "");
+                            draft.ai.base_url.replace(/\/+$/, "").toLowerCase() ===
+                            normalizedPresetUrl;
+                          const isLive =
+                            draft.ai.provider === "local" &&
+                            localProbes.some(
+                              (p) =>
+                                p.available &&
+                                p.base_url.replace(/\/+$/, "").toLowerCase() ===
+                                  normalizedPresetUrl,
+                            );
                           return (
                             <button
                               key={preset.label}
@@ -976,11 +1378,32 @@ export function SettingsModal({
                               className={`btn btn--compact ai-preset-btn ${
                                 active ? "btn--primary" : "btn--ghost"
                               }`}
+                              title={isLive ? s.localDetectedBadge : undefined}
                               onClick={() => {
+                                if (active) return;
                                 setCustomAiModelMode(false);
-                                updateAi({
-                                  base_url: preset.base_url,
-                                  model: preset.model,
+                                setAutoPickedModel(null);
+                                aiTestSeqRef.current += 1;
+                                setTestingAi(false);
+                                setAiCheck(null);
+                                setDraft((prev) => {
+                                  const profiles = withSnapshottedProfile(prev.ai);
+                                  const nextKey = aiProfileKey(
+                                    prev.ai.provider,
+                                    preset.base_url,
+                                  );
+                                  const restored = profiles[nextKey];
+                                  return {
+                                    ...prev,
+                                    ai: {
+                                      ...prev.ai,
+                                      base_url:
+                                        restored?.base_url || preset.base_url,
+                                      model: restored?.model || preset.model,
+                                      api_key: restored?.api_key ?? "",
+                                      profiles,
+                                    },
+                                  };
                                 });
                               }}
                             >
@@ -993,6 +1416,12 @@ export function SettingsModal({
                                 </span>
                               )}
                               <span>{preset.label}</span>
+                              {isLive && (
+                                <span
+                                  className="ai-preset-btn__live-dot"
+                                  aria-label={s.localDetectedBadge}
+                                />
+                              )}
                             </button>
                           );
                         })}
@@ -1056,6 +1485,12 @@ export function SettingsModal({
                           onChange={(e) => updateAi({ model: e.target.value })}
                         />
                       </label>
+                    )}
+
+                    {autoPickedModel && (
+                      <p className="settings-hint-inline">
+                        {s.aiAutoPickedNotice(autoPickedModel)}
+                      </p>
                     )}
 
                     {draft.ai.provider === "cloud" ||
@@ -1184,7 +1619,7 @@ export function SettingsModal({
                               },
                               ...llamaStatus.installed_models.map((m) => ({
                                 value: m.path,
-                                label: `${m.name} (${formatStorageSize(m.size_bytes)})`,
+                                label: `${m.name} (${formatStorageSize(m.size_bytes, lang)})`,
                               })),
                             ]}
                             onChange={(val) =>
@@ -1263,14 +1698,14 @@ export function SettingsModal({
                                   <small>{item.summary}</small>
                                 </div>
                                 {isInstalled ? (
-                                  <span className="model-badge model-badge--active">
+                                  <span className="model-active-badge">
                                     {s.llamaDownloadedTag}
                                   </span>
                                 ) : (
                                   <button
                                     type="button"
                                     className="btn btn--ghost btn--compact"
-                                    disabled={pendingDownload}
+                                    disabled={pendingDownload || download !== null}
                                     onClick={() =>
                                       onDownloadLlamaModel?.(item.id)
                                     }
@@ -1417,7 +1852,9 @@ export function SettingsModal({
                             type="button"
                             className="btn-link"
                             onClick={() =>
-                              void openExternalUrl(updateInfo.release_url)
+                              void Promise.resolve(
+                                openExternalUrl(updateInfo.release_url),
+                              ).catch(() => {})
                             }
                           >
                             {s.openReleaseBtn}
@@ -1512,7 +1949,11 @@ export function SettingsModal({
               type="button"
               className="modal-github-link"
               title={s.githubTitle}
-              onClick={() => void openExternalUrl(VOXI_GITHUB_URL)}
+              onClick={() =>
+                void Promise.resolve(openExternalUrl(VOXI_GITHUB_URL)).catch(
+                  () => {},
+                )
+              }
             >
               <IconGitHub />
               <span>GitHub</span>

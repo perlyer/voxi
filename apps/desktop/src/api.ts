@@ -17,6 +17,7 @@ import type {
   DesktopViewState,
   EntityKind,
   KnowledgeGraphView,
+  LocalAiProbe,
   ModelId,
   ObsidianExportResult,
   ResultPathKind,
@@ -64,6 +65,13 @@ export function analyzeRecording(
     conversationId,
     preset: preset ?? null,
   });
+}
+
+export function cancelAnalysis(): Promise<DesktopViewState> {
+  if (getDemoPreset() !== null) {
+    return getState();
+  }
+  return invoke<DesktopViewState>("cancel_analysis");
 }
 
 export function batchAnalyzeUnanalyzed(
@@ -204,6 +212,45 @@ export function testAiConnection(ai: AiSettings): Promise<AiConnectionCheck> {
   return invoke<AiConnectionCheck>("test_ai_connection", { ai });
 }
 
+export function probeLocalAiServers(): Promise<LocalAiProbe[]> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve([
+      {
+        id: "ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        available: true,
+        models: ["qwen3:8b", "qwen3:14b", "gemma3:12b"],
+      },
+      {
+        id: "lm_studio",
+        base_url: "http://127.0.0.1:1234/v1",
+        available: false,
+        models: [],
+      },
+      {
+        id: "llama_server",
+        base_url: "http://127.0.0.1:8080/v1",
+        available: false,
+        models: [],
+      },
+      {
+        id: "vllm",
+        base_url: "http://127.0.0.1:8000/v1",
+        available: false,
+        models: [],
+      },
+    ]);
+  }
+  return invoke<LocalAiProbe[]>("probe_local_ai_servers");
+}
+
+export function getDefaultMicrophone(): Promise<string | null> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve("MacBook Pro Microphone");
+  }
+  return invoke<string | null>("get_default_microphone");
+}
+
 export function selectRecording(conversationId: string): Promise<DesktopViewState> {
   if (getDemoPreset() !== null) {
     return getState();
@@ -234,6 +281,13 @@ export function copyAnalysis(): Promise<void> {
     return Promise.resolve();
   }
   return invoke<void>("copy_analysis");
+}
+
+export function copyFullNote(): Promise<void> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve();
+  }
+  return invoke<void>("copy_full_note");
 }
 
 export function copyResultPath(kind: ResultPathKind): Promise<void> {

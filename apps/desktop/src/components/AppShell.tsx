@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 
 import type { AppSettings, DesktopViewState, SidebarView } from "../model";
 import { CursorDotField } from "./AsciiEffects";
@@ -11,14 +11,18 @@ export interface AppShellProps {
   newRecordingPending: boolean;
   selectionLocked: boolean;
   hideSidebar?: boolean;
+  searchInputRef?: RefObject<HTMLInputElement>;
   onChangeView: (view: SidebarView) => void;
   onToggleAsk: () => void;
   onSelectRecording: (conversationId: string) => void;
   onRenameRecording: (conversationId: string, title: string | null) => void;
   onDeleteRecording: (conversationId: string) => void;
+  onAnalyzeRecording?: (conversationId: string) => void;
+  onCopyTranscript?: (conversationId: string) => void;
+  onOpenFolder?: (conversationId: string) => void;
   onNewRecording: () => void;
   onOpenSettings: (category?: SettingsCategory) => void;
-  onUpdateSettings: (settings: AppSettings) => Promise<void>;
+  onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
   children: ReactNode;
   toast?: ReactNode;
 }
@@ -29,11 +33,15 @@ export function AppShell({
   newRecordingPending,
   selectionLocked,
   hideSidebar = false,
+  searchInputRef,
   onChangeView,
   onToggleAsk,
   onSelectRecording,
   onRenameRecording,
   onDeleteRecording,
+  onAnalyzeRecording,
+  onCopyTranscript,
+  onOpenFolder,
   onNewRecording,
   onOpenSettings,
   onUpdateSettings,
@@ -59,11 +67,15 @@ export function AppShell({
           activeView={activeView}
           newRecordingPending={newRecordingPending}
           selectionLocked={selectionLocked}
+          searchInputRef={searchInputRef}
           onChangeView={onChangeView}
           onToggleAsk={onToggleAsk}
           onSelectRecording={onSelectRecording}
           onRenameRecording={onRenameRecording}
           onDeleteRecording={onDeleteRecording}
+          onAnalyzeRecording={onAnalyzeRecording}
+          onCopyTranscript={onCopyTranscript}
+          onOpenFolder={onOpenFolder}
           onNewRecording={onNewRecording}
           onOpenSettings={onOpenSettings}
           onUpdateSettings={onUpdateSettings}

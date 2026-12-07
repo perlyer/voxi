@@ -17,6 +17,7 @@ use voxi_domain::ConversationId;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_LINES: usize = 64;
+const MAX_HEADER_LINE_BYTES: u64 = 8192;
 const AUDIO_CACHE_DIR: &str = "audio-cache";
 const MAX_CACHED_CONVERSATIONS: usize = 4;
 
@@ -96,6 +97,12 @@ impl AudioStreamServer {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+    }
+}
+
+impl Drop for AudioStreamServer {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -196,74 +203,80 @@ fn decode_flac_to_wav(src: &Path, dst: &Path) -> io::Result<()> {
     let out_rate = if downsample_2x { 24_000 } else { src_rate };
 
     let tmp_path = dst.with_extension("wav.tmp");
-    let mut writer = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
-    write_wav_header(&mut writer, out_rate, 1, 0)?;
+    let decode_result = (|| -> io::Result<()> {
+        let mut writer = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
+        write_wav_header(&mut writer, out_rate, 1, 0)?;
 
-    let mut data_bytes: u64 = 0;
-    let mut pending_sample: Option<i16> = None;
-    let mut block_reader = reader.blocks();
-    let mut block_buf = Vec::new();
-    let mut byte_buf = Vec::with_capacity(32 * 1024);
+        let mut data_bytes: u64 = 0;
+        let mut pending_sample: Option<i16> = None;
+        let mut block_reader = reader.blocks();
+        let mut block_buf = Vec::new();
+        let mut byte_buf = Vec::with_capacity(32 * 1024);
 
-    loop {
-        let next = block_reader
-            .read_next_or_eof(block_buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("FLAC block: {e}")))?;
-        let Some(block) = next else {
-            break;
-        };
+        loop {
+            let next = block_reader.read_next_or_eof(block_buf).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("FLAC block: {e}"))
+            })?;
+            let Some(block) = next else {
+                break;
+            };
 
-        let frames = block.duration() as usize;
-        byte_buf.clear();
-        for frame_idx in 0..frames {
-            let mut sum: i64 = 0;
-            for ch in 0..channels {
-                let raw = block.sample(ch as u32, frame_idx as u32);
-                let s16 = if shift > 0 { raw >> shift } else { raw };
-                sum += i64::from(s16.clamp(i16::MIN as i32, i16::MAX as i32));
-            }
-            let mono = (sum / channels as i64) as i16;
-
-            if downsample_2x {
-                match pending_sample.take() {
-                    Some(prev) => {
-                        let avg = ((i32::from(prev) + i32::from(mono)) / 2) as i16;
-                        byte_buf.extend_from_slice(&avg.to_le_bytes());
-                    }
-                    None => {
-                        pending_sample = Some(mono);
-                    }
+            let frames = block.duration() as usize;
+            byte_buf.clear();
+            for frame_idx in 0..frames {
+                let mut sum: i64 = 0;
+                for ch in 0..channels {
+                    let raw = block.sample(ch as u32, frame_idx as u32);
+                    let s16 = if shift > 0 { raw >> shift } else { raw };
+                    sum += i64::from(s16.clamp(i16::MIN as i32, i16::MAX as i32));
                 }
-            } else {
-                byte_buf.extend_from_slice(&mono.to_le_bytes());
+                let mono = (sum / channels as i64) as i16;
+
+                if downsample_2x {
+                    match pending_sample.take() {
+                        Some(prev) => {
+                            let avg = ((i32::from(prev) + i32::from(mono)) / 2) as i16;
+                            byte_buf.extend_from_slice(&avg.to_le_bytes());
+                        }
+                        None => {
+                            pending_sample = Some(mono);
+                        }
+                    }
+                } else {
+                    byte_buf.extend_from_slice(&mono.to_le_bytes());
+                }
             }
+
+            if !byte_buf.is_empty() {
+                data_bytes = data_bytes.saturating_add(byte_buf.len() as u64);
+                writer.write_all(&byte_buf)?;
+            }
+            block_buf = block.into_buffer();
         }
 
-        if !byte_buf.is_empty() {
-            data_bytes = data_bytes.saturating_add(byte_buf.len() as u64);
-            writer.write_all(&byte_buf)?;
+        if let Some(last) = pending_sample.take() {
+            data_bytes = data_bytes.saturating_add(2);
+            writer.write_all(&last.to_le_bytes())?;
         }
-        block_buf = block.into_buffer();
+
+        writer.flush()?;
+        let mut file = writer.into_inner().map_err(|e| e.into_error())?;
+        let clamped_bytes = u32::try_from(data_bytes).unwrap_or(u32::MAX - 36);
+        file.seek(SeekFrom::Start(0))?;
+        write_wav_header(&mut file, out_rate, 1, clamped_bytes)?;
+        file.flush()?;
+        drop(file);
+
+        fs::rename(&tmp_path, dst)?;
+        Ok(())
+    })();
+    if decode_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-
-    if let Some(last) = pending_sample.take() {
-        data_bytes = data_bytes.saturating_add(2);
-        writer.write_all(&last.to_le_bytes())?;
-    }
-
-    writer.flush()?;
-    let mut file = writer.into_inner().map_err(|e| e.into_error())?;
-    let clamped_bytes = u32::try_from(data_bytes).unwrap_or(u32::MAX - 36);
-    file.seek(SeekFrom::Start(0))?;
-    write_wav_header(&mut file, out_rate, 1, clamped_bytes)?;
-    file.flush()?;
-    drop(file);
-
-    fs::rename(&tmp_path, dst)?;
-    Ok(())
+    decode_result
 }
 
-fn prune_audio_cache(cache_root: &Path, keep: usize) {
+fn prune_audio_cache(cache_root: &Path, keep: usize, protected_dir: Option<&Path>) {
     let Ok(entries) = fs::read_dir(cache_root) else {
         return;
     };
@@ -274,15 +287,18 @@ fn prune_audio_cache(cache_root: &Path, keep: usize) {
             if !meta.is_dir() {
                 return None;
             }
+            if protected_dir.is_some_and(|p| p == entry.path()) {
+                return None;
+            }
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             Some((modified, entry.path()))
         })
         .collect();
-    if dirs.len() <= keep {
+    if dirs.len() < keep {
         return;
     }
     dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, path) in dirs.into_iter().skip(keep) {
+    for (_, path) in dirs.into_iter().skip(keep.saturating_sub(1)) {
         let _ = fs::remove_dir_all(path);
     }
 }
@@ -328,7 +344,7 @@ pub fn ensure_cached_wav(
     }
 
     decode_flac_to_wav(&src_path, &cache_path)?;
-    prune_audio_cache(&cache_root, MAX_CACHED_CONVERSATIONS);
+    prune_audio_cache(&cache_root, MAX_CACHED_CONVERSATIONS, cache_path.parent());
     Ok(cache_path)
 }
 
@@ -365,7 +381,11 @@ fn handle_connection(
 
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    if (&mut reader)
+        .take(MAX_HEADER_LINE_BYTES)
+        .read_line(&mut request_line)?
+        == 0
+    {
         return Ok(());
     }
 
@@ -378,9 +398,14 @@ fn handle_connection(
     };
 
     let mut range_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     for _ in 0..MAX_HEADER_LINES {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        if (&mut reader)
+            .take(MAX_HEADER_LINE_BYTES)
+            .read_line(&mut line)?
+            == 0
+        {
             break;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -390,19 +415,35 @@ fn handle_connection(
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("range") {
                 range_header = Some(val.trim().to_owned());
+            } else if name.trim().eq_ignore_ascii_case("origin") {
+                origin_header = Some(val.trim().to_owned());
             }
         }
     }
+    let allowed_origin = match origin_header.as_deref() {
+        Some(o)
+            if o == "tauri://localhost"
+                || o == "http://tauri.localhost"
+                || o == "https://tauri.localhost"
+                || o.starts_with("http://localhost:")
+                || o.starts_with("http://127.0.0.1:") =>
+        {
+            o
+        }
+        _ => "tauri://localhost",
+    };
 
     if method == "OPTIONS" {
-        return stream.write_all(
-            b"HTTP/1.1 204 No Content\r\n\
-              Access-Control-Allow-Origin: *\r\n\
-              Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
-              Access-Control-Allow-Headers: Range\r\n\
-              Connection: close\r\n\
-              \r\n",
+        let head = format!(
+            "HTTP/1.1 204 No Content\r\n\
+             Access-Control-Allow-Origin: {allowed_origin}\r\n\
+             Vary: Origin\r\n\
+             Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Range\r\n\
+             Connection: close\r\n\
+             \r\n"
         );
+        return stream.write_all(head.as_bytes());
     }
 
     if method != "GET" && method != "HEAD" {
@@ -438,7 +479,7 @@ fn handle_connection(
         _ => return send_text_error(&mut stream, 400, "Bad Request", "Unknown audio track"),
     };
 
-    // Decode the sibling track concurrently so dual-track playback doesn't stall behind it.
+    // Decode the sibling track concurrently only if not already locked/cached.
     let sibling_stem = if track_stem == "microphone" {
         "system"
     } else {
@@ -449,11 +490,15 @@ fn handle_connection(
         .join(conv_id.to_string())
         .join(format!("{sibling_stem}.wav"));
     if fs::metadata(&sibling_cache).is_err() {
-        let root = data_root.to_path_buf();
-        let locks_clone = Arc::clone(locks);
-        thread::spawn(move || {
-            let _ = ensure_cached_wav(&root, conv_id, sibling_stem, &locks_clone);
-        });
+        let sib_lock = lock_for_path(locks, &sibling_cache);
+        if sib_lock.try_lock().is_ok() {
+            drop(sib_lock);
+            let root = data_root.to_path_buf();
+            let locks_clone = Arc::clone(locks);
+            thread::spawn(move || {
+                let _ = ensure_cached_wav(&root, conv_id, sibling_stem, &locks_clone);
+            });
+        }
     }
 
     let wav_path = match ensure_cached_wav(data_root, conv_id, track_stem, locks) {
@@ -461,12 +506,12 @@ fn handle_connection(
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return send_text_error(&mut stream, 404, "Not Found", "Audio track not found");
         }
-        Err(err) => {
+        Err(_) => {
             return send_text_error(
                 &mut stream,
                 500,
                 "Internal Server Error",
-                &format!("Failed to decode FLAC: {err}"),
+                "Failed to decode FLAC audio",
             );
         }
     };
@@ -486,7 +531,8 @@ fn handle_connection(
                 "HTTP/1.1 416 Range Not Satisfiable\r\n\
                  Content-Range: bytes */{total_len}\r\n\
                  Content-Length: 0\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
+                 Access-Control-Allow-Origin: {allowed_origin}\r\n\
+                 Vary: Origin\r\n\
                  Connection: close\r\n\
                  \r\n"
             );
@@ -501,7 +547,8 @@ fn handle_connection(
              Content-Range: bytes {start}-{end}/{total_len}\r\n\
              Content-Length: {len}\r\n\
              Cache-Control: private, max-age=3600\r\n\
-             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Origin: {allowed_origin}\r\n\
+             Vary: Origin\r\n\
              Connection: close\r\n\
              \r\n"
         );
@@ -524,7 +571,8 @@ fn handle_connection(
          Accept-Ranges: bytes\r\n\
          Content-Length: {total_len}\r\n\
          Cache-Control: private, max-age=3600\r\n\
-         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Origin: {allowed_origin}\r\n\
+         Vary: Origin\r\n\
          Connection: close\r\n\
          \r\n"
     );

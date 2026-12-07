@@ -17,7 +17,50 @@ const HALLUCINATION_PREFIXES: &[&str] = &[
     "субтитри",
 ];
 
-/// Strips non-speech bracketed tags such as `[музыка]`, `(applause)`, `*sigh*`, or musical notes.
+const NON_SPEECH_CUES: &[&str] = &[
+    "music",
+    "applause",
+    "laughter",
+    "laughing",
+    "laughs",
+    "sigh",
+    "cough",
+    "silence",
+    "noise",
+    "inaudible",
+    "blank_audio",
+    "blank audio",
+    "sound",
+    "sfx",
+    "crosstalk",
+    "музыка",
+    "смех",
+    "аплодисмент",
+    "вздох",
+    "кашель",
+    "тишина",
+    "шум",
+    "пауза",
+    "звук",
+    "неразборчиво",
+];
+
+fn is_non_speech_inner(inner: &str, bracket_kind: char) -> bool {
+    let lower = inner.trim().to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if NON_SPEECH_CUES.iter().any(|cue| lower.contains(cue)) {
+        return true;
+    }
+    match bracket_kind {
+        '[' | '{' | '【' => lower.split_whitespace().count() <= 4,
+        '*' => lower.split_whitespace().count() <= 2 && !lower.chars().any(|c| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// Strips non-speech bracketed tags such as `[музыка]`, `(смех)`, `*sigh*`, or musical notes.
 pub fn strip_non_speech_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -48,8 +91,12 @@ pub fn strip_non_speech_tags(text: &str) -> String {
             if !found_closing {
                 out.push(ch);
                 out.push_str(&inner);
-            } else {
+            } else if is_non_speech_inner(&inner, ch) {
                 out.push(' ');
+            } else {
+                out.push(ch);
+                out.push_str(&inner);
+                out.push(end);
             }
         } else {
             out.push(ch);
@@ -66,9 +113,31 @@ pub fn is_hallucination(text: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    HALLUCINATION_PREFIXES
+    if HALLUCINATION_PREFIXES
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return true;
+    }
+    // Catch repetitive ASR loops (e.g., "да да да да да").
+    let words: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() >= 6 {
+        let mut run = 1usize;
+        for pair in words.windows(2) {
+            if pair[0] == pair[1] {
+                run += 1;
+                if run >= 5 {
+                    return true;
+                }
+            } else {
+                run = 1;
+            }
+        }
+    }
+    false
 }
 
 fn normalize_word(word: &str) -> String {
@@ -114,7 +183,7 @@ pub fn apply_vocabulary(text: &str, vocab: &[String]) -> String {
         .filter(|s| !s.is_empty())
         .filter_map(|canonical| {
             let key: Vec<char> = normalize_word(canonical).chars().collect();
-            (key.len() >= 3).then_some(Entry { canonical, key })
+            (key.len() >= 2).then_some(Entry { canonical, key })
         })
         .collect();
 
@@ -130,7 +199,7 @@ pub fn apply_vocabulary(text: &str, vocab: &[String]) -> String {
             return;
         }
         let norm: Vec<char> = normalize_word(word).chars().collect();
-        if norm.len() >= 3 {
+        if norm.len() >= 2 {
             let mut replaced = None;
             for entry in &entries {
                 if norm == entry.key {
@@ -248,9 +317,14 @@ mod tests {
             strip_non_speech_tags("[музыка] Привет (смех) мир ♪♪"),
             "Привет мир"
         );
+        assert_eq!(
+            strip_non_speech_tags("Цена 500 (без НДС) и 2 * 3 = 6 * 4"),
+            "Цена 500 (без НДС) и 2 * 3 = 6 * 4"
+        );
         assert!(is_hallucination("[BLANK_AUDIO]"));
         assert!(is_hallucination("Субтитры сделал DimaTorzok"));
         assert!(is_hallucination("Thank you for watching!"));
+        assert!(is_hallucination("да да да да да да"));
         assert!(!is_hallucination("Привет, как дела?"));
     }
 
