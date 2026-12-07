@@ -25,7 +25,11 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::state::{AppBackend, DesktopStage, DesktopViewState, TauriEmitter};
 
-const RECORDING_SHORTCUT: &str = "CmdOrCtrl+Shift+R";
+const RECORDING_SHORTCUT: &str = "CmdOrCtrl+Shift+0";
+#[cfg(target_os = "macos")]
+const SHORTCUT_HINT: &str = "⌘⇧0";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_HINT: &str = "Ctrl+Shift+0";
 const TRAY_ID: &str = "voxi-tray";
 const TRAY_IDLE_BYTES: &[u8] = include_bytes!("../icons/tray-idle.png");
 const TRAY_RECORDING_BYTES: &[u8] = include_bytes!("../icons/tray-recording.png");
@@ -186,11 +190,7 @@ pub fn sync_tray_and_window(app: &AppHandle, view: &DesktopViewState) {
     }
 
     let is_en = view.settings.ui_language.eq_ignore_ascii_case("en");
-    let shortcut_hint = if cfg!(target_os = "macos") {
-        "⌘⇧R"
-    } else {
-        "Ctrl+Shift+R"
-    };
+    let shortcut_hint = SHORTCUT_HINT;
 
     let (toggle_text, toggle_enabled, tray_title, tooltip, window_title, is_recording) =
         match view.stage {
@@ -361,11 +361,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 restore_window_bounds(&main_window, &window_state_path);
             }
 
-            let shortcut_hint = if cfg!(target_os = "macos") {
-                "⌘⇧R"
-            } else {
-                "Ctrl+Shift+R"
-            };
+            let shortcut_hint = SHORTCUT_HINT;
             let toggle_item = MenuItem::with_id(
                 app,
                 "toggle_rec",
@@ -532,5 +528,11 @@ mod tests {
         assert_eq!((idle.width(), idle.height()), (44, 44));
         let rec = Image::from_bytes(TRAY_RECORDING_BYTES).expect("decode tray-recording.png");
         assert_eq!((rec.width(), rec.height()), (44, 44));
+    }
+
+    #[test]
+    fn recording_shortcut_parses_cleanly() {
+        let parsed: Result<tauri_plugin_global_shortcut::Shortcut, _> = RECORDING_SHORTCUT.parse();
+        assert!(parsed.is_ok(), "invalid shortcut: {parsed:?}");
     }
 }

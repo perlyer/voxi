@@ -39,7 +39,7 @@
 - **Speaker labels & filters.** Multi-speaker color distinction, inline click-to-rename persisted to Markdown/JSON/FTS5, and 1-click speaker filter chips.
 - **Optional AI Summary & built-in `llama-server`.** Structured summaries, clickable key moments `[MM:SS]`, action items, and meeting presets (`Auto`, `Daily`, `1-on-1`, `Client`, `Interview`). Works with Ollama, LM Studio, cloud APIs, or the built-in managed `llama.cpp` runner with 1-click GGUF downloads (`Qwen3`, `Gemma 3`).
 - **Ask Voxi & Knowledge Graph.** Chat across a single call or your entire archive with clickable `[MM:SS]` citations, explore cross-call entity links interactively on HTML5 Canvas, batch-analyze the archive, and export linked Markdown notes directly to **Obsidian**.
-- **System tray & global shortcut.** Toggle recording from any app with `⌘⇧R` (`Ctrl+Shift+R`) or the menu bar tray icon.
+- **System tray & global shortcut.** Toggle recording from any app with `⌘⇧0` (`Ctrl+Shift+0`) or the menu bar tray icon.
 
 <table>
   <tr>
