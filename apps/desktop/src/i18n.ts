@@ -88,6 +88,7 @@ export interface UiStrings {
     renameBtn: string;
     newRecording: string;
     settings: string;
+    updateBadge: (v: string) => string;
     searchPlaceholder: string;
     clearSearch: string;
     noSearchMatches: string;
@@ -316,6 +317,8 @@ export interface UiStrings {
     aiApiKeyOptionalToggle: string;
     aiAutoAnalyzeLabel: string;
     aiAutoAnalyzeHint: string;
+    aiAutoTitleLabel: string;
+    aiAutoTitleHint: string;
     aiTestBtn: string;
     aiTesting: string;
     aiPresetLabel: string;
@@ -368,6 +371,8 @@ export interface UiStrings {
     };
     generalHeading: string;
     uiLanguageLabel: string;
+    shortcutsHeading: string;
+    shortcutsDesc: string;
     setupWizardHeading: string;
     setupWizardDesc: string;
     updatesHeading: string;
@@ -378,6 +383,10 @@ export interface UiStrings {
     upToDate: (v: string) => string;
     updateAvailable: (v: string) => string;
     openReleaseBtn: string;
+    installUpdateBtn: string;
+    installingUpdate: string;
+    restartingForUpdate: string;
+    updateBusyHint: string;
     envHeading: string;
     envDesc: string;
     envAllGood: string;
@@ -477,6 +486,7 @@ const RU: UiStrings = {
     renameBtn: "Переименовать",
     newRecording: "Новая запись",
     settings: "Настройки",
+    updateBadge: (v) => `Обновление v${v}`,
     searchPlaceholder: "Поиск по записям…",
     clearSearch: "Очистить поиск",
     noSearchMatches: "Записи не найдены",
@@ -763,6 +773,8 @@ const RU: UiStrings = {
     aiApiKeyOptionalToggle: "Указать API-ключ (опционально)",
     aiAutoAnalyzeLabel: "Авто-разбор после расшифровки",
     aiAutoAnalyzeHint: "Если сервер недоступен, транскрипт всё равно сохранится без ошибок.",
+    aiAutoTitleLabel: "Авто-заголовок после расшифровки",
+    aiAutoTitleHint: "Генерирует короткое название звонка по транскрипту без полного разбора ИИ.",
     aiTestBtn: "Проверить подключение",
     aiTesting: "Проверка…",
     aiPresetLabel: "Фокус разбора по умолчанию",
@@ -827,6 +839,8 @@ const RU: UiStrings = {
     },
     generalHeading: "Язык и внешний вид",
     uiLanguageLabel: "Язык интерфейса",
+    shortcutsHeading: "Горячие клавиши и трей",
+    shortcutsDesc: "Быстрое управление записью поверх других окон.",
     setupWizardHeading: "Первоначальная настройка",
     setupWizardDesc: "Пошаговая проверка прав доступа, движка Whisper и загрузки модели.",
     updatesHeading: "Обновления Voxi",
@@ -837,6 +851,10 @@ const RU: UiStrings = {
     upToDate: (v) => `Установлена актуальная версия v${v}`,
     updateAvailable: (v) => `Доступна новая версия v${v}`,
     openReleaseBtn: "Открыть релиз",
+    installUpdateBtn: "Обновить и перезапустить",
+    installingUpdate: "Скачивание и установка…",
+    restartingForUpdate: "Перезапуск Voxi для завершения обновления…",
+    updateBusyHint: "Остановите запись или дождитесь расшифровки перед обновлением.",
     envHeading: "Проверка окружения",
     envDesc: "Доступность микрофона, захвата системного звука и локального whisper-server.",
     envAllGood: "Все компоненты окружения в порядке.",
@@ -949,6 +967,7 @@ const EN: UiStrings = {
     renameBtn: "Rename",
     newRecording: "New Recording",
     settings: "Settings",
+    updateBadge: (v) => `Update v${v}`,
     searchPlaceholder: "Filter calls…",
     clearSearch: "Clear filter",
     noSearchMatches: "No matching calls",
@@ -1236,6 +1255,8 @@ const EN: UiStrings = {
     aiApiKeyOptionalToggle: "Add API key (optional)",
     aiAutoAnalyzeLabel: "Auto-analyze after transcription",
     aiAutoAnalyzeHint: "Transcript still saves cleanly if the AI server is offline.",
+    aiAutoTitleLabel: "Auto-title after transcription",
+    aiAutoTitleHint: "Generates a concise call title from the transcript without running full AI analysis.",
     aiTestBtn: "Test AI Connection",
     aiTesting: "Testing…",
     aiPresetLabel: "Default analysis preset",
@@ -1300,6 +1321,8 @@ const EN: UiStrings = {
     },
     generalHeading: "Language & Appearance",
     uiLanguageLabel: "Interface Language",
+    shortcutsHeading: "Shortcuts & Tray",
+    shortcutsDesc: "Quick recording controls from any app.",
     setupWizardHeading: "Initial Setup Wizard",
     setupWizardDesc: "Step-by-step check for audio permissions, Whisper engine, and model download.",
     updatesHeading: "Voxi Updates",
@@ -1310,6 +1333,10 @@ const EN: UiStrings = {
     upToDate: (v) => `You're on the latest version (v${v})`,
     updateAvailable: (v) => `New version v${v} is available`,
     openReleaseBtn: "Open Release",
+    installUpdateBtn: "Update & Restart",
+    installingUpdate: "Downloading & installing…",
+    restartingForUpdate: "Restarting Voxi to finish updating…",
+    updateBusyHint: "Stop recording or wait for transcription to finish before updating.",
     envHeading: "Environment Check",
     envDesc: "Verify microphone, system audio capture, and local whisper-server availability.",
     envAllGood: "Everything looks good — no issues detected.",

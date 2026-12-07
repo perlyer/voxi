@@ -1,16 +1,18 @@
 use std::{
     collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use voxi_capture_api::PcmFrame;
 use voxi_domain::{AnalysisV1, ConversationId, TrackRole, TranscriptTurn, TranscriptV1};
@@ -781,12 +783,7 @@ impl AppBackend {
                     self.save_transcript_files(&id_str, &default_title, &turns)?;
                     self.update_recording_status(&id_str, "ready", None)?;
                     let settings = self.settings.lock().unwrap().clone();
-                    if !turns.is_empty()
-                        && settings.ai.auto_analyze
-                        && settings.ai.provider != AiProvider::Disabled
-                    {
-                        let _ = self.spawn_analysis(id_str.clone(), false, None);
-                    }
+                    self.maybe_trigger_post_transcription_ai(id_str.clone(), &turns, &settings);
                 }
                 Err(err) => {
                     self.update_recording_status(&id_str, "error", Some(&err.to_string()))?;
@@ -931,6 +928,76 @@ impl AppBackend {
             &output.related_links,
         );
         Ok(())
+    }
+
+    fn maybe_trigger_post_transcription_ai(
+        self: &Arc<Self>,
+        conversation_id: String,
+        turns: &[TranscriptTurn],
+        settings: &AppSettings,
+    ) {
+        if turns.is_empty() || settings.ai.provider == AiProvider::Disabled {
+            return;
+        }
+        if settings.ai.auto_analyze {
+            let _ = self.spawn_analysis(conversation_id, false, None);
+        } else if settings.ai.auto_title {
+            self.spawn_auto_title(conversation_id);
+        }
+    }
+
+    fn spawn_auto_title(self: &Arc<Self>, conversation_id: String) {
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut settings = this.settings.lock().unwrap().clone();
+            if !settings.ai.auto_title || settings.ai.provider == AiProvider::Disabled {
+                return;
+            }
+            if !is_default_title(this.get_recording_title(&conversation_id).as_deref()) {
+                return;
+            }
+            let turns = this.load_turns(&conversation_id);
+            if turns.is_empty() {
+                return;
+            }
+            let ai_log_path = this.data_root.join("ai.log");
+            if let Err(err) = this.ensure_managed_llama_running(&mut settings.ai, settings.backend)
+            {
+                ai::append_ai_log(
+                    Some(&ai_log_path),
+                    &format!("auto_title_llama_err id={conversation_id} err={err}"),
+                );
+                return;
+            }
+            match ai::generate_call_title(
+                &turns,
+                &settings.ai,
+                &settings.ui_language,
+                Some(&ai_log_path),
+            ) {
+                Ok(new_title) => {
+                    if !is_default_title(this.get_recording_title(&conversation_id).as_deref()) {
+                        return;
+                    }
+                    {
+                        let conn = this.db.lock().unwrap();
+                        let _ = conn.execute(
+                            "UPDATE recordings SET title = ?1 WHERE id = ?2",
+                            params![new_title, conversation_id],
+                        );
+                        let _ =
+                            graph::update_conversation_title(&conn, &conversation_id, &new_title);
+                    }
+                    this.emit_current();
+                }
+                Err(err) => {
+                    ai::append_ai_log(
+                        Some(&ai_log_path),
+                        &format!("auto_title_err id={conversation_id} err={err}"),
+                    );
+                }
+            }
+        });
     }
 
     fn spawn_analysis(
@@ -1268,12 +1335,11 @@ impl AppBackend {
                             ("Транскрипция готова", title.clone())
                         };
                         this.emitter.notify_if_unfocused(notif_title, &notif_body);
-                        if !turns.is_empty()
-                            && current_settings.ai.auto_analyze
-                            && current_settings.ai.provider != AiProvider::Disabled
-                        {
-                            let _ = this.spawn_analysis(conversation_id.clone(), false, None);
-                        }
+                        this.maybe_trigger_post_transcription_ai(
+                            conversation_id.clone(),
+                            &turns,
+                            &current_settings,
+                        );
                     }
                 }
                 Err(err) => {
@@ -1624,6 +1690,146 @@ impl AppBackend {
 
     pub fn cancel_download(&self) {
         self.download_cancel.store(true, Ordering::Release);
+    }
+
+    pub fn download_and_stage_update(
+        &self,
+        download_url: String,
+        asset_name: String,
+        sha256_url: Option<String>,
+    ) -> Result<PathBuf, String> {
+        if self.active_recording.lock().unwrap().is_some() {
+            return Err("Stop recording before updating Voxi".to_owned());
+        }
+        if self.processing.lock().unwrap().is_some() {
+            return Err("Wait for transcription to finish before updating".to_owned());
+        }
+        if !platform::is_allowed_release_url(&download_url) {
+            return Err("Refusing update download from untrusted host".to_owned());
+        }
+        if let Some(ref url) = sha256_url {
+            if !platform::is_allowed_release_url(url) {
+                return Err("Refusing checksum download from untrusted host".to_owned());
+            }
+        }
+        let clean_name = Path::new(asset_name.trim())
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if clean_name.len() != 1 || asset_name.contains('/') || asset_name.contains('\\') {
+            return Err("Invalid update asset file name".to_owned());
+        }
+        let safe_file_name = clean_name[0].to_string_lossy().into_owned();
+
+        {
+            let mut prog = self.download_progress.lock().unwrap();
+            if prog.is_some() {
+                return Err("A download is already in progress".to_owned());
+            }
+            self.download_cancel.store(false, Ordering::Release);
+            *prog = Some(DownloadProgress {
+                item: format!("Voxi ({safe_file_name})"),
+                received_bytes: 0,
+                total_bytes: 0,
+            });
+        }
+        self.emit_current();
+
+        let updates_dir = self.data_root.join("updates");
+        let staged_path = updates_dir.join(&safe_file_name);
+        let part_path = updates_dir.join(format!("{safe_file_name}.part"));
+
+        let res: Result<PathBuf, String> = (|| {
+            fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&staged_path);
+
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(600))
+                .user_agent(format!("voxi-desktop/{}", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| format!("Update HTTP client failed: {e}"))?;
+
+            let mut resp = client
+                .get(&download_url)
+                .send()
+                .map_err(|e| format!("Failed to download update: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("Update download returned HTTP {}", resp.status()));
+            }
+            let total_bytes = resp.content_length().unwrap_or(0);
+            *self.download_progress.lock().unwrap() = Some(DownloadProgress {
+                item: format!("Voxi ({safe_file_name})"),
+                received_bytes: 0,
+                total_bytes,
+            });
+            self.emit_current();
+
+            let mut out = File::create(&part_path).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0_u8; 64 * 1024];
+            let mut received: u64 = 0;
+            let mut last_emitted: u64 = 0;
+
+            loop {
+                if self.download_cancel.load(Ordering::Acquire) {
+                    return Err("Update download canceled".to_owned());
+                }
+                let n = resp
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed reading update stream: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                hasher.update(&buf[..n]);
+                received += n as u64;
+                if received.saturating_sub(last_emitted) >= 256 * 1024 {
+                    last_emitted = received;
+                    *self.download_progress.lock().unwrap() = Some(DownloadProgress {
+                        item: format!("Voxi ({safe_file_name})"),
+                        received_bytes: received,
+                        total_bytes,
+                    });
+                    self.emit_current();
+                }
+            }
+            out.flush().map_err(|e| e.to_string())?;
+            drop(out);
+
+            if let Some(ref url) = sha256_url {
+                let sha_resp = client
+                    .get(url)
+                    .send()
+                    .map_err(|e| format!("Failed to download SHA-256 checksum: {e}"))?;
+                if !sha_resp.status().is_success() {
+                    return Err(format!(
+                        "Checksum download returned HTTP {}",
+                        sha_resp.status()
+                    ));
+                }
+                let sha_text = sha_resp.text().unwrap_or_default();
+                let expected = platform::parse_sha256_text(&sha_text)
+                    .ok_or_else(|| "Invalid SHA-256 checksum file format".to_owned())?;
+                let actual = format!("{:x}", hasher.finalize());
+                if actual != expected {
+                    return Err("SHA-256 verification failed".to_owned());
+                }
+            }
+
+            fs::rename(&part_path, &staged_path).map_err(|e| e.to_string())?;
+            Ok(staged_path)
+        })();
+
+        if res.is_err() {
+            let _ = fs::remove_file(&part_path);
+        }
+        *self.download_progress.lock().unwrap() = None;
+        self.emit_current();
+        res
     }
 
     pub fn list_storage_items(&self) -> Vec<StorageItem> {
@@ -2005,6 +2211,7 @@ impl AppBackend {
             "ai_model": settings.ai.model,
             "ai_configured": settings.ai.provider != AiProvider::Disabled,
             "ai_auto_analyze": settings.ai.auto_analyze,
+            "ai_auto_title": settings.ai.auto_title,
             "installed_models": installed,
             "server_found": preflight.server_path.is_some(),
             "whisper_found": preflight.whisper_path.is_some(),
@@ -2567,6 +2774,8 @@ mod tests {
         assert!(full_note.contains("Привет, обсудим план"));
 
         let mut next_settings = backend.snapshot().settings;
+        assert!(!next_settings.ai.auto_title);
+        next_settings.ai.auto_title = true;
         next_settings
             .engine_models
             .insert("whisper".to_owned(), voxi_whisper::ModelId::Small);
@@ -2574,6 +2783,7 @@ mod tests {
             .engine_models
             .insert("giga_am".to_owned(), voxi_whisper::ModelId::GigaAmV3E2eRnnt);
         let updated = backend.update_settings(next_settings).unwrap();
+        assert!(updated.settings.ai.auto_title);
         assert_eq!(
             updated.settings.engine_models.get("whisper"),
             Some(&voxi_whisper::ModelId::Small)

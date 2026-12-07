@@ -4,6 +4,7 @@ import {
   checkUpdates,
   deleteStorageItems,
   getStorageUsage,
+  installUpdate,
   openExternalUrl,
   probeLocalAiServers,
   testAiConnection,
@@ -274,6 +275,8 @@ export interface SettingsModalProps {
   view: DesktopViewState;
   pendingDownload: boolean;
   initialCategory?: SettingsCategory;
+  initialUpdateInfo?: UpdateCheckResult | null;
+  onUpdateChecked?: (info: UpdateCheckResult) => void;
   onClose: () => void;
   onSaveSettings: (settings: AppSettings) => Promise<boolean | void>;
   onDownloadModel: (modelId: ModelId) => void;
@@ -293,6 +296,8 @@ export function SettingsModal({
   view,
   pendingDownload,
   initialCategory = "speech",
+  initialUpdateInfo = null,
+  onUpdateChecked,
   onClose,
   onSaveSettings,
   onDownloadModel,
@@ -330,8 +335,18 @@ export function SettingsModal({
   const [autoPickedModel, setAutoPickedModel] = useState<string | null>(null);
 
   const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateRestarting, setUpdateRestarting] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(
+    initialUpdateInfo,
+  );
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialUpdateInfo !== null && updateInfo === null) {
+      setUpdateInfo(initialUpdateInfo);
+    }
+  }, [initialUpdateInfo, updateInfo]);
 
   const [cleanupOpen, setCleanupOpen] = useState(false);
   const [cleanupLoading, setCleanupLoading] = useState(false);
@@ -696,10 +711,40 @@ export function SettingsModal({
     try {
       const res = await checkUpdates();
       setUpdateInfo(res);
+      onUpdateChecked?.(res);
     } catch (err) {
       setUpdateError(err instanceof Error ? err.message : String(err));
     } finally {
       setCheckingUpdates(false);
+    }
+  };
+
+  const updateBlockedBySession =
+    view.recording !== null || view.processing !== null;
+
+  const runInstallUpdate = async () => {
+    if (
+      !updateInfo?.download_url ||
+      !updateInfo.asset_name ||
+      updateBlockedBySession ||
+      installingUpdate ||
+      updateRestarting
+    ) {
+      return;
+    }
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    try {
+      await installUpdate(
+        updateInfo.download_url,
+        updateInfo.asset_name,
+        updateInfo.sha256_url ?? null,
+      );
+      setUpdateRestarting(true);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingUpdate(false);
     }
   };
 
@@ -966,7 +1011,7 @@ export function SettingsModal({
     },
   ];
 
-  const currentVersion = updateInfo?.current_version ?? "0.3.0";
+  const currentVersion = updateInfo?.current_version ?? "0.3.1";
 
   return (
     <div
@@ -1535,19 +1580,37 @@ export function SettingsModal({
                     </div>
 
                     <div className="settings-ai-footer">
-                      <label className="settings-toggle">
-                        <input
-                          type="checkbox"
-                          checked={draft.ai.auto_analyze}
-                          onChange={(e) =>
-                            updateAi({ auto_analyze: e.target.checked })
-                          }
-                        />
-                        <span>
-                          <strong>{s.aiAutoAnalyzeLabel}</strong>
-                          <small>{s.aiAutoAnalyzeHint}</small>
-                        </span>
-                      </label>
+                      <div className="settings-toggle-list">
+                        <label className="settings-toggle">
+                          <span>
+                            <strong>{s.aiAutoAnalyzeLabel}</strong>
+                            <small>{s.aiAutoAnalyzeHint}</small>
+                          </span>
+                          <input
+                            type="checkbox"
+                            className="settings-switch"
+                            checked={draft.ai.auto_analyze}
+                            onChange={(e) =>
+                              updateAi({ auto_analyze: e.target.checked })
+                            }
+                          />
+                        </label>
+
+                        <label className="settings-toggle">
+                          <span>
+                            <strong>{s.aiAutoTitleLabel}</strong>
+                            <small>{s.aiAutoTitleHint}</small>
+                          </span>
+                          <input
+                            type="checkbox"
+                            className="settings-switch"
+                            checked={draft.ai.auto_title ?? false}
+                            onChange={(e) =>
+                              updateAi({ auto_title: e.target.checked })
+                            }
+                          />
+                        </label>
+                      </div>
 
                       <button
                         type="button"
@@ -1759,10 +1822,19 @@ export function SettingsModal({
                       </button>
                     </div>
                   </div>
+                </section>
 
+                <section className="settings-card">
+                  <h3>{s.shortcutsHeading}</h3>
+                  <p className="settings-note">{s.shortcutsDesc}</p>
                   <label className="settings-toggle">
+                    <span>
+                      <strong>{s.globalShortcutLabel}</strong>
+                      <small>{s.globalShortcutHint}</small>
+                    </span>
                     <input
                       type="checkbox"
+                      className="settings-switch"
                       checked={draft.global_shortcut_enabled ?? true}
                       onChange={(e) =>
                         setDraft({
@@ -1771,10 +1843,6 @@ export function SettingsModal({
                         })
                       }
                     />
-                    <span>
-                      <strong>{s.globalShortcutLabel}</strong>
-                      <small>{s.globalShortcutHint}</small>
-                    </span>
                   </label>
                 </section>
 
@@ -1848,19 +1916,53 @@ export function SettingsModal({
                               )}
                         </span>
                         {updateInfo.update_available && (
-                          <button
-                            type="button"
-                            className="btn-link"
-                            onClick={() =>
-                              void Promise.resolve(
-                                openExternalUrl(updateInfo.release_url),
-                              ).catch(() => {})
-                            }
-                          >
-                            {s.openReleaseBtn}
-                          </button>
+                          <div className="settings-update-actions">
+                            {updateInfo.can_auto_install &&
+                              updateInfo.download_url &&
+                              updateInfo.asset_name && (
+                                <button
+                                  type="button"
+                                  className="btn btn--primary btn--compact"
+                                  disabled={
+                                    installingUpdate ||
+                                    updateRestarting ||
+                                    updateBlockedBySession
+                                  }
+                                  onClick={() => void runInstallUpdate()}
+                                >
+                                  <span>
+                                    {updateRestarting
+                                      ? s.restartingForUpdate
+                                      : installingUpdate
+                                        ? s.installingUpdate
+                                        : s.installUpdateBtn}
+                                  </span>
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              className="btn-link"
+                              onClick={() =>
+                                void Promise.resolve(
+                                  openExternalUrl(updateInfo.release_url),
+                                ).catch(() => {})
+                              }
+                            >
+                              {s.openReleaseBtn}
+                            </button>
+                          </div>
                         )}
                       </div>
+                      {updateInfo.update_available &&
+                        updateInfo.can_auto_install &&
+                        updateBlockedBySession && (
+                          <p className="settings-note">{s.updateBusyHint}</p>
+                        )}
+                      {updateRestarting && (
+                        <p className="settings-ai-status is-ok">
+                          {s.restartingForUpdate}
+                        </p>
+                      )}
                       {updateInfo.notes && (
                         <pre className="settings-update-notes">
                           {updateInfo.notes}

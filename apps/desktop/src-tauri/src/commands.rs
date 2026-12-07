@@ -329,6 +329,37 @@ pub async fn check_updates() -> Result<UpdateCheckResult, String> {
 }
 
 #[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    backend: Backend<'_>,
+    download_url: String,
+    asset_name: String,
+    sha256_url: Option<String>,
+) -> Result<(), String> {
+    let downloader = Arc::clone(backend.inner());
+    let staged_path = tokio::task::spawn_blocking(move || {
+        downloader.download_and_stage_update(download_url, asset_name, sha256_url)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let shutdown_backend = Arc::clone(backend.inner());
+    shutdown_backend.shutdown();
+
+    let launcher_path = staged_path.clone();
+    tokio::task::spawn_blocking(move || platform::launch_staged_update(&launcher_path))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        app_handle.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || platform::open_external_url(&url))
         .await

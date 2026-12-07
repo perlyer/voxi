@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 import "./styles.css";
 
-import { getDefaultMicrophone } from "./api";
+import { checkUpdates, getDefaultMicrophone } from "./api";
 import { AppShell } from "./components/AppShell";
 import { AsciiOverlay } from "./components/AsciiEffects";
 import { AskView, type AskChatEntry } from "./components/AskView";
@@ -25,7 +25,7 @@ import { TranscriptView } from "./components/TranscriptView";
 import { getDemoPreset } from "./demo";
 import { useDesktopState } from "./hooks/useDesktopState";
 import { getStrings, resolveUiLang } from "./i18n";
-import type { DesktopViewState, SidebarView } from "./model";
+import type { DesktopViewState, SidebarView, UpdateCheckResult } from "./model";
 
 const ONBOARDING_DONE_KEY = "voxi.onboarding_completed";
 const UI_LANG_KEY = "voxi.ui_language";
@@ -375,6 +375,8 @@ export function App() {
   const seekSeqRef = useRef(0);
   const [askMessages, setAskMessages] = useState<AskChatEntry[]>([]);
   const [defaultMicrophone, setDefaultMicrophone] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] =
+    useState<UpdateCheckResult | null>(null);
   const sidebarSearchRef = useRef<HTMLInputElement>(null);
   const transcriptSearchRef = useRef<HTMLInputElement>(null);
   const localToastTimerRef = useRef<number | null>(null);
@@ -395,6 +397,24 @@ export function App() {
     return () => {
       active = false;
       window.removeEventListener("focus", refreshMic);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (getDemoPreset() !== null) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void Promise.resolve(checkUpdates())
+        .then((res) => {
+          if (active && !res.error && res.update_available) {
+            setAvailableUpdate(res);
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
     };
   }, []);
   const [localToast, setLocalToast] = useState<{
@@ -681,6 +701,7 @@ export function App() {
         }}
         onOpenSettings={openSettings}
         onUpdateSettings={desktop.updateSettings}
+        availableUpdate={availableUpdate}
         toast={toast}
       >
         <Stage
@@ -713,6 +734,10 @@ export function App() {
           view={desktop.view}
           pendingDownload={desktop.pending === "download"}
           initialCategory={settingsCategory}
+          initialUpdateInfo={availableUpdate}
+          onUpdateChecked={(info) =>
+            setAvailableUpdate(info.update_available ? info : null)
+          }
           onClose={() => setSettingsCategory(null)}
           onSaveSettings={desktop.updateSettings}
           onDownloadModel={desktop.downloadModel}

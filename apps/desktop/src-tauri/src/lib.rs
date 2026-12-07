@@ -497,6 +497,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::export_obsidian,
             commands::open_directory,
             commands::check_updates,
+            commands::install_update,
             commands::open_external_url,
         ])
         .build(tauri::generate_context!())?;

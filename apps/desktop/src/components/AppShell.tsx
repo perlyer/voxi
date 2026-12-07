@@ -1,6 +1,11 @@
 import type { ReactNode, RefObject } from "react";
 
-import type { AppSettings, DesktopViewState, SidebarView } from "../model";
+import type {
+  AppSettings,
+  DesktopViewState,
+  SidebarView,
+  UpdateCheckResult,
+} from "../model";
 import { CursorDotField } from "./AsciiEffects";
 import { LibrarySidebar } from "./LibrarySidebar";
 import type { SettingsCategory } from "./SettingsModal";
@@ -23,6 +28,7 @@ export interface AppShellProps {
   onNewRecording: () => void;
   onOpenSettings: (category?: SettingsCategory) => void;
   onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
+  availableUpdate?: UpdateCheckResult | null;
   children: ReactNode;
   toast?: ReactNode;
 }
@@ -45,6 +51,7 @@ export function AppShell({
   onNewRecording,
   onOpenSettings,
   onUpdateSettings,
+  availableUpdate = null,
   children,
   toast = null,
 }: AppShellProps) {
@@ -79,6 +86,7 @@ export function AppShell({
           onNewRecording={onNewRecording}
           onOpenSettings={onOpenSettings}
           onUpdateSettings={onUpdateSettings}
+          availableUpdate={availableUpdate}
         />
       )}
       <div className={`app-main${activeView === "graph" ? " app-main--graph" : ""}`}>

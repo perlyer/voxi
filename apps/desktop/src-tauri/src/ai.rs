@@ -25,7 +25,7 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(180);
 const AI_LOG_MAX_BYTES: u64 = 256 * 1024;
 
-fn append_ai_log(log_path: Option<&Path>, entry: &str) {
+pub(crate) fn append_ai_log(log_path: Option<&Path>, entry: &str) {
     let Some(path) = log_path else {
         return;
     };
@@ -91,6 +91,8 @@ pub struct AiSettings {
     pub api_key: String,
     pub auto_analyze: bool,
     #[serde(default)]
+    pub auto_title: bool,
+    #[serde(default)]
     pub analysis_preset: AnalysisPreset,
     #[serde(default)]
     pub managed_gguf_path: Option<String>,
@@ -108,6 +110,7 @@ impl Default for AiSettings {
             model: "qwen3:8b".to_owned(),
             api_key: String::new(),
             auto_analyze: false,
+            auto_title: false,
             analysis_preset: AnalysisPreset::Auto,
             managed_gguf_path: None,
             profiles: BTreeMap::new(),
@@ -767,6 +770,118 @@ Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names o
     }
 }
 
+pub fn generate_call_title(
+    turns: &[TranscriptTurn],
+    settings: &AiSettings,
+    ui_language: &str,
+    log_path: Option<&Path>,
+) -> Result<String, String> {
+    if settings.provider == AiProvider::Disabled {
+        return Err("AI analysis is disabled in Settings".to_owned());
+    }
+    let model = settings.model.trim();
+    if model.is_empty() {
+        return Err("AI model name is empty".to_owned());
+    }
+    let base_url = normalize_base_url(&settings.base_url)?;
+    if settings.provider == AiProvider::Cloud
+        && settings.api_key.trim().is_empty()
+        && !is_local_url(&base_url)
+    {
+        return Err("API key is required for cloud AI provider".to_owned());
+    }
+
+    let full_text = format_transcript_lines(turns).join("\n");
+    if full_text.trim().is_empty() {
+        return Err("No transcript turns available for title generation".to_owned());
+    }
+    let excerpt = build_title_excerpt(&full_text);
+    let fallback_lang = if ui_language == "en" {
+        "English"
+    } else {
+        "Russian"
+    };
+    let system_prompt = format!(
+        "Generate ONLY a concise, meaningful call title (3-7 words) based on the transcript.\n\
+Match the transcript language (use {fallback_lang} if unclear).\n\
+Output plain text only: no quotes, no markdown, no bullets, no prefixes like \"Title:\"."
+    );
+    let user_prompt = format!("Transcript:\n{excerpt}");
+    let messages = [json!({ "role": "user", "content": user_prompt })];
+    let client = build_client(INFERENCE_TIMEOUT)?;
+    let raw = chat_completion_messages_with_budget(
+        &client,
+        &base_url,
+        settings.api_key.trim(),
+        model,
+        &system_prompt,
+        &messages,
+        false,
+        128,
+        None,
+        log_path,
+    )?;
+    clean_generated_title(&raw).ok_or_else(|| "AI title generation returned empty text".to_owned())
+}
+
+fn build_title_excerpt(full_text: &str) -> String {
+    let total_chars = full_text.chars().count();
+    if total_chars <= 5_000 {
+        return full_text.to_owned();
+    }
+    let head: String = full_text.chars().take(3_500).collect();
+    let mid_start = total_chars / 2;
+    let mid: String = full_text.chars().skip(mid_start).take(1_500).collect();
+    format!("{head}\n...\n{mid}")
+}
+
+fn clean_generated_title(raw: &str) -> Option<String> {
+    let stripped = strip_think_and_fences(raw);
+    let trimmed = stripped.trim();
+    if let Some(Value::Object(map)) = extract_and_parse_json_object(trimmed) {
+        if let Some(title) = map.get("title").and_then(Value::as_str) {
+            return clean_generated_title(title);
+        }
+    }
+
+    let first_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut cleaned = first_line
+        .trim_start_matches(['#', '*', '-', '•', ' '])
+        .trim()
+        .to_owned();
+    for prefix in [
+        "Title:",
+        "title:",
+        "Заголовок:",
+        "заголовок:",
+        "Название:",
+        "название:",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim().to_owned();
+            break;
+        }
+    }
+    let unquoted = cleaned
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '"' | '\'' | '«' | '»' | '`' | '“' | '”'))
+        .trim();
+    let collapsed = unquoted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = collapsed.chars().take(120).collect();
+    let lower = capped.to_lowercase();
+    if capped.chars().count() < 2
+        || matches!(
+            lower.as_str(),
+            "запись" | "recording" | "без названия" | "untitled" | "call summary"
+        )
+    {
+        return None;
+    }
+    Some(capped)
+}
+
 fn send_with_transient_retries<F>(
     mut attempt_fn: F,
     cancel: Option<&AtomicBool>,
@@ -814,6 +929,33 @@ fn chat_completion_messages(
     log_path: Option<&Path>,
 ) -> Result<String, String> {
     let base_max_tokens = if json_mode { 4096_u32 } else { 1500_u32 };
+    chat_completion_messages_with_budget(
+        client,
+        base_url,
+        api_key,
+        model,
+        system_prompt,
+        messages,
+        json_mode,
+        base_max_tokens,
+        cancel,
+        log_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_completion_messages_with_budget(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    json_mode: bool,
+    base_max_tokens: u32,
+    cancel: Option<&AtomicBool>,
+    log_path: Option<&Path>,
+) -> Result<String, String> {
     let local_endpoint = is_local_url(base_url);
 
     if is_anthropic_url(base_url) {
@@ -2188,5 +2330,25 @@ mod tests {
             .analysis
             .summary
             .contains("автоподхват локальных моделей"));
+    }
+
+    #[test]
+    fn cleans_generated_call_titles_from_plain_json_and_think_outputs() {
+        assert_eq!(
+            clean_generated_title("<think>думаю...</think>\n«Релиз Voxi 0.3.1»"),
+            Some("Релиз Voxi 0.3.1".to_owned())
+        );
+        assert_eq!(
+            clean_generated_title(
+                "Title: **Weekly Platform Architecture Sync**\nExtra explanation"
+            ),
+            Some("Weekly Platform Architecture Sync".to_owned())
+        );
+        assert_eq!(
+            clean_generated_title(r#"```json {"title": "Синк по QTrader"} ```"#),
+            Some("Синк по QTrader".to_owned())
+        );
+        assert_eq!(clean_generated_title("Запись"), None);
+        assert_eq!(clean_generated_title("x"), None);
     }
 }

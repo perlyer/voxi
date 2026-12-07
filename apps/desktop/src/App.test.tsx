@@ -40,6 +40,7 @@ const mocks = vi.hoisted(() => ({
   copyDiagnostics: vi.fn(),
   openPermissionSettings: vi.fn(),
   checkUpdates: vi.fn(),
+  installUpdate: vi.fn(),
   openExternalUrl: vi.fn(),
   subscribeState: vi.fn(),
 }));
@@ -88,6 +89,7 @@ function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
         model: "qwen3:8b",
         api_key: "",
         auto_analyze: false,
+        auto_title: false,
         analysis_preset: "auto",
         managed_gguf_path: null,
       },
@@ -2476,6 +2478,127 @@ describe("App", () => {
     expect(progress).toHaveAttribute("aria-valuenow", "44");
     expect(
       screen.getByRole("button", { name: "Остановить разбор" }),
+    ).toBeInTheDocument();
+  });
+
+  it("saves independent auto_title switch without enabling auto_analyze", async () => {
+    const initial = makeView({
+      settings: {
+        ...makeView().settings,
+        ai: {
+          provider: "local",
+          base_url: "http://127.0.0.1:11434/v1",
+          model: "qwen3:8b",
+          api_key: "",
+          auto_analyze: false,
+          auto_title: false,
+          analysis_preset: "auto",
+          managed_gguf_path: null,
+        },
+      },
+    });
+    mocks.getState.mockResolvedValue(initial);
+    mocks.updateSettings.mockImplementation(async (next) =>
+      makeView({ settings: next }),
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "ИИ-разбор" }));
+
+    const autoAnalyze = await screen.findByRole("checkbox", {
+      name: /Авто-разбор после расшифровки/i,
+    });
+    const autoTitle = screen.getByRole("checkbox", {
+      name: /Авто-заголовок после расшифровки/i,
+    });
+    expect(autoAnalyze).not.toBeChecked();
+    expect(autoTitle).not.toBeChecked();
+    expect(autoTitle).toHaveClass("settings-switch");
+
+    fireEvent.click(autoTitle);
+    expect(autoTitle).toBeChecked();
+    expect(autoAnalyze).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ai: expect.objectContaining({
+            auto_title: true,
+            auto_analyze: false,
+          }),
+        }),
+      );
+    });
+  });
+
+  it("places global shortcut pill switch in its own Shortcuts & Tray card", async () => {
+    mocks.getState.mockResolvedValue(makeView());
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Интерфейс" }));
+
+    const langHeading = await screen.findByRole("heading", {
+      name: "Язык и внешний вид",
+    });
+    const shortcutsHeading = screen.getByRole("heading", {
+      name: "Горячие клавиши и трей",
+    });
+    const shortcutToggle = screen.getByRole("checkbox", {
+      name: /Глобальная клавиша записи/i,
+    });
+
+    expect(shortcutToggle).toHaveClass("settings-switch");
+    expect(shortcutToggle.closest(".settings-card")).not.toBe(
+      langHeading.closest(".settings-card"),
+    );
+    expect(shortcutToggle.closest(".settings-card")).toBe(
+      shortcutsHeading.closest(".settings-card"),
+    );
+  });
+
+  it("installs self-update from System settings and shows restarting status", async () => {
+    mocks.getState.mockResolvedValue(makeView());
+    mocks.checkUpdates.mockResolvedValue({
+      current_version: "0.3.0",
+      latest_version: "0.4.0",
+      update_available: true,
+      release_url: "https://github.com/perlyer/Voxi/releases/tag/v0.4.0",
+      notes: "Self-update support",
+      error: null,
+      download_url:
+        "https://github.com/perlyer/Voxi/releases/download/v0.4.0/Voxi_0.4.0_aarch64.dmg",
+      asset_name: "Voxi_0.4.0_aarch64.dmg",
+      asset_size: 25_000_000,
+      sha256_url:
+        "https://github.com/perlyer/Voxi/releases/download/v0.4.0/Voxi_0.4.0_aarch64.dmg.sha256",
+      can_auto_install: true,
+    });
+    mocks.installUpdate.mockResolvedValue(undefined);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Система" }));
+    fireEvent.click(screen.getByRole("button", { name: "Проверить обновления" }));
+
+    const installBtn = await screen.findByRole("button", {
+      name: "Обновить и перезапустить",
+    });
+    fireEvent.click(installBtn);
+
+    await waitFor(() => {
+      expect(mocks.installUpdate).toHaveBeenCalledWith(
+        "https://github.com/perlyer/Voxi/releases/download/v0.4.0/Voxi_0.4.0_aarch64.dmg",
+        "Voxi_0.4.0_aarch64.dmg",
+        "https://github.com/perlyer/Voxi/releases/download/v0.4.0/Voxi_0.4.0_aarch64.dmg.sha256",
+      );
+    });
+    expect(
+      await screen.findByRole("button", {
+        name: "Перезапуск Voxi для завершения обновления…",
+      }),
     ).toBeInTheDocument();
   });
 });

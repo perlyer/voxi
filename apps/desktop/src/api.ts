@@ -400,15 +400,35 @@ export function openPermissionSettings(kind: "microphone" | "screen_recording"):
 export function checkUpdates(): Promise<UpdateCheckResult> {
   if (getDemoPreset() !== null) {
     return Promise.resolve({
-      current_version: "0.2.0",
-      latest_version: "0.2.0",
+      current_version: "0.3.1",
+      latest_version: "0.3.1",
       update_available: false,
       release_url: "https://github.com/perlyer/Voxi/releases",
       notes: null,
       error: null,
+      download_url: null,
+      asset_name: null,
+      asset_size: null,
+      sha256_url: null,
+      can_auto_install: false,
     });
   }
   return invoke<UpdateCheckResult>("check_updates");
+}
+
+export function installUpdate(
+  downloadUrl: string,
+  assetName: string,
+  sha256Url?: string | null,
+): Promise<void> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve();
+  }
+  return invoke<void>("install_update", {
+    downloadUrl,
+    assetName,
+    sha256Url: sha256Url ?? null,
+  });
 }
 
 export function openExternalUrl(url: string): Promise<void> {

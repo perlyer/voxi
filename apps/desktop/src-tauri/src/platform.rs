@@ -1,8 +1,14 @@
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::unix::process::CommandExt;
 #[cfg(target_os = "macos")]
 use std::process::Child;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Stdio;
-use std::{path::Path, process::Command, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -19,6 +25,18 @@ pub struct UpdateCheckResult {
     pub release_url: String,
     pub notes: Option<String>,
     pub error: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub sha256_url: Option<String>,
+    pub can_auto_install: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -28,6 +46,8 @@ struct GithubLatestRelease {
     body: Option<String>,
     draft: Option<bool>,
     prerelease: Option<bool>,
+    #[serde(default)]
+    assets: Vec<GithubReleaseAsset>,
 }
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
@@ -258,6 +278,132 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+fn empty_update_result(
+    current_version: &str,
+    latest_version: Option<String>,
+    error: Option<String>,
+) -> UpdateCheckResult {
+    UpdateCheckResult {
+        current_version: current_version.to_owned(),
+        latest_version,
+        update_available: false,
+        release_url: GITHUB_RELEASES_PAGE.to_owned(),
+        notes: None,
+        error,
+        download_url: None,
+        asset_name: None,
+        asset_size: None,
+        sha256_url: None,
+        can_auto_install: false,
+    }
+}
+
+pub fn is_allowed_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://github.com/perlyer/voxi/")
+        || lower.starts_with("https://objects.githubusercontent.com/")
+}
+
+pub fn parse_sha256_text(text: &str) -> Option<String> {
+    let first = text.split_whitespace().next()?.trim().to_ascii_lowercase();
+    if first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for ancestor in exe.ancestors() {
+        if ancestor.extension().and_then(|e| e.to_str()) == Some("app") && ancestor.is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+pub fn can_self_update_current_install() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        current_macos_app_bundle().is_some()
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE").is_some()
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+fn select_release_asset(
+    assets: &[GithubReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> Option<(String, String, Option<u64>, Option<String>)> {
+    let valid: Vec<&GithubReleaseAsset> = assets
+        .iter()
+        .filter(|a| is_allowed_release_url(&a.browser_download_url))
+        .collect();
+
+    let pick_by = |pred: &dyn Fn(&str) -> bool| -> Option<&GithubReleaseAsset> {
+        valid
+            .iter()
+            .copied()
+            .find(|a| pred(&a.name.to_ascii_lowercase()))
+    };
+
+    let selected = match os {
+        "macos" => {
+            let arch_matches = |lower: &str| match arch {
+                "aarch64" => lower.contains("aarch64") || lower.contains("arm64"),
+                "x86_64" => lower.contains("x64") || lower.contains("x86_64"),
+                _ => false,
+            };
+            pick_by(&|n| n.ends_with(".dmg") && arch_matches(n))
+                .or_else(|| pick_by(&|n| n.ends_with(".dmg") && n.contains("universal")))
+                .or_else(|| pick_by(&|n| n.ends_with(".dmg")))
+        }
+        "windows" => pick_by(&|n| n.ends_with("-setup.exe"))
+            .or_else(|| pick_by(&|n| n.ends_with(".exe")))
+            .or_else(|| pick_by(&|n| n.ends_with(".msi"))),
+        "linux" => {
+            let arch_matches = |lower: &str| match arch {
+                "x86_64" => lower.contains("amd64") || lower.contains("x86_64"),
+                "aarch64" => lower.contains("aarch64") || lower.contains("arm64"),
+                _ => false,
+            };
+            pick_by(&|n| n.ends_with(".appimage") && arch_matches(n))
+                .or_else(|| pick_by(&|n| n.ends_with(".appimage")))
+        }
+        _ => None,
+    }?;
+
+    let sha_name = format!("{}.sha256", selected.name);
+    let sha256_url = valid
+        .iter()
+        .find(|a| a.name == sha_name)
+        .map(|a| a.browser_download_url.clone());
+
+    Some((
+        selected.browser_download_url.clone(),
+        selected.name.clone(),
+        selected.size,
+        sha256_url,
+    ))
+}
+
 pub fn check_github_updates(current_version: &str) -> UpdateCheckResult {
     let user_agent = format!("voxi-desktop/{current_version}");
     let client = match Client::builder()
@@ -267,14 +413,11 @@ pub fn check_github_updates(current_version: &str) -> UpdateCheckResult {
     {
         Ok(c) => c,
         Err(err) => {
-            return UpdateCheckResult {
-                current_version: current_version.to_owned(),
-                latest_version: None,
-                update_available: false,
-                release_url: GITHUB_RELEASES_PAGE.to_owned(),
-                notes: None,
-                error: Some(format!("HTTP client init failed: {err}")),
-            };
+            return empty_update_result(
+                current_version,
+                None,
+                Some(format!("HTTP client init failed: {err}")),
+            );
         }
     };
 
@@ -286,64 +429,41 @@ pub fn check_github_updates(current_version: &str) -> UpdateCheckResult {
     {
         Ok(r) => r,
         Err(err) => {
-            return UpdateCheckResult {
-                current_version: current_version.to_owned(),
-                latest_version: None,
-                update_available: false,
-                release_url: GITHUB_RELEASES_PAGE.to_owned(),
-                notes: None,
-                error: Some(format!("Update check failed: {err}")),
-            };
+            return empty_update_result(
+                current_version,
+                None,
+                Some(format!("Update check failed: {err}")),
+            );
         }
     };
 
     let status = resp.status();
     if status.as_u16() == 404 {
-        return UpdateCheckResult {
-            current_version: current_version.to_owned(),
-            latest_version: Some(current_version.to_owned()),
-            update_available: false,
-            release_url: GITHUB_RELEASES_PAGE.to_owned(),
-            notes: None,
-            error: None,
-        };
+        return empty_update_result(current_version, Some(current_version.to_owned()), None);
     }
 
     let body_text = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return UpdateCheckResult {
-            current_version: current_version.to_owned(),
-            latest_version: None,
-            update_available: false,
-            release_url: GITHUB_RELEASES_PAGE.to_owned(),
-            notes: None,
-            error: Some(format!("GitHub API returned HTTP {status}")),
-        };
+        return empty_update_result(
+            current_version,
+            None,
+            Some(format!("GitHub API returned HTTP {status}")),
+        );
     }
 
     let parsed: GithubLatestRelease = match serde_json::from_str(&body_text) {
         Ok(r) => r,
         Err(err) => {
-            return UpdateCheckResult {
-                current_version: current_version.to_owned(),
-                latest_version: None,
-                update_available: false,
-                release_url: GITHUB_RELEASES_PAGE.to_owned(),
-                notes: None,
-                error: Some(format!("Invalid release payload: {err}")),
-            };
+            return empty_update_result(
+                current_version,
+                None,
+                Some(format!("Invalid release payload: {err}")),
+            );
         }
     };
 
     if parsed.draft.unwrap_or(false) || parsed.prerelease.unwrap_or(false) {
-        return UpdateCheckResult {
-            current_version: current_version.to_owned(),
-            latest_version: Some(current_version.to_owned()),
-            update_available: false,
-            release_url: GITHUB_RELEASES_PAGE.to_owned(),
-            notes: None,
-            error: None,
-        };
+        return empty_update_result(current_version, Some(current_version.to_owned()), None);
     }
 
     let raw_tag = parsed.tag_name.unwrap_or_default();
@@ -365,6 +485,17 @@ pub fn check_github_updates(current_version: &str) -> UpdateCheckResult {
         .map(|b| b.trim().chars().take(600).collect::<String>())
         .filter(|b| !b.is_empty());
 
+    let (download_url, asset_name, asset_size, sha256_url) = if update_available {
+        match select_release_asset(&parsed.assets, std::env::consts::OS, std::env::consts::ARCH) {
+            Some((url, name, size, sha)) => (Some(url), Some(name), size, sha),
+            None => (None, None, None, None),
+        }
+    } else {
+        (None, None, None, None)
+    };
+    let can_auto_install =
+        update_available && download_url.is_some() && can_self_update_current_install();
+
     UpdateCheckResult {
         current_version: current_version.to_owned(),
         latest_version,
@@ -372,6 +503,210 @@ pub fn check_github_updates(current_version: &str) -> UpdateCheckResult {
         release_url,
         notes,
         error: None,
+        download_url,
+        asset_name,
+        asset_size,
+        sha256_url,
+        can_auto_install,
+    }
+}
+
+pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
+    if !staged_file.is_file() {
+        return Err("Staged update file does not exist".to_owned());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let target_app = current_macos_app_bundle()
+            .ok_or_else(|| "Self-update is only supported from a bundled Voxi.app".to_owned())?;
+        let parent_dir = staged_file
+            .parent()
+            .ok_or_else(|| "Invalid staged update path".to_owned())?;
+        let pid = std::process::id();
+        let mount_dir = parent_dir.join(format!("mnt-{pid}"));
+        let staged_dir = parent_dir.join(format!("staged-{pid}"));
+        let _ = std::fs::remove_dir_all(&mount_dir);
+        let _ = std::fs::remove_dir_all(&staged_dir);
+        std::fs::create_dir_all(&mount_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&staged_dir).map_err(|e| e.to_string())?;
+
+        let attach = Command::new("hdiutil")
+            .arg("attach")
+            .arg(staged_file)
+            .args(["-nobrowse", "-readonly", "-mountpoint"])
+            .arg(&mount_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Failed to launch hdiutil attach: {e}"))?;
+        if !attach.status.success() {
+            let _ = std::fs::remove_dir_all(&mount_dir);
+            let _ = std::fs::remove_dir_all(&staged_dir);
+            let stderr = String::from_utf8_lossy(&attach.stderr).trim().to_owned();
+            return Err(format!("Failed to mount update DMG: {stderr}"));
+        }
+
+        let copy_res: Result<PathBuf, String> = (|| {
+            let preferred = mount_dir.join("Voxi.app");
+            let source_app = if preferred.is_dir() {
+                preferred
+            } else {
+                std::fs::read_dir(&mount_dir)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app") && p.is_dir())
+                    .ok_or_else(|| "Mounted DMG does not contain an .app bundle".to_owned())?
+            };
+            let staged_app = staged_dir.join("Voxi.app");
+            let ditto = Command::new("ditto")
+                .arg(&source_app)
+                .arg(&staged_app)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("Failed to run ditto: {e}"))?;
+            if !ditto.status.success() {
+                let stderr = String::from_utf8_lossy(&ditto.stderr).trim().to_owned();
+                return Err(format!("Failed to extract Voxi.app from DMG: {stderr}"));
+            }
+            Ok(staged_app)
+        })();
+
+        let _ = Command::new("hdiutil")
+            .arg("detach")
+            .arg(&mount_dir)
+            .arg("-force")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::fs::remove_dir_all(&mount_dir);
+
+        let staged_app = match copy_res {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&staged_dir);
+                return Err(err);
+            }
+        };
+
+        let _ = Command::new("xattr")
+            .arg("-cr")
+            .arg(&staged_app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let script = concat!(
+            "i=0; ",
+            "while kill -0 \"$1\" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; ",
+            "BACKUP=\"$2.voxi-backup\"; ",
+            "rm -rf \"$BACKUP\"; ",
+            "if mv \"$2\" \"$BACKUP\"; then ",
+            "  if mv \"$3\" \"$2\"; then ",
+            "    rm -rf \"$BACKUP\"; ",
+            "  else ",
+            "    mv \"$BACKUP\" \"$2\"; exit 1; ",
+            "  fi; ",
+            "else exit 1; fi; ",
+            "xattr -cr \"$2\" 2>/dev/null || true; ",
+            "open -n \"$2\"; ",
+            "rm -rf \"$4\" \"$5\""
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .arg("voxi-updater")
+            .arg(pid.to_string())
+            .arg(&target_app)
+            .arg(&staged_app)
+            .arg(staged_file)
+            .arg(&staged_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to spawn macOS updater helper: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let ext = staged_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+        let file_str = staged_file.display().to_string();
+        let exe_str = current_exe.display().to_string();
+        let install_step = match ext.as_str() {
+            "exe" => format!("\"{file_str}\" /S"),
+            "msi" => format!("msiexec /i \"{file_str}\" /passive"),
+            _ => return Err(format!("Unsupported Windows installer extension: .{ext}")),
+        };
+        let command =
+            format!("ping -n 3 127.0.0.1 >nul & {install_step} & start \"\" \"{exe_str}\"");
+        Command::new("cmd")
+            .args(["/C", &command])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let appimage = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Self-update on Linux is only supported from an AppImage".to_owned())?;
+        let mut perms = std::fs::metadata(staged_file)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(staged_file, perms).map_err(|e| e.to_string())?;
+
+        let pid = std::process::id();
+        let script = concat!(
+            "i=0; ",
+            "while kill -0 \"$1\" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; ",
+            "mv -f \"$2\" \"$3\" && exec \"$3\""
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .arg("voxi-updater")
+            .arg(pid.to_string())
+            .arg(staged_file)
+            .arg(&appimage)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to spawn Linux AppImage updater: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        let _ = staged_file;
+        Err("Self-update is not supported on this platform".to_owned())
     }
 }
 
@@ -545,5 +880,68 @@ mod tests {
         if let Some(name) = detected {
             assert!(!name.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn selects_platform_release_assets_and_validates_urls_and_hashes() {
+        assert!(is_allowed_release_url(
+            "https://github.com/perlyer/Voxi/releases/download/v0.3.0/Voxi_0.3.0_aarch64.dmg"
+        ));
+        assert!(is_allowed_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/file"
+        ));
+        assert!(!is_allowed_release_url("https://evil.example.com/Voxi.dmg"));
+        assert!(!is_allowed_release_url(
+            "http://github.com/perlyer/Voxi/releases"
+        ));
+
+        assert_eq!(
+            parse_sha256_text(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF  Voxi.dmg\n"
+            ),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned())
+        );
+        assert_eq!(parse_sha256_text("not-a-hash Voxi.dmg"), None);
+
+        let assets = vec![
+            GithubReleaseAsset {
+                name: "Voxi_0.3.0_aarch64.dmg".to_owned(),
+                browser_download_url:
+                    "https://github.com/perlyer/voxi/releases/download/v0.3.0/Voxi_0.3.0_aarch64.dmg"
+                        .to_owned(),
+                size: Some(25_000_000),
+            },
+            GithubReleaseAsset {
+                name: "Voxi_0.3.0_aarch64.dmg.sha256".to_owned(),
+                browser_download_url:
+                    "https://github.com/perlyer/voxi/releases/download/v0.3.0/Voxi_0.3.0_aarch64.dmg.sha256"
+                        .to_owned(),
+                size: Some(90),
+            },
+            GithubReleaseAsset {
+                name: "Voxi_0.3.0_x64-setup.exe".to_owned(),
+                browser_download_url:
+                    "https://github.com/perlyer/voxi/releases/download/v0.3.0/Voxi_0.3.0_x64-setup.exe"
+                        .to_owned(),
+                size: Some(30_000_000),
+            },
+            GithubReleaseAsset {
+                name: "Voxi_0.3.0_amd64.AppImage".to_owned(),
+                browser_download_url:
+                    "https://github.com/perlyer/voxi/releases/download/v0.3.0/Voxi_0.3.0_amd64.AppImage"
+                        .to_owned(),
+                size: Some(40_000_000),
+            },
+        ];
+
+        let mac = select_release_asset(&assets, "macos", "aarch64").unwrap();
+        assert_eq!(mac.1, "Voxi_0.3.0_aarch64.dmg");
+        assert!(mac.3.unwrap().ends_with(".dmg.sha256"));
+
+        let win = select_release_asset(&assets, "windows", "x86_64").unwrap();
+        assert_eq!(win.1, "Voxi_0.3.0_x64-setup.exe");
+
+        let lin = select_release_asset(&assets, "linux", "x86_64").unwrap();
+        assert_eq!(lin.1, "Voxi_0.3.0_amd64.AppImage");
     }
 }

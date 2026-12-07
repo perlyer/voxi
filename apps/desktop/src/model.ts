@@ -49,6 +49,7 @@ export interface AiSettings {
   model: string;
   api_key: string;
   auto_analyze: boolean;
+  auto_title?: boolean;
   analysis_preset?: AnalysisPreset;
   managed_gguf_path?: string | null;
   profiles?: Record<string, AiProviderProfile>;
@@ -61,6 +62,7 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   model: "qwen3:8b",
   api_key: "",
   auto_analyze: false,
+  auto_title: false,
   analysis_preset: "auto",
   managed_gguf_path: null,
   profiles: {},
@@ -88,6 +90,11 @@ export interface UpdateCheckResult {
   release_url: string;
   notes: string | null;
   error: string | null;
+  download_url?: string | null;
+  asset_name?: string | null;
+  asset_size?: number | null;
+  sha256_url?: string | null;
+  can_auto_install?: boolean;
 }
 
 export interface AnalysisKeyPoint {

@@ -18,6 +18,7 @@ import {
   type DesktopViewState,
   type RecordingSummary,
   type SidebarView,
+  type UpdateCheckResult,
 } from "../model";
 import { BrandMark } from "./BrandMark";
 import {
@@ -52,6 +53,7 @@ export interface LibrarySidebarProps {
   onNewRecording: () => void;
   onOpenSettings: (category?: SettingsCategory) => void;
   onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
+  availableUpdate?: UpdateCheckResult | null;
 }
 
 function boundedTitle(value: string): string {
@@ -75,6 +77,7 @@ export function LibrarySidebar({
   onNewRecording,
   onOpenSettings,
   onUpdateSettings,
+  availableUpdate = null,
 }: LibrarySidebarProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
@@ -648,6 +651,15 @@ export function LibrarySidebar({
         )}
 
       <div className="library-footer">
+        {availableUpdate?.update_available && availableUpdate.latest_version && (
+          <button
+            type="button"
+            className="library-update-btn"
+            onClick={() => onOpenSettings("system")}
+          >
+            <span>{s.updateBadge(availableUpdate.latest_version)}</span>
+          </button>
+        )}
         <button
           type="button"
           className="btn btn--primary btn--with-icon library-new-recording"
@@ -681,7 +693,9 @@ export function LibrarySidebar({
           </button>
           <button
             type="button"
-            className="btn btn--ghost btn--subtle btn--with-icon library-settings-icon-btn"
+            className={`btn btn--ghost btn--subtle btn--with-icon library-settings-icon-btn${
+              availableUpdate?.update_available ? " has-update" : ""
+            }`}
             aria-label={s.settings}
             title={s.settings}
             onClick={() => onOpenSettings("speech")}
