@@ -14,17 +14,23 @@ import { getStrings } from "../i18n";
 import {
   formatMmSs,
   formatRecordingDateTime,
+  screenshotImageUrl,
   type AnalysisPreset,
   type AnalysisV1,
+  type AnnotationsV1,
   type AudioTracksAvailability,
   type RelatedRecordingSummary,
   type ResultPathKind,
+  type ScreenshotEntry,
+  type ScreenshotStatus,
   type TranscriptTurn,
 } from "../model";
 import { AudioPlayer, type SeekRequest } from "./AudioPlayer";
 import { CopyPathMenu } from "./CopyPathMenu";
+import { ScreenshotAnnotator } from "./ScreenshotAnnotator";
 import { SelectMenu } from "./SelectMenu";
 import {
+  IconCamera,
   IconCheck,
   IconClose,
   IconExport,
@@ -38,6 +44,7 @@ export interface TranscriptViewProps {
   audioBaseUrl: string | null;
   turns: readonly TranscriptTurn[];
   analysis: AnalysisV1 | null;
+  screenshots?: readonly ScreenshotEntry[];
   audioTracks: AudioTracksAvailability;
   durationMs: number;
   relatedRecordings: readonly RelatedRecordingSummary[];
@@ -73,6 +80,17 @@ export interface TranscriptViewProps {
   onCopyPath: (kind: ResultPathKind) => void;
   onOpenFolder: () => void;
   onAskAboutCall?: () => void;
+  onSaveScreenshotAnnotations?: (
+    screenshotId: string,
+    annotations: AnnotationsV1,
+    caption: string | null,
+  ) => Promise<boolean> | Promise<void> | void;
+  onSetScreenshotStatus?: (
+    screenshotId: string,
+    status: ScreenshotStatus,
+  ) => void;
+  onCopyScreenshotImage?: (screenshotId: string) => void;
+  onDescribeScreenshotAi?: (screenshotId: string) => Promise<void>;
 }
 
 const ANALYSIS_PRESET_ORDER: readonly AnalysisPreset[] = [
@@ -197,6 +215,7 @@ export function TranscriptView({
   audioBaseUrl,
   turns,
   analysis,
+  screenshots = [],
   audioTracks,
   durationMs,
   relatedRecordings,
@@ -232,6 +251,10 @@ export function TranscriptView({
   onCopyPath,
   onOpenFolder,
   onAskAboutCall,
+  onSaveScreenshotAnnotations,
+  onSetScreenshotStatus,
+  onCopyScreenshotImage,
+  onDescribeScreenshotAi,
 }: TranscriptViewProps) {
   const s = getStrings(uiLanguage).transcript;
   const gStrings = getStrings(uiLanguage).graph;
@@ -239,9 +262,12 @@ export function TranscriptView({
   const [query, setQuery] = useState("");
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [activeTab, setActiveTab] = useState<"transcript" | "analysis">(
+  const [activeTab, setActiveTab] = useState<"transcript" | "analysis" | "visuals">(
     "transcript",
   );
+  const [activeScreenshotId, setActiveScreenshotId] = useState<string | null>(null);
+  const [showInlineScreenshots, setShowInlineScreenshots] = useState(true);
+  const [filmstripExpanded, setFilmstripExpanded] = useState(false);
   const [pendingJumpTs, setPendingJumpTs] = useState<number | null>(
     () => initialSeek?.ms ?? null,
   );
@@ -479,7 +505,61 @@ export function TranscriptView({
     });
   }, [activePlayingOrigIdx, followPlayback, activeTab]);
 
-  const showTabs = turns.length > 0 || analysis !== null || analyzing;
+  const promotedScreenshots = useMemo(
+    () =>
+      screenshots.filter(
+        (shot) => shot.status === "promoted" || shot.pinned,
+      ),
+    [screenshots],
+  );
+  const filmstripScreenshots = useMemo(
+    () =>
+      screenshots.filter(
+        (shot) => shot.status === "filmstrip" && !shot.pinned,
+      ),
+    [screenshots],
+  );
+  const activeScreenshot = useMemo(
+    () =>
+      activeScreenshotId
+        ? (screenshots.find((shot) => shot.id === activeScreenshotId) ?? null)
+        : null,
+    [screenshots, activeScreenshotId],
+  );
+  const screenshotsByTurn = useMemo(() => {
+    const map = new Map<number, ScreenshotEntry[]>();
+    if (!showInlineScreenshots || promotedScreenshots.length === 0 || turns.length === 0) {
+      return map;
+    }
+    for (const shot of promotedScreenshots) {
+      let targetIdx =
+        shot.linked_turn_index !== null &&
+        shot.linked_turn_index !== undefined &&
+        shot.linked_turn_index < turns.length
+          ? shot.linked_turn_index
+          : -1;
+      if (targetIdx < 0) {
+        targetIdx = turns.findIndex(
+          (t) =>
+            shot.end_timestamp_ms >= Math.max(0, t.start_ms - 1500) &&
+            shot.timestamp_ms <= t.end_ms + 2000,
+        );
+      }
+      if (targetIdx >= 0) {
+        const list = map.get(targetIdx) ?? [];
+        list.push(shot);
+        map.set(targetIdx, list);
+      }
+    }
+    return map;
+  }, [showInlineScreenshots, promotedScreenshots, turns]);
+
+  const showTabs =
+    turns.length > 0 ||
+    analysis !== null ||
+    analyzing ||
+    promotedScreenshots.length > 0 ||
+    filmstripScreenshots.length > 0;
 
   const entityKindLabel = (kind: string): string => {
     if (
@@ -610,9 +690,14 @@ export function TranscriptView({
           audioTracks={audioTracks}
           durationMs={durationMs}
           turns={turns}
+          screenshots={screenshots}
           seekRequest={seekRequest}
           uiLanguage={uiLanguage}
           onTimeChange={handlePlayerTimeChange}
+          onSelectScreenshot={(shot) => {
+            triggerAudioSeek(shot.timestamp_ms, false);
+            setActiveScreenshotId(shot.id);
+          }}
         />
       )}
 
@@ -645,8 +730,35 @@ export function TranscriptView({
                 )}
               </span>
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "visuals"}
+              className={`transcript-tab${activeTab === "visuals" ? " is-active" : ""}`}
+              onClick={() => setActiveTab("visuals")}
+            >
+              <span className="transcript-tab__inner">
+                <IconCamera />
+                <span>
+                  {s.tabVisuals} ({promotedScreenshots.length})
+                </span>
+              </span>
+            </button>
           </div>
           <div className="transcript-tabs-actions">
+            {promotedScreenshots.length > 0 && activeTab === "transcript" && (
+              <button
+                type="button"
+                aria-pressed={showInlineScreenshots}
+                className={`pill-btn pill-btn--sm transcript-follow-btn${
+                  showInlineScreenshots ? " is-active" : ""
+                }`}
+                onClick={() => setShowInlineScreenshots((prev) => !prev)}
+              >
+                <IconCamera />
+                <span>{s.visualsInlineToggle}</span>
+              </button>
+            )}
             {hasAudio && turns.length > 0 && activeTab === "transcript" && (
               <button
                 type="button"
@@ -1149,6 +1261,158 @@ export function TranscriptView({
               )}
             </div>
           )
+        ) : activeTab === "visuals" ? (
+          <div className="visuals-panel">
+            {promotedScreenshots.length === 0 ? (
+              <div className="transcript-empty">
+                <p>{s.visualsEmpty}</p>
+                <p className="settings-note">{s.visualsEmptyHint}</p>
+              </div>
+            ) : (
+              <div className="visuals-grid">
+                {promotedScreenshots.map((shot) => {
+                  const url = conversationId
+                    ? screenshotImageUrl(audioBaseUrl, conversationId, shot.relative_path)
+                    : undefined;
+                  return (
+                    <article key={shot.id} className="visual-card">
+                      <button
+                        type="button"
+                        className="visual-card__thumb"
+                        onClick={() => setActiveScreenshotId(shot.id)}
+                      >
+                        {url && (
+                          <img
+                            src={url}
+                            alt={shot.caption || shot.window_title || "Screenshot"}
+                          />
+                        )}
+                        <span className="visual-card__ts">
+                          {formatMmSs(shot.timestamp_ms)}
+                        </span>
+                      </button>
+                      <div className="visual-card__body">
+                        <div className="visual-card__tags">
+                          <span className="visual-card__tag">
+                            {shot.trigger === "manual"
+                              ? s.visualsManual
+                              : shot.pinned
+                                ? s.visualsPinned
+                                : s.visualsAuto}
+                          </span>
+                          {shot.annotations.items.length > 0 && (
+                            <span className="visual-card__tag is-accent">
+                              {s.visualsAnnotationsCount(shot.annotations.items.length)}
+                            </span>
+                          )}
+                        </div>
+                        {(shot.app_name || shot.window_title) && (
+                          <p className="visual-card__window">
+                            {[shot.app_name, shot.window_title]
+                              .filter(Boolean)
+                              .join(" — ")}
+                          </p>
+                        )}
+                        {shot.caption && (
+                          <p className="visual-card__caption">{shot.caption}</p>
+                        )}
+                        <div className="visual-card__actions">
+                          {hasAudio && (
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--compact"
+                              onClick={() => triggerAudioSeek(shot.timestamp_ms, true)}
+                            >
+                              <span>{formatMmSs(shot.timestamp_ms)}</span>
+                            </button>
+                          )}
+                          {onSetScreenshotStatus && (
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--compact"
+                              onClick={() =>
+                                onSetScreenshotStatus(shot.id, "filmstrip")
+                              }
+                            >
+                              <span>{s.visualsDismiss}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+
+            {filmstripScreenshots.length > 0 && (
+              <section className="filmstrip-section">
+                <button
+                  type="button"
+                  className="filmstrip-toggle"
+                  aria-expanded={filmstripExpanded}
+                  onClick={() => setFilmstripExpanded((v) => !v)}
+                >
+                  <span>{s.filmstripTitle(filmstripScreenshots.length)}</span>
+                  <span>{filmstripExpanded ? "▾" : "▸"}</span>
+                </button>
+                {filmstripExpanded && (
+                  <div className="filmstrip-strip">
+                    {filmstripScreenshots.map((shot) => {
+                      const url = conversationId
+                        ? screenshotImageUrl(
+                            audioBaseUrl,
+                            conversationId,
+                            shot.relative_path,
+                          )
+                        : undefined;
+                      return (
+                        <div key={shot.id} className="filmstrip-card">
+                          <button
+                            type="button"
+                            className="filmstrip-card__thumb"
+                            onClick={() => setActiveScreenshotId(shot.id)}
+                          >
+                            {url && (
+                              <img
+                                src={url}
+                                alt={shot.window_title || "Filmstrip frame"}
+                              />
+                            )}
+                            <span>{formatMmSs(shot.timestamp_ms)}</span>
+                          </button>
+                          <div className="filmstrip-card__actions">
+                            {onSetScreenshotStatus && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn--primary btn--compact"
+                                  onClick={() =>
+                                    onSetScreenshotStatus(shot.id, "promoted")
+                                  }
+                                >
+                                  <span>{s.visualsPromote}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn--ghost btn--compact"
+                                  onClick={() =>
+                                    onSetScreenshotStatus(shot.id, "dismissed")
+                                  }
+                                >
+                                  <span>{s.visualsDismiss}</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
         ) : turns.length === 0 ? (
           <div className="transcript-empty">
             <p>
@@ -1312,6 +1576,47 @@ export function TranscriptView({
                     <p className="turn-text">
                       {renderHighlightedText(turn.text, normalizedQuery)}
                     </p>
+                    {(() => {
+                      const turnShots = screenshotsByTurn.get(origIndex);
+                      if (!turnShots || turnShots.length === 0 || !conversationId) {
+                        return null;
+                      }
+                      return (
+                        <div className="turn-screenshots">
+                          {turnShots.map((shot) => {
+                            const url = screenshotImageUrl(
+                              audioBaseUrl,
+                              conversationId,
+                              shot.relative_path,
+                            );
+                            if (!url) return null;
+                            return (
+                              <button
+                                key={shot.id}
+                                type="button"
+                                className="turn-shot-card"
+                                onClick={() => setActiveScreenshotId(shot.id)}
+                              >
+                                <img src={url} alt={shot.caption || shot.window_title || ""} />
+                                <div className="turn-shot-card__meta">
+                                  <span>{formatMmSs(shot.timestamp_ms)}</span>
+                                  {shot.annotations.items.length > 0 && (
+                                    <span className="turn-shot-card__badge">
+                                      {s.visualsAnnotationsCount(shot.annotations.items.length)}
+                                    </span>
+                                  )}
+                                  {(shot.caption || shot.window_title) && (
+                                    <span className="turn-shot-card__title">
+                                      {shot.caption || shot.window_title}
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </li>
                 );
               })}
@@ -1358,6 +1663,30 @@ export function TranscriptView({
           </>
         )}
       </div>
+
+      {activeScreenshot && conversationId && (
+        <ScreenshotAnnotator
+          conversationId={conversationId}
+          screenshot={activeScreenshot}
+          audioBaseUrl={audioBaseUrl}
+          uiLanguage={uiLanguage}
+          aiEnabled={aiConfigured}
+          onSave={async (annotations, caption) => {
+            await onSaveScreenshotAnnotations?.(
+              activeScreenshot.id,
+              annotations,
+              caption,
+            );
+          }}
+          onClose={() => setActiveScreenshotId(null)}
+          onJumpToAudio={
+            hasAudio ? (ms) => triggerAudioSeek(ms, true) : undefined
+          }
+          onCopyImage={onCopyScreenshotImage}
+          onSetStatus={onSetScreenshotStatus}
+          onDescribeAi={onDescribeScreenshotAi}
+        />
+      )}
     </section>
   );
 }

@@ -7,6 +7,7 @@ members = [
     "crates/capture-linux",
     "crates/storage",
     "crates/recorder",
+    "crates/screen-capture",
     "crates/whisper",
     "apps/desktop/src-tauri",
 ]
@@ -23,6 +24,7 @@ arboard = "3.4"
 bzip2-rs = "0.1"
 claxon = "0.4"
 flacenc = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 libc = "0.2"
 md5 = { package = "md-5", version = "0.10" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json", "blocking"] }

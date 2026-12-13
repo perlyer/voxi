@@ -43,6 +43,15 @@ const mocks = vi.hoisted(() => ({
   installUpdate: vi.fn(),
   openExternalUrl: vi.fn(),
   subscribeState: vi.fn(),
+  captureScreenshotNow: vi.fn(),
+  toggleScreenCapturePause: vi.fn(),
+  updateScreenshotAnnotations: vi.fn(),
+  setScreenshotStatus: vi.fn(),
+  copyScreenshotImage: vi.fn(),
+  openQuickAnnotateHud: vi.fn(),
+  getLiveScreenshotContext: vi.fn(),
+  saveLiveScreenshotAnnotations: vi.fn(),
+  analyzeScreenshotVisual: vi.fn(),
 }));
 
 vi.mock("./api", () => mocks);
@@ -2600,5 +2609,116 @@ describe("App", () => {
         name: "Перезапуск Voxi для завершения обновления…",
       }),
     ).toBeInTheDocument();
+  });
+
+  it("configures screen capture settings and opens screenshot annotator + filmstrip", async () => {
+    const baseView = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c-screen",
+      recording_title: "Screen Sync",
+      recordings: [
+        {
+          conversation_id: "c-screen",
+          title: "Screen Sync",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 60_000,
+          status: "ready",
+          storage_bytes: 1024,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      turns: [
+        {
+          start_ms: 4_000,
+          end_ms: 9_000,
+          speaker: "Я",
+          track: "microphone",
+          text: "Смотри сюда на график",
+        },
+      ],
+      audio_base_url: "http://127.0.0.1:41234/tok",
+      screenshots: [
+        {
+          id: "s_4000",
+          timestamp_ms: 4_000,
+          end_timestamp_ms: 10_000,
+          intervals: [{ start_ms: 4_000, end_ms: 10_000 }],
+          relative_path: "screenshots/s_4000.jpg",
+          width: 1920,
+          height: 1080,
+          app_name: "Figma",
+          window_title: "Roadmap Deck",
+          trigger: "auto",
+          status: "promoted",
+          score_bps: 9000,
+          pinned: false,
+          caption: "Q4 chart",
+          ocr_text: null,
+          linked_turn_index: 0,
+          annotations: { schema_version: 1, items: [] },
+        },
+        {
+          id: "s_20000",
+          timestamp_ms: 20_000,
+          end_timestamp_ms: 22_000,
+          intervals: [{ start_ms: 20_000, end_ms: 22_000 }],
+          relative_path: "filmstrip/s_20000.jpg",
+          filmstrip_path: "filmstrip/s_20000.jpg",
+          width: 960,
+          height: 540,
+          app_name: "Finder",
+          window_title: "Desktop",
+          trigger: "auto",
+          status: "filmstrip",
+          score_bps: 2000,
+          pinned: false,
+          caption: null,
+          ocr_text: null,
+          linked_turn_index: null,
+          annotations: { schema_version: 1, items: [] },
+        },
+      ],
+    });
+    mocks.getState.mockResolvedValue(baseView);
+    mocks.updateSettings.mockResolvedValue(baseView);
+    mocks.updateScreenshotAnnotations.mockResolvedValue(baseView);
+
+    render(<App />);
+
+    // Open Visuals tab and expand Filmstrip
+    fireEvent.click(await screen.findByRole("tab", { name: /Экран \(1\)/i }));
+    expect(screen.getByText("Q4 chart")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Лента экрана \(1\)/i }));
+    expect(screen.getByRole("button", { name: "Закрепить" })).toBeInTheDocument();
+
+    // Open ScreenshotAnnotator and save caption
+    fireEvent.click(screen.getByRole("button", { name: /00:04/i }).closest("article")!.querySelector(".visual-card__thumb")!);
+    const captionInput = await screen.findByPlaceholderText("Подпись или заметка к кадру…");
+    fireEvent.change(captionInput, { target: { value: "Updated slide note" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => {
+      expect(mocks.updateScreenshotAnnotations).toHaveBeenCalledWith(
+        "c-screen",
+        "s_4000",
+        { schema_version: 1, items: [] },
+        "Updated slide note",
+      );
+    });
+
+    // Open Screen settings category and switch mode to Auto
+    fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Экран и заметки" }));
+    fireEvent.click(screen.getByRole("button", { name: "Авто (умные ключевые кадры)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalled();
+    });
+    const savedArg = mocks.updateSettings.mock.calls[0][0];
+    expect(savedArg.screen_capture.mode).toBe("auto");
   });
 });

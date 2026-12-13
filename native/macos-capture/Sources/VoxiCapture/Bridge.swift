@@ -22,3 +22,51 @@ public func voxi_capture_destroy(_ handle: UnsafeMutableRawPointer?) {
     guard let handle else { return }
     Unmanaged<CaptureSession>.fromOpaque(handle).release()
 }
+
+@_cdecl("voxi_screen_capture_frame")
+public func voxi_screen_capture_frame(
+    _ scopeActiveWindow: Int32,
+    _ maxDimension: UInt32,
+    _ excludedApps: UnsafePointer<CChar>?,
+    _ outRgba: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ outLen: UnsafeMutablePointer<Int>?,
+    _ outWidth: UnsafeMutablePointer<UInt32>?,
+    _ outHeight: UnsafeMutablePointer<UInt32>?,
+    _ outAppName: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ outWindowTitle: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    voxiScreenCaptureFrameImpl(
+        scopeActiveWindow: scopeActiveWindow != 0,
+        maxDimension: maxDimension,
+        excludedAppsRaw: excludedApps,
+        outRgba: outRgba,
+        outLen: outLen,
+        outWidth: outWidth,
+        outHeight: outHeight,
+        outAppName: outAppName,
+        outWindowTitle: outWindowTitle
+    )
+}
+
+@_cdecl("voxi_screen_free_frame")
+public func voxi_screen_free_frame(
+    _ rgba: UnsafeMutablePointer<UInt8>?,
+    _ appName: UnsafeMutablePointer<CChar>?,
+    _ windowTitle: UnsafeMutablePointer<CChar>?
+) {
+    voxiScreenFreeFrameImpl(rgba: rgba, appName: appName, windowTitle: windowTitle)
+}
+
+@_cdecl("voxi_screen_ocr_image")
+public func voxi_screen_ocr_image(
+    _ imageBytes: UnsafePointer<UInt8>?,
+    _ imageLen: Int,
+    _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    voxiScreenOcrImageImpl(imageBytes: imageBytes, imageLen: imageLen, outText: outText)
+}
+
+@_cdecl("voxi_screen_free_text")
+public func voxi_screen_free_text(_ text: UnsafeMutablePointer<CChar>?) {
+    voxiScreenFreeTextImpl(text: text)
+}

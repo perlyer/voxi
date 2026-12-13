@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_AI_SETTINGS,
+  DEFAULT_SCREEN_CAPTURE_SETTINGS,
   engineBadgeLabel,
   formatMmSs,
   formatStorageSize,
   parseDesktopViewState,
+  screenshotImageUrl,
   type DesktopViewState,
 } from "./model";
 
@@ -117,5 +119,27 @@ describe("model helpers", () => {
     const parsed = parseDesktopViewState(sampleState());
     expect(parsed).not.toBeNull();
     expect(parsed?.settings.asr_engine).toBe("whisper");
+    expect(parsed?.settings.screen_capture?.mode).toBe(
+      DEFAULT_SCREEN_CAPTURE_SETTINGS.mode,
+    );
+    expect(parsed?.screenshots).toEqual([]);
+  });
+
+  it("builds safe screenshot URLs and strips traversal segments", () => {
+    expect(
+      screenshotImageUrl(
+        "http://127.0.0.1:9000/tok/",
+        "conv-1",
+        "screenshots/s_1000.jpg",
+      ),
+    ).toBe("http://127.0.0.1:9000/tok/conv-1/screenshots/s_1000.jpg");
+    expect(
+      screenshotImageUrl(
+        "http://127.0.0.1:9000/tok",
+        "conv-1",
+        "../secret/s_1000.jpg",
+      ),
+    ).toBe("http://127.0.0.1:9000/tok/conv-1/secret/s_1000.jpg");
+    expect(screenshotImageUrl(null, "conv-1", "screenshots/s_1000.jpg")).toBeUndefined();
   });
 });

@@ -49,6 +49,160 @@ extern "C" {
     fn voxi_capture_start(session: *mut NativeSession) -> i32;
     fn voxi_capture_stop(session: *mut NativeSession) -> i32;
     fn voxi_capture_destroy(session: *mut NativeSession);
+    fn voxi_screen_capture_frame(
+        scope_active_window: i32,
+        max_dimension: u32,
+        excluded_apps: *const std::ffi::c_char,
+        out_rgba: *mut *mut u8,
+        out_len: *mut usize,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_app_name: *mut *mut std::ffi::c_char,
+        out_window_title: *mut *mut std::ffi::c_char,
+    ) -> i32;
+    fn voxi_screen_free_frame(
+        rgba: *mut u8,
+        app_name: *mut std::ffi::c_char,
+        window_title: *mut std::ffi::c_char,
+    );
+    fn voxi_screen_ocr_image(
+        image_bytes: *const u8,
+        image_len: usize,
+        out_text: *mut *mut std::ffi::c_char,
+    ) -> i32;
+    fn voxi_screen_free_text(text: *mut std::ffi::c_char);
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedRgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub app_name: Option<String>,
+    pub window_title: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NativeScreenError {
+    ExcludedApp,
+    PermissionDenied,
+    Unavailable(String),
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn capture_screen_frame(
+    scope_active_window: bool,
+    max_dimension: u32,
+    excluded_apps: &[String],
+) -> Result<CapturedRgbaFrame, NativeScreenError> {
+    use std::ffi::{CStr, CString};
+
+    let joined = excluded_apps.join("\n");
+    let c_excluded = CString::new(joined)
+        .map_err(|e| NativeScreenError::Unavailable(format!("invalid exclusion pattern: {e}")))?;
+
+    let mut rgba_ptr: *mut u8 = std::ptr::null_mut();
+    let mut len: usize = 0;
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut app_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut title_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+
+    let rc = unsafe {
+        voxi_screen_capture_frame(
+            i32::from(scope_active_window),
+            max_dimension,
+            c_excluded.as_ptr(),
+            &mut rgba_ptr,
+            &mut len,
+            &mut width,
+            &mut height,
+            &mut app_ptr,
+            &mut title_ptr,
+        )
+    };
+
+    let app_name = if app_ptr.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(app_ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    let window_title = if title_ptr.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(title_ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+
+    if rc == 0 && !rgba_ptr.is_null() && len > 0 {
+        let rgba = unsafe { std::slice::from_raw_parts(rgba_ptr, len) }.to_vec();
+        unsafe { voxi_screen_free_frame(rgba_ptr, app_ptr, title_ptr) };
+        Ok(CapturedRgbaFrame {
+            width,
+            height,
+            rgba,
+            app_name,
+            window_title,
+        })
+    } else {
+        unsafe { voxi_screen_free_frame(rgba_ptr, app_ptr, title_ptr) };
+        match rc {
+            2 => Err(NativeScreenError::ExcludedApp),
+            -2 => Err(NativeScreenError::PermissionDenied),
+            _ => Err(NativeScreenError::Unavailable(format!(
+                "ScreenCaptureKit screenshot failed (code {rc})"
+            ))),
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub fn capture_screen_frame(
+    _scope_active_window: bool,
+    _max_dimension: u32,
+    _excluded_apps: &[String],
+) -> Result<CapturedRgbaFrame, NativeScreenError> {
+    Err(NativeScreenError::Unavailable(
+        "macOS ScreenCaptureKit screen capture is only available on Apple Silicon macOS".to_owned(),
+    ))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn recognize_text_jpeg(image_bytes: &[u8]) -> Result<String, String> {
+    use std::ffi::CStr;
+
+    if image_bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc =
+        unsafe { voxi_screen_ocr_image(image_bytes.as_ptr(), image_bytes.len(), &mut out_ptr) };
+    let text = if out_ptr.is_null() {
+        String::new()
+    } else {
+        let s = unsafe { CStr::from_ptr(out_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { voxi_screen_free_text(out_ptr) };
+        s
+    };
+    if rc == 0 {
+        Ok(text)
+    } else {
+        Err(format!("Apple Vision OCR failed with status {rc}"))
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub fn recognize_text_jpeg(_image_bytes: &[u8]) -> Result<String, String> {
+    Err("Apple Vision OCR is only available on Apple Silicon macOS".to_owned())
 }
 
 #[doc(hidden)]

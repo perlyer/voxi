@@ -169,6 +169,7 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
     recordings: DEMO_RECORDINGS,
     selected_conversation_id: DEMO_RECORDINGS[0].conversation_id,
     recording_title: DEMO_RECORDINGS[0].title,
+    screenshots: [],
     audio_base_url: null,
     audio_tracks: {
       microphone: true,

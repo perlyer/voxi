@@ -21,15 +21,27 @@ use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, RunEvent, Size, WebviewWindow,
     WindowEvent, Wry,
 };
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use voxi_screen_capture::ScreenCaptureMode;
 
 use crate::state::{AppBackend, DesktopStage, DesktopViewState, TauriEmitter};
 
 const RECORDING_SHORTCUT: &str = "CmdOrCtrl+Shift+0";
+const SCREENSHOT_SHORTCUT: &str = "CmdOrCtrl+Shift+9";
+const ANNOTATE_SHORTCUT: &str = "CmdOrCtrl+Shift+8";
+const SCREEN_PAUSE_SHORTCUT: &str = "CmdOrCtrl+Shift+7";
 #[cfg(target_os = "macos")]
 const SHORTCUT_HINT: &str = "⌘⇧0";
 #[cfg(not(target_os = "macos"))]
 const SHORTCUT_HINT: &str = "Ctrl+Shift+0";
+#[cfg(target_os = "macos")]
+const SNAP_HINT: &str = "⌘⇧9";
+#[cfg(not(target_os = "macos"))]
+const SNAP_HINT: &str = "Ctrl+Shift+9";
+#[cfg(target_os = "macos")]
+const PAUSE_SCREEN_HINT: &str = "⌘⇧7";
+#[cfg(not(target_os = "macos"))]
+const PAUSE_SCREEN_HINT: &str = "Ctrl+Shift+7";
 const TRAY_ID: &str = "voxi-tray";
 const TRAY_IDLE_BYTES: &[u8] = include_bytes!("../icons/tray-idle.png");
 const TRAY_RECORDING_BYTES: &[u8] = include_bytes!("../icons/tray-recording.png");
@@ -40,10 +52,14 @@ struct TrayRenderKey {
     lang: String,
     elapsed_secs: u64,
     processing_pct: u8,
+    screen_active: bool,
+    screen_paused: bool,
 }
 
 pub struct TrayController {
     toggle_item: MenuItem<Wry>,
+    snap_item: MenuItem<Wry>,
+    pause_screen_item: MenuItem<Wry>,
     show_item: MenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     idle_icon: Option<Image<'static>>,
@@ -174,11 +190,19 @@ pub fn sync_tray_and_window(app: &AppHandle, view: &DesktopViewState) {
         .map(|r| r.elapsed_ms / 1000)
         .unwrap_or(0);
     let processing_pct = view.processing.as_ref().map(|p| p.percent).unwrap_or(0);
+    let screen_status = view
+        .recording
+        .as_ref()
+        .and_then(|r| r.screen_capture.as_ref());
+    let screen_active = view.stage == DesktopStage::Recording && screen_status.is_some();
+    let screen_paused = screen_status.is_some_and(|s| s.paused);
     let key = TrayRenderKey {
         stage: view.stage,
         lang: view.settings.ui_language.clone(),
         elapsed_secs,
         processing_pct,
+        screen_active,
+        screen_paused,
     };
 
     {
@@ -254,6 +278,24 @@ pub fn sync_tray_and_window(app: &AppHandle, view: &DesktopViewState) {
 
     let _ = ctrl.toggle_item.set_text(&toggle_text);
     let _ = ctrl.toggle_item.set_enabled(toggle_enabled);
+    let _ = ctrl.snap_item.set_text(if is_en {
+        format!("Take Screenshot ({SNAP_HINT})")
+    } else {
+        format!("Сделать скриншот ({SNAP_HINT})")
+    });
+    let _ = ctrl.snap_item.set_enabled(screen_active);
+    let _ = ctrl.pause_screen_item.set_text(if screen_paused {
+        if is_en {
+            format!("Resume Screen Capture ({PAUSE_SCREEN_HINT})")
+        } else {
+            format!("Возобновить экран ({PAUSE_SCREEN_HINT})")
+        }
+    } else if is_en {
+        format!("Pause Screen Capture ({PAUSE_SCREEN_HINT})")
+    } else {
+        format!("Пауза экрана ({PAUSE_SCREEN_HINT})")
+    });
+    let _ = ctrl.pause_screen_item.set_enabled(screen_active);
     let _ = ctrl.show_item.set_text(if is_en {
         "Open Voxi"
     } else {
@@ -297,6 +339,62 @@ fn toggle_recording_async(handle: AppHandle) {
     });
 }
 
+fn capture_screenshot_async(handle: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Some(backend) = handle.try_state::<Arc<AppBackend>>() {
+            let backend = Arc::clone(backend.inner());
+            let _ = tokio::task::spawn_blocking(move || backend.capture_screenshot_now()).await;
+        }
+    });
+}
+
+fn toggle_screen_pause_async(handle: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Some(backend) = handle.try_state::<Arc<AppBackend>>() {
+            let backend = Arc::clone(backend.inner());
+            let _ =
+                tokio::task::spawn_blocking(move || backend.toggle_screen_capture_pause()).await;
+        }
+    });
+}
+
+pub fn spawn_quick_annotate_window(
+    app: &AppHandle,
+    conv_id: &str,
+    shot_id: &str,
+) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("quick-annotate") {
+        let _ = existing.destroy();
+    }
+    let url = format!("index.html?quickAnnotate=1&conv={conv_id}&shot={shot_id}");
+    let win =
+        tauri::WebviewWindowBuilder::new(app, "quick-annotate", tauri::WebviewUrl::App(url.into()))
+            .title("Voxi — Quick Annotate")
+            .inner_size(960.0, 640.0)
+            .min_inner_size(640.0, 440.0)
+            .center()
+            .decorations(false)
+            .always_on_top(true)
+            .focused(true)
+            .build()
+            .map_err(|e| format!("Failed to open quick-annotate HUD: {e}"))?;
+    let _ = win.set_focus();
+    Ok(())
+}
+
+fn open_quick_annotate_async(handle: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Some(backend) = handle.try_state::<Arc<AppBackend>>() {
+            let backend = Arc::clone(backend.inner());
+            if let Ok(Ok((conv_id, entry))) =
+                tokio::task::spawn_blocking(move || backend.capture_screenshot_now()).await
+            {
+                let _ = spawn_quick_annotate_window(&handle, &conv_id, &entry.id);
+            }
+        }
+    });
+}
+
 fn quit_gracefully(app: &AppHandle) {
     save_window_bounds(app, true);
     if let Some(backend) = app.try_state::<Arc<AppBackend>>() {
@@ -325,11 +423,16 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-pub fn sync_global_shortcut(app: &AppHandle, enabled: bool) {
+pub fn sync_global_shortcut(app: &AppHandle, enabled: bool, screen_enabled: bool) {
     let manager = app.global_shortcut();
     let _ = manager.unregister_all();
     if enabled {
         let _ = manager.register(RECORDING_SHORTCUT);
+        if screen_enabled {
+            let _ = manager.register(SCREENSHOT_SHORTCUT);
+            let _ = manager.register(ANNOTATE_SHORTCUT);
+            let _ = manager.register(SCREEN_PAUSE_SHORTCUT);
+        }
     }
 }
 
@@ -337,9 +440,32 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        toggle_recording_async(app.clone());
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if let Ok(rec) = RECORDING_SHORTCUT.parse::<Shortcut>() {
+                        if *shortcut == rec {
+                            toggle_recording_async(app.clone());
+                            return;
+                        }
+                    }
+                    if let Ok(snap) = SCREENSHOT_SHORTCUT.parse::<Shortcut>() {
+                        if *shortcut == snap {
+                            capture_screenshot_async(app.clone());
+                            return;
+                        }
+                    }
+                    if let Ok(ann) = ANNOTATE_SHORTCUT.parse::<Shortcut>() {
+                        if *shortcut == ann {
+                            open_quick_annotate_async(app.clone());
+                            return;
+                        }
+                    }
+                    if let Ok(pause) = SCREEN_PAUSE_SHORTCUT.parse::<Shortcut>() {
+                        if *shortcut == pause {
+                            toggle_screen_pause_async(app.clone());
+                        }
                     }
                 })
                 .build(),
@@ -351,6 +477,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let backend = AppBackend::open(data_root, emitter).map_err(std::io::Error::other)?;
             let initial_view = backend.snapshot();
             let shortcut_enabled = initial_view.settings.global_shortcut_enabled;
+            let screen_enabled =
+                initial_view.settings.screen_capture.mode != ScreenCaptureMode::Off;
             let is_en = initial_view.settings.ui_language.eq_ignore_ascii_case("en");
             app.manage(backend);
             app.manage(WindowStateStore {
@@ -373,6 +501,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 true,
                 None::<&str>,
             )?;
+            let snap_item = MenuItem::with_id(
+                app,
+                "snap_screen",
+                if is_en {
+                    format!("Take Screenshot ({SNAP_HINT})")
+                } else {
+                    format!("Сделать скриншот ({SNAP_HINT})")
+                },
+                false,
+                None::<&str>,
+            )?;
+            let pause_screen_item = MenuItem::with_id(
+                app,
+                "pause_screen",
+                if is_en {
+                    format!("Pause Screen Capture ({PAUSE_SCREEN_HINT})")
+                } else {
+                    format!("Пауза экрана ({PAUSE_SCREEN_HINT})")
+                },
+                false,
+                None::<&str>,
+            )?;
             let show_item = MenuItem::with_id(
                 app,
                 "show",
@@ -391,7 +541,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 true,
                 None::<&str>,
             )?;
-            let menu = Menu::with_items(app, &[&toggle_item, &show_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &toggle_item,
+                    &snap_item,
+                    &pause_screen_item,
+                    &show_item,
+                    &quit_item,
+                ],
+            )?;
 
             let idle_icon = Image::from_bytes(TRAY_IDLE_BYTES)
                 .or_else(|_| Image::from_bytes(include_bytes!("../icons/32x32.png")))
@@ -419,6 +578,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "toggle_rec" => toggle_recording_async(app.clone()),
+                        "snap_screen" => capture_screenshot_async(app.clone()),
+                        "pause_screen" => toggle_screen_pause_async(app.clone()),
                         "show" => show_main_window(app),
                         "quit" => quit_gracefully(app),
                         _ => {}
@@ -428,6 +589,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             app.manage(TrayController {
                 toggle_item,
+                snap_item,
+                pause_screen_item,
                 show_item,
                 quit_item,
                 idle_icon,
@@ -436,7 +599,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
             sync_tray_and_window(app.handle(), &initial_view);
 
-            sync_global_shortcut(app.handle(), shortcut_enabled);
+            sync_global_shortcut(app.handle(), shortcut_enabled, screen_enabled);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -495,6 +658,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::check_updates,
             commands::install_update,
             commands::open_external_url,
+            commands::capture_screenshot_now,
+            commands::toggle_screen_capture_pause,
+            commands::update_screenshot_annotations,
+            commands::set_screenshot_status,
+            commands::copy_screenshot_image,
+            commands::open_quick_annotate_hud,
+            commands::get_live_screenshot_context,
+            commands::save_live_screenshot_annotations,
+            commands::analyze_screenshot_visual,
         ])
         .build(tauri::generate_context!())?;
 
@@ -532,7 +704,14 @@ mod tests {
 
     #[test]
     fn recording_shortcut_parses_cleanly() {
-        let parsed: Result<tauri_plugin_global_shortcut::Shortcut, _> = RECORDING_SHORTCUT.parse();
-        assert!(parsed.is_ok(), "invalid shortcut: {parsed:?}");
+        for raw in [
+            RECORDING_SHORTCUT,
+            SCREENSHOT_SHORTCUT,
+            ANNOTATE_SHORTCUT,
+            SCREEN_PAUSE_SHORTCUT,
+        ] {
+            let parsed: Result<tauri_plugin_global_shortcut::Shortcut, _> = raw.parse();
+            assert!(parsed.is_ok(), "invalid shortcut {raw}: {parsed:?}");
+        }
     }
 }

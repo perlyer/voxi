@@ -5,10 +5,12 @@ import { getStrings, localizeBackendError } from "../i18n";
 import {
   parseDesktopViewState,
   type AnalysisPreset,
+  type AnnotationsV1,
   type AppSettings,
   type DesktopViewState,
   type ModelId,
   type ResultPathKind,
+  type ScreenshotStatus,
   type WindowsEngineKind,
 } from "../model";
 
@@ -31,6 +33,7 @@ export type PendingAction =
   | "download"
   | "preflight"
   | "diagnostics"
+  | "screenshot"
   | null;
 
 export interface UseDesktopStateResult {
@@ -68,6 +71,25 @@ export interface UseDesktopStateResult {
   checkPreflight: () => void;
   copyDiagnostics: () => void;
   openPermissionSettings: (kind: "microphone" | "screen_recording") => void;
+  captureScreenshotNow: () => Promise<boolean>;
+  openQuickAnnotateHud: () => void;
+  toggleScreenCapturePause: () => void;
+  updateScreenshotAnnotations: (
+    conversationId: string,
+    screenshotId: string,
+    annotations: AnnotationsV1,
+    caption: string | null,
+  ) => Promise<boolean>;
+  setScreenshotStatus: (
+    conversationId: string,
+    screenshotId: string,
+    status: ScreenshotStatus,
+  ) => Promise<boolean>;
+  copyScreenshotImage: (conversationId: string, screenshotId: string) => Promise<boolean>;
+  analyzeScreenshotVisual: (
+    conversationId: string,
+    screenshotId: string,
+  ) => Promise<boolean>;
   clearError: () => void;
 }
 
@@ -314,6 +336,44 @@ export function useDesktopState(): UseDesktopStateResult {
     openPermissionSettings: (kind) => {
       void api.openPermissionSettings(kind).catch(reportAsyncError);
     },
+    captureScreenshotNow: () =>
+      runAction("screenshot", api.captureScreenshotNow, () => {
+        setNotice(getStrings(langRef.current).notices.screenshotSaved);
+      }),
+    openQuickAnnotateHud: () => {
+      void api.openQuickAnnotateHud().catch(reportAsyncError);
+    },
+    toggleScreenCapturePause: () =>
+      void runAction("screenshot", api.toggleScreenCapturePause, applyRaw),
+    updateScreenshotAnnotations: (convId, shotId, annotations, caption) =>
+      runAction(
+        "screenshot",
+        () => api.updateScreenshotAnnotations(convId, shotId, annotations, caption),
+        (res) => {
+          applyRaw(res);
+          setNotice(getStrings(langRef.current).notices.annotationsSaved);
+        },
+      ),
+    setScreenshotStatus: (convId, shotId, status) =>
+      runAction(
+        "screenshot",
+        () => api.setScreenshotStatus(convId, shotId, status),
+        applyRaw,
+      ),
+    copyScreenshotImage: (convId, shotId) =>
+      runAction(
+        "screenshot",
+        () => api.copyScreenshotImage(convId, shotId),
+        () => {
+          setNotice(getStrings(langRef.current).notices.screenshotCopied);
+        },
+      ),
+    analyzeScreenshotVisual: (convId, shotId) =>
+      runAction(
+        "screenshot",
+        () => api.analyzeScreenshotVisual(convId, shotId),
+        applyRaw,
+      ),
     clearError: () => {
       lastViewErrorRef.current = null;
       setActionError(null);

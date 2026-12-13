@@ -458,9 +458,10 @@ fn handle_connection(
     let Some(conv_str) = segments.next() else {
         return send_text_error(&mut stream, 400, "Bad Request", "Missing conversation id");
     };
-    let Some(track_seg) = segments.next() else {
-        return send_text_error(&mut stream, 400, "Bad Request", "Missing track name");
+    let Some(seg3) = segments.next() else {
+        return send_text_error(&mut stream, 400, "Bad Request", "Missing resource name");
     };
+    let seg4 = segments.next();
     if segments.next().is_some() {
         return send_text_error(&mut stream, 400, "Bad Request", "Unexpected path segment");
     }
@@ -472,6 +473,20 @@ fn handle_connection(
     let Ok(conv_id) = ConversationId::parse(conv_str) else {
         return send_text_error(&mut stream, 400, "Bad Request", "Invalid conversation id");
     };
+
+    if let Some(filename) = seg4 {
+        return serve_visual_asset(
+            &mut stream,
+            method,
+            allowed_origin,
+            data_root,
+            conv_id,
+            seg3,
+            filename,
+        );
+    }
+
+    let track_seg = seg3;
 
     let track_stem = match track_seg {
         "microphone.wav" | "microphone.flac" | "microphone" => "microphone",
@@ -588,6 +603,92 @@ fn handle_connection(
     Ok(())
 }
 
+fn is_safe_image_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn image_content_type(filename: &str) -> Option<&'static str> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".png") {
+        Some("image/png")
+    } else {
+        None
+    }
+}
+
+fn serve_visual_asset(
+    stream: &mut TcpStream,
+    method: &str,
+    allowed_origin: &str,
+    data_root: &Path,
+    conv_id: ConversationId,
+    bucket: &str,
+    filename: &str,
+) -> io::Result<()> {
+    if !is_safe_image_filename(filename) {
+        return send_text_error(stream, 400, "Bad Request", "Invalid image filename");
+    }
+    let Some(content_type) = image_content_type(filename) else {
+        return send_text_error(stream, 400, "Bad Request", "Unsupported image extension");
+    };
+
+    let path = match bucket {
+        "screenshots" => data_root
+            .join("recordings")
+            .join(conv_id.to_string())
+            .join("screenshots")
+            .join(filename),
+        "filmstrip" => data_root
+            .join("recordings")
+            .join(conv_id.to_string())
+            .join("filmstrip")
+            .join(filename),
+        "spool-visual" => data_root
+            .join("spool-visual")
+            .join(conv_id.to_string())
+            .join("frames")
+            .join(filename),
+        _ => return send_text_error(stream, 400, "Bad Request", "Unknown visual asset bucket"),
+    };
+
+    let mut file = match File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return send_text_error(stream, 404, "Not Found", "Screenshot not found"),
+    };
+    let len = match file.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return send_text_error(stream, 404, "Not Found", "Screenshot not found"),
+    };
+
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {len}\r\n\
+         Cache-Control: private, max-age=3600\r\n\
+         Access-Control-Allow-Origin: {allowed_origin}\r\n\
+         Vary: Origin\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    stream.write_all(head.as_bytes())?;
+    if method == "GET" {
+        if let Err(err) = io::copy(&mut file, stream) {
+            if !is_benign_disconnect(&err) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,6 +791,63 @@ mod tests {
         );
         assert!(full_hdr.starts_with("HTTP/1.1 200 OK"));
         assert_eq!(full_body.len(), 60);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn serves_screenshots_and_rejects_traversal_and_bad_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv_id = ConversationId::new();
+        let shot_dir = tmp
+            .path()
+            .join("recordings")
+            .join(conv_id.to_string())
+            .join("screenshots");
+        fs::create_dir_all(&shot_dir).unwrap();
+        let fake_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        fs::write(shot_dir.join("s_001000_001.jpg"), &fake_jpg).unwrap();
+
+        let server = AudioStreamServer::start(tmp.path().to_path_buf()).unwrap();
+        let prefix = server
+            .base_url()
+            .trim_start_matches("http://")
+            .split_once('/')
+            .unwrap()
+            .1
+            .to_owned();
+
+        let (bad_tok, _) = http_roundtrip(
+            server.addr,
+            &format!("GET /wrong/{conv_id}/screenshots/s_001000_001.jpg HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        );
+        assert!(bad_tok.starts_with("HTTP/1.1 403"));
+
+        let (trav, _) = http_roundtrip(
+            server.addr,
+            &format!("GET /{prefix}/{conv_id}/screenshots/..secret.jpg HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        );
+        assert!(trav.starts_with("HTTP/1.1 400"));
+
+        let (head_hdr, head_body) = http_roundtrip(
+            server.addr,
+            &format!(
+                "HEAD /{prefix}/{conv_id}/screenshots/s_001000_001.jpg HTTP/1.1\r\n\
+                 Host: 127.0.0.1\r\n\
+                 Origin: tauri://localhost\r\n\r\n"
+            ),
+        );
+        assert!(head_hdr.starts_with("HTTP/1.1 200 OK"));
+        assert!(head_hdr.contains("Content-Type: image/jpeg"));
+        assert!(head_hdr.contains("Access-Control-Allow-Origin: tauri://localhost"));
+        assert!(head_body.is_empty());
+
+        let (get_hdr, get_body) = http_roundtrip(
+            server.addr,
+            &format!("GET /{prefix}/{conv_id}/screenshots/s_001000_001.jpg HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        );
+        assert!(get_hdr.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(get_body, fake_jpg);
 
         server.shutdown();
     }

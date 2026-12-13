@@ -1,6 +1,6 @@
 [package]
 name = "voxi-desktop"
-version = "0.3.2"
+version = "0.4.0"
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
@@ -31,6 +31,7 @@ tauri-plugin-global-shortcut = "2"
 voxi-capture-api = { version = "=0.1.0", path = "../../../crates/capture-api" }
 voxi-domain = { version = "=0.1.0", path = "../../../crates/domain" }
 voxi-recorder = { version = "=0.1.0", path = "../../../crates/recorder" }
+voxi-screen-capture = { version = "=0.1.0", path = "../../../crates/screen-capture" }
 voxi-storage = { version = "=0.1.0", path = "../../../crates/storage" }
 voxi-whisper = { version = "=0.1.0", path = "../../../crates/whisper" }
 

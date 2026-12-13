@@ -11,6 +11,7 @@ import type {
   AiConnectionCheck,
   AiSettings,
   AnalysisPreset,
+  AnnotationsV1,
   AppSettings,
   AskAnswer,
   AskHistoryTurn,
@@ -21,6 +22,8 @@ import type {
   ModelId,
   ObsidianExportResult,
   ResultPathKind,
+  ScreenshotEntry,
+  ScreenshotStatus,
   StorageItem,
   UpdateCheckResult,
   WindowsEngineKind,
@@ -400,8 +403,8 @@ export function openPermissionSettings(kind: "microphone" | "screen_recording"):
 export function checkUpdates(): Promise<UpdateCheckResult> {
   if (getDemoPreset() !== null) {
     return Promise.resolve({
-      current_version: "0.3.2",
-      latest_version: "0.3.2",
+      current_version: "0.4.0",
+      latest_version: "0.4.0",
       update_available: false,
       release_url: "https://github.com/perlyer/Voxi/releases",
       notes: null,
@@ -489,6 +492,94 @@ export function openDirectory(path: string): Promise<void> {
     return Promise.resolve();
   }
   return invoke<void>("open_directory", { path });
+}
+
+export function captureScreenshotNow(): Promise<ScreenshotEntry> {
+  return invoke<ScreenshotEntry>("capture_screenshot_now");
+}
+
+export function toggleScreenCapturePause(): Promise<DesktopViewState> {
+  return invoke<DesktopViewState>("toggle_screen_capture_pause");
+}
+
+export function updateScreenshotAnnotations(
+  conversationId: string,
+  screenshotId: string,
+  annotations: AnnotationsV1,
+  caption: string | null,
+): Promise<DesktopViewState> {
+  return invoke<DesktopViewState>("update_screenshot_annotations", {
+    conversationId,
+    screenshotId,
+    annotations,
+    caption,
+  });
+}
+
+export function setScreenshotStatus(
+  conversationId: string,
+  screenshotId: string,
+  status: ScreenshotStatus,
+): Promise<DesktopViewState> {
+  return invoke<DesktopViewState>("set_screenshot_status", {
+    conversationId,
+    screenshotId,
+    status,
+  });
+}
+
+export function copyScreenshotImage(
+  conversationId: string,
+  screenshotId: string,
+): Promise<void> {
+  return invoke<void>("copy_screenshot_image", {
+    conversationId,
+    screenshotId,
+  });
+}
+
+export interface LiveScreenshotContext {
+  screenshot: ScreenshotEntry;
+  audio_base_url: string | null;
+  ui_language: string;
+}
+
+export function openQuickAnnotateHud(): Promise<void> {
+  return invoke<void>("open_quick_annotate_hud");
+}
+
+export function getLiveScreenshotContext(
+  conversationId: string,
+  screenshotId: string,
+): Promise<LiveScreenshotContext> {
+  return invoke<LiveScreenshotContext>("get_live_screenshot_context", {
+    conversationId,
+    screenshotId,
+  });
+}
+
+export function saveLiveScreenshotAnnotations(
+  conversationId: string,
+  screenshotId: string,
+  annotations: AnnotationsV1,
+  caption: string | null,
+): Promise<void> {
+  return invoke<void>("save_live_screenshot_annotations", {
+    conversationId,
+    screenshotId,
+    annotations,
+    caption,
+  });
+}
+
+export function analyzeScreenshotVisual(
+  conversationId: string,
+  screenshotId: string,
+): Promise<DesktopViewState> {
+  return invoke<DesktopViewState>("analyze_screenshot_visual", {
+    conversationId,
+    screenshotId,
+  });
 }
 
 export function subscribeState(

@@ -12,6 +12,7 @@ import {
 import { getStrings } from "../i18n";
 import {
   ASR_MODELS,
+  DEFAULT_SCREEN_CAPTURE_SETTINGS,
   defaultModelForEngine,
   formatStorageSize,
   modelsForEngine,
@@ -23,9 +24,12 @@ import {
   type AppSettings,
   type AsrEngine,
   type BackendMode,
+  type CaptureScope,
   type DesktopViewState,
   type LocalAiProbe,
   type ModelId,
+  type ScreenCaptureMode,
+  type ScreenCaptureSettings,
   type StorageItem,
   type TranscriptionMode,
   type UpdateCheckResult,
@@ -43,6 +47,7 @@ import {
   IconLmStudio,
   IconMic,
   IconMistral,
+  IconMonitor,
   IconOllama,
   IconOpenAi,
   IconOpenRouter,
@@ -57,7 +62,7 @@ import {
 } from "./icons";
 import { SelectMenu } from "./SelectMenu";
 
-export type SettingsCategory = "speech" | "ai" | "general" | "system";
+export type SettingsCategory = "speech" | "screen" | "ai" | "general" | "system";
 
 const CUSTOM_AI_MODEL_VALUE = "__voxi_custom_model__";
 const VOXI_GITHUB_URL = "https://github.com/perlyer/Voxi";
@@ -320,9 +325,19 @@ export function SettingsModal({
   const [draft, setDraft] = useState<AppSettings>(() => ({
     ...view.settings,
     asr_engine: view.settings.asr_engine ?? "whisper",
+    screen_capture: {
+      ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+      ...(view.settings.screen_capture ?? {}),
+    },
   }));
   const [vocabText, setVocabText] = useState(
     view.settings.custom_vocabulary.join(", "),
+  );
+  const [excludedAppsText, setExcludedAppsText] = useState(
+    (
+      view.settings.screen_capture?.excluded_apps ??
+      DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps
+    ).join(", "),
   );
   const [aiCheck, setAiCheck] = useState<AiConnectionCheck | null>(null);
   const [testingAi, setTestingAi] = useState(false);
@@ -824,6 +839,10 @@ export function SettingsModal({
       .split(/[\n,;]+/)
       .map((item) => item.trim())
       .filter((item) => item.length > 0);
+    const excluded_apps = excludedAppsText
+      .split(/[\n,;]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
     const currentEngine: AsrEngine = draft.asr_engine ?? "whisper";
     const finalAi: AiSettings = {
       ...draft.ai,
@@ -833,6 +852,11 @@ export function SettingsModal({
           ? recordRecentModel(draft.ai.recent_models, draft.ai.model)
           : (draft.ai.recent_models ?? []),
     };
+    const finalScreen: ScreenCaptureSettings = {
+      ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+      ...(draft.screen_capture ?? {}),
+      excluded_apps,
+    };
     try {
       const ok = await onSaveSettings({
         ...draft,
@@ -841,6 +865,7 @@ export function SettingsModal({
           [currentEngine]: draft.model_id,
         },
         ai: finalAi,
+        screen_capture: finalScreen,
         custom_binary_path: draft.custom_binary_path?.trim() || null,
         custom_sherpa_path: draft.custom_sherpa_path?.trim() || null,
         custom_vocabulary,
@@ -999,6 +1024,7 @@ export function SettingsModal({
     alert?: boolean;
   }> = [
     { id: "speech", label: s.categories.speech, icon: <IconMic /> },
+    { id: "screen", label: s.categories.screen, icon: <IconMonitor /> },
     { id: "ai", label: s.categories.ai, icon: <IconSparkles /> },
     { id: "general", label: s.categories.general, icon: <IconSliders /> },
     {
@@ -1011,7 +1037,7 @@ export function SettingsModal({
     },
   ];
 
-  const currentVersion = updateInfo?.current_version ?? "0.3.2";
+  const currentVersion = updateInfo?.current_version ?? "0.4.0";
 
   return (
     <div
@@ -1784,6 +1810,209 @@ export function SettingsModal({
                     )}
                   </section>
                 )}
+              </>
+            )}
+
+            {category === "screen" && (
+              <>
+                <section className="settings-card">
+                  <h3>{s.screenHeading}</h3>
+                  <p className="settings-note">{s.screenDesc}</p>
+
+                  <div className="settings-field">
+                    <span>{s.screenModeLabel}</span>
+                    <div className="settings-row">
+                      {(["off", "manual", "auto"] as ScreenCaptureMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={`btn btn--compact ${
+                            (draft.screen_capture?.mode ?? "off") === mode
+                              ? "btn--primary"
+                              : "btn--ghost"
+                          }`}
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              screen_capture: {
+                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...(prev.screen_capture ?? {}),
+                                mode,
+                              },
+                            }))
+                          }
+                        >
+                          <span>{s.screenModes[mode]}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {(draft.screen_capture?.mode ?? "off") !== "off" && (
+                    <>
+                      <div className="settings-field">
+                        <span>{s.screenScopeLabel}</span>
+                        <div className="settings-row">
+                          {(["active_window", "display"] as CaptureScope[]).map(
+                            (scope) => (
+                              <button
+                                key={scope}
+                                type="button"
+                                className={`btn btn--compact ${
+                                  (draft.screen_capture?.scope ?? "active_window") ===
+                                  scope
+                                    ? "btn--primary"
+                                    : "btn--ghost"
+                                }`}
+                                onClick={() =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    screen_capture: {
+                                      ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                      ...(prev.screen_capture ?? {}),
+                                      scope,
+                                    },
+                                  }))
+                                }
+                              >
+                                <span>{s.screenScopes[scope]}</span>
+                              </button>
+                            ),
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="settings-field">
+                        <span>{s.screenResLabel}</span>
+                        <div className="settings-row">
+                          {[1920, 2560].map((dim) => (
+                            <button
+                              key={dim}
+                              type="button"
+                              className={`btn btn--compact ${
+                                (draft.screen_capture?.max_dimension ?? 1920) === dim
+                                  ? "btn--primary"
+                                  : "btn--ghost"
+                              }`}
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  screen_capture: {
+                                    ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                    ...(prev.screen_capture ?? {}),
+                                    max_dimension: dim,
+                                  },
+                                }))
+                              }
+                            >
+                              <span>{dim === 1920 ? "1080p (1920px)" : "1440p (2560px)"}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <label className="settings-field">
+                        <span>{s.screenExcludedLabel}</span>
+                        <textarea
+                          rows={3}
+                          value={excludedAppsText}
+                          onChange={(e) => setExcludedAppsText(e.target.value)}
+                        />
+                        <small className="settings-note">{s.screenExcludedHint}</small>
+                      </label>
+
+                      <div className="settings-row">
+                        <label className="settings-field" style={{ flex: 1 }}>
+                          <span>{s.screenDiskBudgetLabel}</span>
+                          <input
+                            type="number"
+                            min={50}
+                            max={10000}
+                            value={draft.screen_capture?.disk_budget_mb ?? 500}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                screen_capture: {
+                                  ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                  ...(prev.screen_capture ?? {}),
+                                  disk_budget_mb: Math.max(50, Number(e.target.value) || 500),
+                                },
+                              }))
+                            }
+                          />
+                        </label>
+                        <label className="settings-field" style={{ flex: 1 }}>
+                          <span>{s.screenRetentionLabel}</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={365}
+                            value={draft.screen_capture?.filmstrip_retention_days ?? 14}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                screen_capture: {
+                                  ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                  ...(prev.screen_capture ?? {}),
+                                  filmstrip_retention_days: Math.max(
+                                    1,
+                                    Number(e.target.value) || 14,
+                                  ),
+                                },
+                              }))
+                            }
+                          />
+                        </label>
+                      </div>
+
+                      <label className="settings-toggle">
+                        <span>
+                          <strong>{s.screenOcrLabel}</strong>
+                          <small>{s.screenOcrHint}</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="settings-switch"
+                          checked={draft.screen_capture?.ocr_enabled ?? true}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              screen_capture: {
+                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...(prev.screen_capture ?? {}),
+                                ocr_enabled: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+
+                      <label className="settings-toggle">
+                        <span>
+                          <strong>{s.screenAutoLinkAiLabel}</strong>
+                          <small>{s.screenAutoLinkAiHint}</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="settings-switch"
+                          checked={draft.screen_capture?.auto_link_ai ?? true}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              screen_capture: {
+                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...(prev.screen_capture ?? {}),
+                                auto_link_ai: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+
+                      <p className="settings-note">{s.screenShortcutsHint}</p>
+                    </>
+                  )}
+                </section>
               </>
             )}
 

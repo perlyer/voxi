@@ -8,7 +8,7 @@ import {
   type RecordingStatusView,
   type TranscriptionMode,
 } from "../model";
-import { IconStop } from "./icons";
+import { IconCamera, IconStop } from "./icons";
 
 const WAVE_SAMPLES = 64;
 const MIC_SILENCE_WARNING_MS = 20_000;
@@ -23,6 +23,9 @@ export interface RecordingViewProps {
   uiLanguage?: string;
   platform?: string;
   onStop: () => void;
+  onCaptureScreenshot?: () => void;
+  onQuickAnnotate?: () => void;
+  onToggleScreenPause?: () => void;
   onOpenPermissionSettings?: (kind: "microphone" | "screen_recording") => void;
 }
 
@@ -86,6 +89,9 @@ export function RecordingView({
   uiLanguage,
   platform,
   onStop,
+  onCaptureScreenshot,
+  onQuickAnnotate,
+  onToggleScreenPause,
   onOpenPermissionSettings,
 }: RecordingViewProps) {
   const s = getStrings(uiLanguage).recording;
@@ -275,6 +281,70 @@ export function RecordingView({
               ))}
             </ol>
           )}
+        </div>
+      )}
+
+      {recording.screen_capture && recording.screen_capture.mode !== "off" && (
+        <div className="recording-screen-bar">
+          <div className="recording-screen-bar__status">
+            <span
+              className={`status-dot ${
+                recording.screen_capture.paused
+                  ? ""
+                  : recording.screen_capture.excluded_app_active
+                    ? "status-dot--warn"
+                    : "status-dot--live"
+              }`}
+              aria-hidden="true"
+            />
+            <span>
+              {recording.screen_capture.paused
+                ? s.screenPaused
+                : recording.screen_capture.excluded_app_active
+                  ? s.screenExcluded
+                  : s.screenActive}
+            </span>
+            <span className="recording-screen-bar__count">
+              {s.screenCount(recording.screen_capture.captured_count)}
+            </span>
+          </div>
+          <div className="recording-screen-bar__actions">
+            {onCaptureScreenshot && (
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={onCaptureScreenshot}
+                title="⌘⇧9 / Ctrl+Shift+9"
+              >
+                <IconCamera />
+                <span>{s.snapBtn}</span>
+              </button>
+            )}
+            {onQuickAnnotate && (
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={onQuickAnnotate}
+                title="⌘⇧8 / Ctrl+Shift+8"
+              >
+                <span>{s.annotateBtn}</span>
+              </button>
+            )}
+            {onToggleScreenPause && (
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={onToggleScreenPause}
+                title="⌘⇧7 / Ctrl+Shift+7"
+              >
+                <span>
+                  {recording.screen_capture.paused
+                    ? s.resumeScreenBtn
+                    : s.pauseScreenBtn}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 

@@ -14,6 +14,141 @@ export type TranscriptionMode = "live" | "post_call";
 export type WindowsEngineKind = "cpu" | "cuda";
 export type AiProvider = "disabled" | "local" | "cloud";
 export type AnalysisPreset = "auto" | "daily" | "one_on_one" | "client" | "interview";
+export type ScreenCaptureMode = "off" | "manual" | "auto";
+export type CaptureScope = "active_window" | "display";
+export type ScreenshotTrigger = "auto" | "manual";
+export type ScreenshotStatus = "promoted" | "filmstrip" | "dismissed";
+export type RedactStyle = "pixelate" | "solid";
+
+export interface ScreenshotInterval {
+  start_ms: number;
+  end_ms: number;
+}
+
+export type AnnotationItem =
+  | {
+      kind: "arrow";
+      id: string;
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      color: string;
+      stroke_width: number;
+    }
+  | {
+      kind: "rect";
+      id: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      color: string;
+      stroke_width: number;
+    }
+  | {
+      kind: "pen";
+      id: string;
+      points: [number, number][];
+      color: string;
+      stroke_width: number;
+    }
+  | {
+      kind: "highlight";
+      id: string;
+      points: [number, number][];
+      color: string;
+      stroke_width: number;
+    }
+  | {
+      kind: "text";
+      id: string;
+      x: number;
+      y: number;
+      text: string;
+      color: string;
+      font_size: number;
+    }
+  | {
+      kind: "redact";
+      id: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      style: RedactStyle;
+    };
+
+export interface AnnotationsV1 {
+  schema_version: 1;
+  items: AnnotationItem[];
+}
+
+export interface ScreenshotEntry {
+  id: string;
+  timestamp_ms: number;
+  end_timestamp_ms: number;
+  intervals: ScreenshotInterval[];
+  relative_path: string;
+  filmstrip_path?: string | null;
+  width: number;
+  height: number;
+  app_name?: string | null;
+  window_title?: string | null;
+  trigger: ScreenshotTrigger;
+  status: ScreenshotStatus;
+  score_bps: number;
+  pinned: boolean;
+  caption?: string | null;
+  ocr_text?: string | null;
+  linked_turn_index?: number | null;
+  annotations: AnnotationsV1;
+}
+
+export interface ScreenCaptureSettings {
+  mode: ScreenCaptureMode;
+  scope: CaptureScope;
+  max_dimension: number;
+  excluded_apps: string[];
+  disk_budget_mb: number;
+  filmstrip_retention_days: number;
+  ocr_enabled: boolean;
+  auto_link_ai: boolean;
+}
+
+export const DEFAULT_EXCLUDED_APPS: readonly string[] = [
+  "1Password",
+  "Bitwarden",
+  "KeePassXC",
+  "Passwords",
+  "Keychain Access",
+  "Telegram",
+  "Signal",
+  "WhatsApp",
+  "Messages",
+  "Mail",
+  "Voxi",
+];
+
+export const DEFAULT_SCREEN_CAPTURE_SETTINGS: ScreenCaptureSettings = {
+  mode: "off",
+  scope: "active_window",
+  max_dimension: 1920,
+  excluded_apps: [...DEFAULT_EXCLUDED_APPS],
+  disk_budget_mb: 500,
+  filmstrip_retention_days: 14,
+  ocr_enabled: true,
+  auto_link_ai: true,
+};
+
+export interface RecordingScreenStatus {
+  mode: ScreenCaptureMode;
+  paused: boolean;
+  captured_count: number;
+  excluded_app_active: boolean;
+  last_capture_ms?: number | null;
+  last_error?: string | null;
+}
 export type DesktopStage =
   | "ready"
   | "recording"
@@ -317,6 +452,7 @@ export interface AppSettings {
   global_shortcut_enabled?: boolean;
   engine_models?: Partial<Record<AsrEngine, ModelId>>;
   ai: AiSettings;
+  screen_capture?: ScreenCaptureSettings;
 }
 
 export interface RecordingStatusView {
@@ -327,6 +463,7 @@ export interface RecordingStatusView {
   microphone_level: number;
   system_level: number;
   live_turns: TranscriptTurn[];
+  screen_capture?: RecordingScreenStatus | null;
 }
 
 export interface ProcessingStatusView {
@@ -401,6 +538,7 @@ export interface DesktopViewState {
   recording_title: string | null;
   turns: TranscriptTurn[];
   analysis: AnalysisV1 | null;
+  screenshots?: ScreenshotEntry[];
   audio_base_url: string | null;
   audio_tracks: AudioTracksAvailability;
   related_recordings: RelatedRecordingSummary[];
@@ -419,6 +557,22 @@ export function audioTrackUrl(
   if (!audioBaseUrl) return undefined;
   const trimmed = audioBaseUrl.replace(/\/+$/, "");
   return `${trimmed}/${encodeURIComponent(conversationId)}/${track}.wav`;
+}
+
+export function screenshotImageUrl(
+  audioBaseUrl: string | null,
+  conversationId: string,
+  relativePath: string,
+): string | undefined {
+  if (!audioBaseUrl || !relativePath) return undefined;
+  const trimmed = audioBaseUrl.replace(/\/+$/, "");
+  const safeRel = relativePath
+    .split("/")
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .map(encodeURIComponent)
+    .join("/");
+  if (!safeRel) return undefined;
+  return `${trimmed}/${encodeURIComponent(conversationId)}/${safeRel}`;
 }
 
 export function formatMmSs(ms: number): string {
@@ -536,8 +690,22 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
         profiles: candidate.settings.ai?.profiles ?? {},
         recent_models: candidate.settings.ai?.recent_models ?? [],
       },
+      screen_capture: {
+        ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+        ...(candidate.settings.screen_capture ?? {}),
+        excluded_apps:
+          candidate.settings.screen_capture?.excluded_apps ??
+          DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
+      },
     },
+    recording: candidate.recording
+      ? {
+          ...candidate.recording,
+          screen_capture: candidate.recording.screen_capture ?? null,
+        }
+      : null,
     analysis: candidate.analysis ?? null,
+    screenshots: Array.isArray(candidate.screenshots) ? candidate.screenshots : [],
     audio_base_url: candidate.audio_base_url ?? null,
     audio_tracks: candidate.audio_tracks ?? { microphone: false, system: false },
     related_recordings: candidate.related_recordings ?? [],

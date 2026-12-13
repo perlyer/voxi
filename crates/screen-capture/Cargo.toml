@@ -1,0 +1,31 @@
+[package]
+name = "voxi-screen-capture"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+voxi-domain = { version = "=0.1.0", path = "../domain" }
+voxi-storage = { version = "=0.1.0", path = "../storage" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+voxi-capture-macos = { version = "=0.1.0", path = "../capture-macos" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.52.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3.12"

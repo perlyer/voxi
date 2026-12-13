@@ -6,7 +6,11 @@ use std::{
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use voxi_domain::{AnalysisActionItem, AnalysisV1, TranscriptTurn, TranscriptV1};
+use voxi_domain::{
+    AnalysisActionItem, AnalysisV1, ScreenshotEntry, ScreenshotStatus, ScreenshotsV1,
+    TranscriptTurn, TranscriptV1,
+};
+use voxi_screen_capture::render::flatten_annotated_jpeg;
 use voxi_whisper::format_timestamp_mm_ss;
 
 use crate::ai::{
@@ -126,6 +130,14 @@ pub fn init_graph_schema(conn: &Connection) -> Result<(), String> {
             summary,
             entities,
             transcript,
+            tokenize = 'unicode61'
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS screenshots_fts USING fts5(
+            conversation_id UNINDEXED,
+            screenshot_id UNINDEXED,
+            window_title,
+            ocr_text,
+            caption,
             tokenize = 'unicode61'
         );",
     )
@@ -294,7 +306,42 @@ pub fn remove_conversation(conn: &Connection, conversation_id: &str) -> Result<(
         params![conversation_id],
     )
     .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM screenshots_fts WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|e| e.to_string())?;
     prune_orphan_entities(conn)?;
+    Ok(())
+}
+
+pub fn sync_screenshots_fts(
+    conn: &Connection,
+    conversation_id: &str,
+    items: &[ScreenshotEntry],
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM screenshots_fts WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|e| e.to_string())?;
+    for item in items {
+        if item.status == ScreenshotStatus::Dismissed {
+            continue;
+        }
+        let window_title = item.window_title.as_deref().unwrap_or("");
+        let ocr_text = item.ocr_text.as_deref().unwrap_or("");
+        let caption = item.caption.as_deref().unwrap_or("");
+        if window_title.is_empty() && ocr_text.is_empty() && caption.is_empty() {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO screenshots_fts (conversation_id, screenshot_id, window_title, ocr_text, caption)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![conversation_id, item.id, window_title, ocr_text, caption],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -859,6 +906,7 @@ pub fn build_memory_context(
     AiMemoryContext {
         known_entities,
         related_calls,
+        visual_context: Vec::new(),
     }
 }
 
@@ -1357,7 +1405,9 @@ fn load_ask_context_for_id(
         .unwrap_or_default();
 
     let turns = load_turns_from_disk(recordings_root, conversation_id);
-    let excerpts = select_ask_excerpts(&turns, tokens, max_turns, max_chars);
+    let mut excerpts = select_ask_excerpts(&turns, tokens, max_turns, max_chars);
+    let screen_excerpts = select_screenshot_excerpts(conn, conversation_id, tokens);
+    excerpts.extend(screen_excerpts);
 
     Some(AskCallContext {
         conversation_id: conversation_id.to_owned(),
@@ -1368,6 +1418,80 @@ fn load_ask_context_for_id(
         action_items,
         excerpts,
     })
+}
+
+fn select_screenshot_excerpts(
+    conn: &Connection,
+    conversation_id: &str,
+    tokens: &[String],
+) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT timestamp_ms, COALESCE(window_title, app_name, ''), COALESCE(ocr_text, ''), COALESCE(caption, ''), status, pinned
+         FROM screenshots
+         WHERE conversation_id = ?1 AND status != 'dismissed'
+         ORDER BY pinned DESC, score_bps DESC, timestamp_ms ASC
+         LIMIT 24",
+    ) else {
+        return Vec::new();
+    };
+    let rows: Vec<(u64, String, String, String, String, i64)> = stmt
+        .query_map(params![conversation_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .ok()
+        .map(|iter| iter.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+
+    let mut scored: Vec<(usize, u64, String)> = rows
+        .into_iter()
+        .filter_map(|(ts, win, ocr, cap, status, pinned)| {
+            let body = [cap.trim(), ocr.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if body.is_empty() && win.trim().is_empty() {
+                return None;
+            }
+            let lower = format!("{win} {body}").to_lowercase();
+            let token_hits = tokens.iter().filter(|t| lower.contains(t.as_str())).count();
+            if token_hits == 0 && status != "promoted" && pinned == 0 {
+                return None;
+            }
+            let snippet: String = body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect();
+            let header = if win.trim().is_empty() {
+                format!("[SCREEN {}]", format_timestamp_mm_ss(ts))
+            } else {
+                format!("[SCREEN {} — {}]", format_timestamp_mm_ss(ts), win.trim())
+            };
+            let line = if snippet.is_empty() {
+                header
+            } else {
+                format!("{header}: {snippet}")
+            };
+            Some((token_hits, ts, line))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(6)
+        .map(|(_, _, line)| line)
+        .collect()
 }
 
 pub fn gather_ask_context(
@@ -1403,6 +1527,28 @@ pub fn gather_ask_context(
                 for id in rows.flatten() {
                     if seen.insert(id.clone()) {
                         target_ids.push(id);
+                    }
+                }
+            }
+        }
+        if target_ids.len() < 5 {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT s.conversation_id
+                 FROM screenshots_fts s
+                 JOIN recordings r ON r.id = s.conversation_id
+                 WHERE screenshots_fts MATCH ?1
+                 ORDER BY bm25(screenshots_fts) ASC, r.created_at_ms DESC
+                 LIMIT 5",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![fts_query], |row| row.get::<_, String>(0))
+                {
+                    for id in rows.flatten() {
+                        if target_ids.len() >= 5 {
+                            break;
+                        }
+                        if seen.insert(id.clone()) {
+                            target_ids.push(id);
+                        }
                     }
                 }
             }
@@ -1664,6 +1810,45 @@ pub fn export_obsidian_vault(
                         format_timestamp_mm_ss(turn.start_ms),
                         turn.speaker.trim()
                     ));
+                }
+            }
+        }
+
+        let screenshots_path = recordings_root.join(&conv_id).join("screenshots.json");
+        if let Ok(raw_shots) = fs::read(&screenshots_path) {
+            if let Ok(doc) = serde_json::from_slice::<ScreenshotsV1>(&raw_shots) {
+                let promoted: Vec<&ScreenshotEntry> = doc
+                    .items
+                    .iter()
+                    .filter(|s| s.status == ScreenshotStatus::Promoted || s.pinned)
+                    .collect();
+                if !promoted.is_empty() {
+                    let attach_dir = target_dir.join("Attachments").join(&conv_id);
+                    let _ = fs::create_dir_all(&attach_dir);
+                    md.push_str("\n## Screenshots\n\n");
+                    for shot in promoted {
+                        let src_img = recordings_root.join(&conv_id).join(&shot.relative_path);
+                        let Ok(src_bytes) = fs::read(&src_img) else {
+                            continue;
+                        };
+                        let out_name = format!("{}.jpg", shot.id);
+                        let dst_img = attach_dir.join(&out_name);
+                        let flattened =
+                            flatten_annotated_jpeg(&src_bytes, &shot.annotations, None, 86)
+                                .unwrap_or(src_bytes);
+                        if fs::write(&dst_img, flattened).is_ok() {
+                            let ts = format_timestamp_mm_ss(shot.timestamp_ms);
+                            let label = shot
+                                .caption
+                                .as_deref()
+                                .or(shot.window_title.as_deref())
+                                .or(shot.app_name.as_deref())
+                                .unwrap_or("Screenshot");
+                            md.push_str(&format!(
+                                "- `[{ts}]` {label}\n\n  ![[Attachments/{conv_id}/{out_name}]]\n\n"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1992,5 +2177,117 @@ mod tests {
             fs::read_to_string(vault_dir.join("Calls/Stage 4 Architecture Sync.md")).unwrap();
         assert!(note.contains("[[Voxi]]"));
         assert!(note.contains("`[01:02]`"));
+    }
+
+    #[test]
+    fn ask_voxi_searches_screenshots_fts_and_includes_screen_excerpts() {
+        use voxi_domain::{AnnotationsV1, ScreenshotInterval, ScreenshotStatus, ScreenshotTrigger};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_root = tmp.path().join("recordings");
+        fs::create_dir_all(&rec_root).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        init_graph_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE recordings (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                created_at_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                storage_bytes INTEGER NOT NULL,
+                error_message TEXT
+            );
+            CREATE TABLE analyses (
+                conversation_id TEXT PRIMARY KEY,
+                generated_at_ms INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE screenshots (
+                id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                end_timestamp_ms INTEGER NOT NULL,
+                relative_path TEXT NOT NULL,
+                filmstrip_path TEXT,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                app_name TEXT,
+                window_title TEXT,
+                trigger TEXT NOT NULL,
+                status TEXT NOT NULL,
+                score_bps INTEGER NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                caption TEXT,
+                ocr_text TEXT,
+                linked_turn_index INTEGER,
+                annotations_json TEXT NOT NULL,
+                has_redaction INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (conversation_id, id)
+            );",
+        )
+        .unwrap();
+
+        let cid = ConversationId::new();
+        let sid = cid.to_string();
+        conn.execute(
+            "INSERT INTO recordings (id, title, created_at_ms, duration_ms, status, storage_bytes)
+             VALUES (?1, 'UI Sync', 1700000000000, 30000, 'ready', 100)",
+            params![sid],
+        )
+        .unwrap();
+
+        let shot = ScreenshotEntry {
+            id: "s_42".to_owned(),
+            timestamp_ms: 12_000,
+            end_timestamp_ms: 18_000,
+            intervals: vec![ScreenshotInterval {
+                start_ms: 12_000,
+                end_ms: 18_000,
+            }],
+            relative_path: "screenshots/s_42.jpg".to_owned(),
+            filmstrip_path: None,
+            width: 1920,
+            height: 1080,
+            app_name: Some("Figma".to_owned()),
+            window_title: Some("Billing Dashboard".to_owned()),
+            trigger: ScreenshotTrigger::Auto,
+            status: ScreenshotStatus::Promoted,
+            score_bps: 8500,
+            pinned: false,
+            caption: Some("ARR conversion chart".to_owned()),
+            ocr_text: Some("Q4 Revenue Growth +38% Metric".to_owned()),
+            linked_turn_index: None,
+            annotations: AnnotationsV1::default(),
+        };
+        conn.execute(
+            "INSERT INTO screenshots (
+                id, conversation_id, timestamp_ms, end_timestamp_ms, relative_path, filmstrip_path,
+                width, height, app_name, window_title, trigger, status, score_bps, pinned,
+                caption, ocr_text, linked_turn_index, annotations_json, has_redaction
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 1920, 1080, 'Figma', 'Billing Dashboard', 'auto', 'promoted', 8500, 0, ?6, ?7, NULL, '{}', 0)",
+            params![
+                shot.id,
+                sid,
+                shot.timestamp_ms as i64,
+                shot.end_timestamp_ms as i64,
+                shot.relative_path,
+                shot.caption,
+                shot.ocr_text,
+            ],
+        )
+        .unwrap();
+        sync_screenshots_fts(&conn, &sid, &[shot]).unwrap();
+
+        let ctx = gather_ask_context(&conn, &rec_root, "Revenue Growth metric", None);
+        assert_eq!(ctx.len(), 1);
+        assert!(ctx[0]
+            .excerpts
+            .iter()
+            .any(|line| line.contains("[SCREEN 00:12 — Billing Dashboard]")
+                && line.contains("Q4 Revenue Growth")));
     }
 }

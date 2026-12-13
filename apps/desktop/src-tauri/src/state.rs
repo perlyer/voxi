@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -15,8 +15,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use voxi_capture_api::PcmFrame;
-use voxi_domain::{AnalysisV1, ConversationId, TrackRole, TranscriptTurn, TranscriptV1};
+use voxi_domain::{
+    AnalysisV1, AnnotationsV1, ConversationId, ScreenshotEntry, ScreenshotStatus, ScreenshotsV1,
+    TrackRole, TranscriptTurn, TranscriptV1,
+};
 use voxi_recorder::{materialize_dual_track, RecordRequest, RecorderService};
+use voxi_screen_capture::{
+    align::{align_and_prune_recording_dir, prune_filmstrip_storage},
+    backend::PlatformScreenProvider,
+    render::{flatten_annotated_image, flatten_annotated_jpeg},
+    session::{CapturedVisualSession, ScreenCaptureSession, SpoolVisualFrame},
+    RecordingScreenStatus, ScreenCaptureMode, ScreenCaptureSettings, VadSpeechMarker,
+};
 use voxi_whisper::{
     assemble_dialogue, path_size_bytes, render_json, render_markdown, transcribe_dual_track_flac,
     AsrEngine, BackendMode, DownloadProgress, LiveTranscriber, ModelId, PreflightIssue,
@@ -39,6 +49,8 @@ const SETTINGS_FILE: &str = "settings.json";
 const DB_FILE: &str = "voxi.db";
 const RECORDINGS_DIR: &str = "recordings";
 const SPOOL_DIR: &str = "spool";
+const SPOOL_VISUAL_DIR: &str = "spool-visual";
+const SCREENSHOTS_FILE: &str = "screenshots.json";
 const WHISPER_DIR: &str = "whisper";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,6 +83,8 @@ pub struct AppSettings {
     pub engine_models: BTreeMap<String, ModelId>,
     #[serde(default)]
     pub ai: AiSettings,
+    #[serde(default)]
+    pub screen_capture: ScreenCaptureSettings,
 }
 
 impl Default for AppSettings {
@@ -88,6 +102,7 @@ impl Default for AppSettings {
             global_shortcut_enabled: true,
             engine_models: BTreeMap::new(),
             ai: AiSettings::default(),
+            screen_capture: ScreenCaptureSettings::default(),
         }
     }
 }
@@ -145,6 +160,7 @@ pub struct RecordingStatusView {
     pub microphone_level: u8,
     pub system_level: u8,
     pub live_turns: Vec<TranscriptTurn>,
+    pub screen_capture: Option<RecordingScreenStatus>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -175,7 +191,7 @@ pub struct AudioTracksAvailability {
     pub system: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DesktopViewState {
     pub revision: u64,
     pub stage: DesktopStage,
@@ -188,6 +204,7 @@ pub struct DesktopViewState {
     pub recording_title: Option<String>,
     pub turns: Vec<TranscriptTurn>,
     pub analysis: Option<AnalysisV1>,
+    pub screenshots: Vec<ScreenshotEntry>,
     pub audio_base_url: Option<String>,
     pub audio_tracks: AudioTracksAvailability,
     pub related_recordings: Vec<RelatedRecordingSummary>,
@@ -247,6 +264,7 @@ struct ActiveRecordingContext {
     created_at_ms: i64,
     live_turns: Arc<Mutex<Vec<TranscriptTurn>>>,
     live_transcriber: Arc<Mutex<Option<LiveTranscriber>>>,
+    screen_session: Option<Arc<ScreenCaptureSession>>,
     stop_ticker: Arc<AtomicBool>,
     _keep_awake: Option<platform::KeepAwakeGuard>,
 }
@@ -276,6 +294,7 @@ pub struct AppBackend {
     analysis_stage: Mutex<Option<String>>,
     analysis_cancel: Arc<AtomicBool>,
     selected_id: Mutex<Option<String>>,
+    pending_vad_markers: Mutex<HashMap<String, Vec<VadSpeechMarker>>>,
     last_error: Mutex<Option<String>>,
     revision: AtomicU64,
 }
@@ -285,6 +304,7 @@ impl AppBackend {
         fs::create_dir_all(&data_root).map_err(|e| e.to_string())?;
         fs::create_dir_all(data_root.join(RECORDINGS_DIR)).map_err(|e| e.to_string())?;
         fs::create_dir_all(data_root.join(SPOOL_DIR)).map_err(|e| e.to_string())?;
+        fs::create_dir_all(data_root.join(SPOOL_VISUAL_DIR)).map_err(|e| e.to_string())?;
 
         let assets = WhisperAssets::new(data_root.join(WHISPER_DIR));
         let conn = Connection::open(data_root.join(DB_FILE)).map_err(|e| e.to_string())?;
@@ -308,7 +328,30 @@ impl AppBackend {
                 title TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 payload_json TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS screenshots (
+                id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                end_timestamp_ms INTEGER NOT NULL,
+                relative_path TEXT NOT NULL,
+                filmstrip_path TEXT,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                app_name TEXT,
+                window_title TEXT,
+                trigger TEXT NOT NULL,
+                status TEXT NOT NULL,
+                score_bps INTEGER NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                caption TEXT,
+                ocr_text TEXT,
+                linked_turn_index INTEGER,
+                annotations_json TEXT NOT NULL,
+                has_redaction INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (conversation_id, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_screenshots_conv_ts ON screenshots(conversation_id, timestamp_ms ASC);",
         )
         .map_err(|e| e.to_string())?;
         graph::init_graph_schema(&conn)?;
@@ -352,11 +395,20 @@ impl AppBackend {
             analysis_stage: Mutex::new(None),
             analysis_cancel: Arc::new(AtomicBool::new(false)),
             selected_id: Mutex::new(None),
+            pending_vad_markers: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
             revision: AtomicU64::new(1),
         });
 
         backend.recover_interrupted_spools();
+        {
+            let sc = backend.settings.lock().unwrap().screen_capture.clone();
+            let _ = prune_filmstrip_storage(
+                &backend.data_root.join(RECORDINGS_DIR),
+                sc.filmstrip_retention_days,
+                sc.disk_budget_mb,
+            );
+        }
 
         // Select newest recording if one exists.
         if let Some(first) = backend.list_recordings().into_iter().next() {
@@ -426,6 +478,7 @@ impl AppBackend {
                     microphone_level: self.activity.mic_level.load(Ordering::Acquire),
                     system_level: self.activity.sys_level.load(Ordering::Acquire),
                     live_turns: ctx.live_turns.lock().unwrap().clone(),
+                    screen_capture: ctx.screen_session.as_ref().map(|s| s.status()),
                 }
             })
         };
@@ -445,12 +498,13 @@ impl AppBackend {
             llama_bin.as_deref(),
         );
 
-        let (turns, recording_title, analysis, audio_tracks, related_recordings) =
+        let (turns, recording_title, analysis, screenshots, audio_tracks, related_recordings) =
             if recording.is_some() || processing.is_some() {
                 (
                     Vec::new(),
                     selected_record.map(|rec| rec.title.clone()),
                     None,
+                    Vec::new(),
                     AudioTracksAvailability::default(),
                     Vec::new(),
                 )
@@ -472,6 +526,7 @@ impl AppBackend {
                             self.load_turns(&rec.conversation_id),
                             Some(rec.title.clone()),
                             self.load_analysis(&rec.conversation_id),
+                            self.load_screenshots(&rec.conversation_id),
                             tracks,
                             related,
                         )
@@ -480,6 +535,7 @@ impl AppBackend {
                         Vec::new(),
                         None,
                         None,
+                        Vec::new(),
                         AudioTracksAvailability::default(),
                         Vec::new(),
                     ),
@@ -510,6 +566,7 @@ impl AppBackend {
             recording_title,
             turns,
             analysis,
+            screenshots,
             audio_base_url: self
                 .audio_server
                 .as_ref()
@@ -617,10 +674,27 @@ impl AppBackend {
 
         let live_transcriber_slot = Arc::new(Mutex::new(live_transcriber));
         let stop_ticker = Arc::new(AtomicBool::new(false));
+        let screen_session = if settings.screen_capture.mode != ScreenCaptureMode::Off {
+            let spool_visual = self
+                .data_root
+                .join(SPOOL_VISUAL_DIR)
+                .join(conversation_id.to_string());
+            ScreenCaptureSession::start(
+                spool_visual,
+                settings.screen_capture.clone(),
+                Box::new(PlatformScreenProvider),
+            )
+            .ok()
+            .map(Arc::new)
+        } else {
+            None
+        };
 
         let activity = Arc::clone(&self.activity);
         let start_instant = self.start_instant;
         let tap_transcriber = Arc::clone(&live_transcriber_slot);
+        let tap_screen = screen_session.clone();
+        let rec_started_at = Instant::now();
 
         {
             let mut recorder = self.recorder.lock().await;
@@ -637,6 +711,14 @@ impl AppBackend {
                         activity.sys_last_ms.store(now_ms, Ordering::Release);
                     }
                 }
+                if level >= 8 {
+                    if let Some(screen) = tap_screen.as_ref() {
+                        screen.record_vad_speech(
+                            frame.role,
+                            rec_started_at.elapsed().as_millis() as u64,
+                        );
+                    }
+                }
                 if let Ok(guard) = tap_transcriber.lock() {
                     if let Some(live) = guard.as_ref() {
                         live.try_push_audio(frame.role, &frame.samples);
@@ -649,6 +731,10 @@ impl AppBackend {
                 if let Some(live) = live_transcriber_slot.lock().unwrap().take() {
                     live.abort();
                 }
+                if let Some(screen) = screen_session {
+                    let captured = screen.stop();
+                    let _ = fs::remove_dir_all(captured.spool_dir);
+                }
                 return Err(err.to_string());
             }
         }
@@ -656,10 +742,11 @@ impl AppBackend {
         let keep_awake = platform::KeepAwakeGuard::acquire();
         *self.active_recording.lock().unwrap() = Some(ActiveRecordingContext {
             conversation_id,
-            started_at: Instant::now(),
+            started_at: rec_started_at,
             created_at_ms,
             live_turns,
             live_transcriber: live_transcriber_slot,
+            screen_session,
             stop_ticker: Arc::clone(&stop_ticker),
             _keep_awake: keep_awake,
         });
@@ -713,6 +800,7 @@ impl AppBackend {
             .take()
             .ok_or_else(|| "No active recording".to_owned())?;
         ctx.stop_ticker.store(true, Ordering::Release);
+        let captured_visual = ctx.screen_session.as_ref().map(|s| s.stop());
 
         let id_str = sealed.conversation_id.to_string();
         let ui_lang = self.settings.lock().unwrap().ui_language.clone();
@@ -744,7 +832,21 @@ impl AppBackend {
                 })?;
 
         let _ = fs::remove_dir_all(self.data_root.join(SPOOL_DIR).join(&id_str));
-        let storage_bytes = materialized.microphone.bytes + materialized.system.bytes;
+        if let Some(visual) = captured_visual {
+            if !visual.vad_markers.is_empty() {
+                self.pending_vad_markers
+                    .lock()
+                    .unwrap()
+                    .insert(id_str.clone(), visual.vad_markers.clone());
+            }
+            let _ = self.finalize_visual_mvp(ctx.conversation_id, &visual);
+            let _ = fs::remove_dir_all(&visual.spool_dir);
+        }
+        let rec_dir = self.recording_dir(&id_str);
+        let storage_bytes = materialized.microphone.bytes
+            + materialized.system.bytes
+            + path_size_bytes(&rec_dir.join("screenshots"))
+            + path_size_bytes(&rec_dir.join("filmstrip"));
         let default_title = self.default_recording_title(ctx.created_at_ms, &ui_lang);
 
         self.upsert_recording_row(
@@ -781,6 +883,7 @@ impl AppBackend {
             match finished {
                 Ok(turns) => {
                     self.save_transcript_files(&id_str, &default_title, &turns)?;
+                    let _ = self.align_recording_screenshots(&id_str, &turns);
                     self.update_recording_status(&id_str, "ready", None)?;
                     let settings = self.settings.lock().unwrap().clone();
                     self.maybe_trigger_post_transcription_ai(id_str.clone(), &turns, &settings);
@@ -1050,10 +1153,13 @@ impl AppBackend {
                 .map(str::trim)
                 .filter(|t| !t.is_empty() && !is_default_title(Some(t)))
                 .map(str::to_owned);
-            let memory = {
+            let mut memory = {
                 let conn = this.db.lock().unwrap();
                 graph::build_memory_context(&conn, &conversation_id, hint_title.as_deref(), &turns)
             };
+            if settings.screen_capture.auto_link_ai {
+                memory.visual_context = this.build_visual_context_lines(&conversation_id);
+            }
             let stage_this = Arc::clone(&this);
             let on_stage = move |stage: String| {
                 *stage_this.analysis_stage.lock().unwrap() = Some(stage);
@@ -1327,6 +1433,7 @@ impl AppBackend {
                         let _ = this.update_recording_status(&conversation_id, "error", Some(&err));
                         *this.last_error.lock().unwrap() = Some(err);
                     } else {
+                        let _ = this.align_recording_screenshots(&conversation_id, &turns);
                         let _ = this.update_recording_status(&conversation_id, "ready", None);
                         let current_settings = this.settings.lock().unwrap().clone();
                         let (notif_title, notif_body) = if current_settings.ui_language == "en" {
@@ -1431,6 +1538,11 @@ impl AppBackend {
             )
             .map_err(|e| e.to_string())?;
             tx.execute(
+                "DELETE FROM screenshots WHERE conversation_id = ?1",
+                params![conversation_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
                 "DELETE FROM recordings WHERE id = ?1",
                 params![conversation_id],
             )
@@ -1439,6 +1551,7 @@ impl AppBackend {
         }
         let _ = fs::remove_dir_all(self.recording_dir(&conversation_id));
         let _ = fs::remove_dir_all(self.data_root.join(SPOOL_DIR).join(&conversation_id));
+        let _ = fs::remove_dir_all(self.data_root.join(SPOOL_VISUAL_DIR).join(&conversation_id));
         let _ = fs::remove_dir_all(self.data_root.join("audio-cache").join(&conversation_id));
 
         let next_selected = {
@@ -1873,6 +1986,7 @@ impl AppBackend {
 
         let spool_bytes = if self.active_recording.lock().unwrap().is_none() {
             path_size_bytes(&self.data_root.join(SPOOL_DIR))
+                + path_size_bytes(&self.data_root.join(SPOOL_VISUAL_DIR))
         } else {
             0
         };
@@ -1883,6 +1997,23 @@ impl AppBackend {
                 kind: "cache".to_owned(),
                 label: "Temp cache & spool".to_owned(),
                 bytes: cache_bytes,
+                active: false,
+            });
+        }
+
+        let filmstrip_bytes: u64 = fs::read_dir(self.data_root.join(RECORDINGS_DIR))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| path_size_bytes(&entry.path().join("filmstrip")))
+            .sum();
+        if filmstrip_bytes > 0 {
+            items.push(StorageItem {
+                id: "cache:filmstrip".to_owned(),
+                kind: "cache".to_owned(),
+                label: "Screen filmstrip cache".to_owned(),
+                bytes: filmstrip_bytes,
                 active: false,
             });
         }
@@ -1906,6 +2037,7 @@ impl AppBackend {
             WhisperEngine,
             SherpaEngine,
             TempCache,
+            FilmstripCache,
         }
 
         let mut targets = Vec::with_capacity(item_ids.len());
@@ -1921,6 +2053,8 @@ impl AppBackend {
                 targets.push(CleanupTarget::SherpaEngine);
             } else if trimmed == "cache:spool" {
                 targets.push(CleanupTarget::TempCache);
+            } else if trimmed == "cache:filmstrip" {
+                targets.push(CleanupTarget::FilmstripCache);
             } else {
                 return Err(format!("Unknown storage item id: {trimmed}"));
             }
@@ -1958,9 +2092,28 @@ impl AppBackend {
                             .map_err(|e| format!("Failed to clean spool dir: {e}"))?;
                     }
                     fs::create_dir_all(&spool_dir).map_err(|e| e.to_string())?;
+                    let visual_dir = self.data_root.join(SPOOL_VISUAL_DIR);
+                    if visual_dir.exists() {
+                        fs::remove_dir_all(&visual_dir)
+                            .map_err(|e| format!("Failed to clean visual spool dir: {e}"))?;
+                    }
+                    fs::create_dir_all(&visual_dir).map_err(|e| e.to_string())?;
                     self.assets
                         .remove_part_files()
                         .map_err(|e| format!("Failed to clean partial files: {e}"))?;
+                }
+                CleanupTarget::FilmstripCache => {
+                    if let Ok(entries) = fs::read_dir(self.data_root.join(RECORDINGS_DIR)) {
+                        for entry in entries.filter_map(Result::ok) {
+                            let film = entry.path().join("filmstrip");
+                            if film.is_dir() {
+                                let _ = fs::remove_dir_all(&film);
+                            }
+                            if let Some(id_str) = entry.file_name().to_str() {
+                                self.refresh_recording_storage_bytes(id_str);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2233,6 +2386,9 @@ impl AppBackend {
             if let Some(live) = ctx.live_transcriber.lock().unwrap().take() {
                 live.abort();
             }
+            if let Some(screen) = ctx.screen_session {
+                let _ = screen.stop();
+            }
         }
         self.server_manager.stop();
         self.llama_manager.shutdown();
@@ -2343,6 +2499,449 @@ impl AppBackend {
         serde_json::from_slice::<TranscriptV1>(&bytes)
             .map(|doc| doc.turns)
             .unwrap_or_default()
+    }
+
+    pub fn capture_screenshot_now(&self) -> Result<(String, ScreenshotEntry), String> {
+        let (conv_id, started_at, session) = {
+            let guard = self.active_recording.lock().unwrap();
+            let Some(ctx) = guard.as_ref() else {
+                return Err("No active recording".to_owned());
+            };
+            let Some(session) = ctx.screen_session.clone() else {
+                return Err(
+                    "Screen capture is disabled in Settings (choose Manual or Auto)".to_owned(),
+                );
+            };
+            (ctx.conversation_id.to_string(), ctx.started_at, session)
+        };
+
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        let frame = session.capture_manual(elapsed_ms)?;
+        let entry = spool_frame_to_entry(&frame, format!("spool-visual/{}", frame.file_name));
+        self.emit_current();
+        Ok((conv_id, entry))
+    }
+
+    pub fn toggle_screen_capture_pause(&self) -> Result<DesktopViewState, String> {
+        let session = {
+            let guard = self.active_recording.lock().unwrap();
+            let Some(ctx) = guard.as_ref() else {
+                return Err("No active recording".to_owned());
+            };
+            ctx.screen_session
+                .clone()
+                .ok_or_else(|| "Screen capture is disabled".to_owned())?
+        };
+        session.toggle_paused();
+        Ok(self.emit_current())
+    }
+
+    pub fn save_live_screenshot_annotations(
+        &self,
+        conversation_id: &str,
+        screenshot_id: &str,
+        annotations: AnnotationsV1,
+        caption: Option<String>,
+    ) -> Result<(), String> {
+        let session = {
+            let guard = self.active_recording.lock().unwrap();
+            guard
+                .as_ref()
+                .filter(|ctx| ctx.conversation_id.to_string() == conversation_id)
+                .and_then(|ctx| ctx.screen_session.clone())
+        };
+        if let Some(session) = session {
+            session.update_frame_annotations(screenshot_id, annotations, caption)?;
+            self.emit_current();
+            return Ok(());
+        }
+        // Fallback if recording already stopped while quick-annotate HUD was open
+        self.update_screenshot_annotations(
+            conversation_id.to_owned(),
+            screenshot_id.to_owned(),
+            annotations,
+            caption,
+        )?;
+        Ok(())
+    }
+
+    pub fn get_live_screenshot_entry(
+        &self,
+        conversation_id: &str,
+        screenshot_id: &str,
+    ) -> Option<ScreenshotEntry> {
+        let frames = {
+            let guard = self.active_recording.lock().unwrap();
+            guard
+                .as_ref()
+                .filter(|ctx| ctx.conversation_id.to_string() == conversation_id)
+                .and_then(|ctx| ctx.screen_session.as_ref())
+                .map(|s| s.frames_snapshot())
+        };
+        if let Some(frames) = frames {
+            if let Some(frame) = frames.into_iter().find(|f| f.id == screenshot_id) {
+                return Some(spool_frame_to_entry(
+                    &frame,
+                    format!("spool-visual/{}", frame.file_name),
+                ));
+            }
+        }
+        self.load_screenshots(conversation_id)
+            .into_iter()
+            .find(|s| s.id == screenshot_id)
+    }
+
+    pub fn update_screenshot_annotations(
+        &self,
+        conversation_id: String,
+        screenshot_id: String,
+        annotations: AnnotationsV1,
+        caption: Option<String>,
+    ) -> Result<DesktopViewState, String> {
+        let conv_id = ConversationId::parse(&conversation_id).map_err(|e| e.to_string())?;
+        let mut entries = self.load_screenshots(&conversation_id);
+        let Some(entry) = entries.iter_mut().find(|s| s.id == screenshot_id) else {
+            return Err("Screenshot not found".to_owned());
+        };
+        entry.annotations = annotations;
+        entry.caption = caption
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+        entry.pinned = true;
+        if entry.status != ScreenshotStatus::Promoted {
+            self.promote_entry_file(&conversation_id, entry)?;
+        }
+        let doc = ScreenshotsV1::new(conv_id, entries);
+        self.save_screenshots_doc(&conversation_id, &doc)?;
+        Ok(self.emit_current())
+    }
+
+    pub fn set_screenshot_status(
+        &self,
+        conversation_id: String,
+        screenshot_id: String,
+        status: ScreenshotStatus,
+    ) -> Result<DesktopViewState, String> {
+        let conv_id = ConversationId::parse(&conversation_id).map_err(|e| e.to_string())?;
+        let mut entries = self.load_screenshots(&conversation_id);
+        let Some(entry) = entries.iter_mut().find(|s| s.id == screenshot_id) else {
+            return Err("Screenshot not found".to_owned());
+        };
+        match status {
+            ScreenshotStatus::Promoted => {
+                entry.pinned = true;
+                self.promote_entry_file(&conversation_id, entry)?;
+            }
+            ScreenshotStatus::Filmstrip => {
+                entry.pinned = false;
+                entry.status = ScreenshotStatus::Filmstrip;
+            }
+            ScreenshotStatus::Dismissed => {
+                entry.pinned = false;
+                entry.status = ScreenshotStatus::Dismissed;
+            }
+        }
+        let doc = ScreenshotsV1::new(conv_id, entries);
+        self.save_screenshots_doc(&conversation_id, &doc)?;
+        self.refresh_recording_storage_bytes(&conversation_id);
+        Ok(self.emit_current())
+    }
+
+    pub fn flattened_screenshot_rgba(
+        &self,
+        conversation_id: &str,
+        screenshot_id: &str,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        ConversationId::parse(conversation_id).map_err(|e| e.to_string())?;
+        let entries = self.load_screenshots(conversation_id);
+        let entry = entries
+            .into_iter()
+            .find(|s| s.id == screenshot_id)
+            .ok_or_else(|| "Screenshot not found".to_owned())?;
+        let img_path = self
+            .recording_dir(conversation_id)
+            .join(&entry.relative_path);
+        let bytes = fs::read(&img_path).map_err(|e| format!("Read screenshot image: {e}"))?;
+        flatten_annotated_image(&bytes, &entry.annotations, None)
+    }
+
+    pub fn live_screenshot_context(
+        &self,
+        conversation_id: &str,
+        screenshot_id: &str,
+    ) -> Result<(ScreenshotEntry, Option<String>, String), String> {
+        ConversationId::parse(conversation_id).map_err(|e| e.to_string())?;
+        let entry = self
+            .get_live_screenshot_entry(conversation_id, screenshot_id)
+            .ok_or_else(|| "Screenshot not found".to_owned())?;
+        let audio_base_url = self
+            .audio_server
+            .as_ref()
+            .map(|server| server.base_url().to_owned());
+        let ui_language = self.settings.lock().unwrap().ui_language.clone();
+        Ok((entry, audio_base_url, ui_language))
+    }
+
+    pub fn analyze_screenshot_visual(
+        &self,
+        conversation_id: String,
+        screenshot_id: String,
+    ) -> Result<DesktopViewState, String> {
+        let conv_id = ConversationId::parse(&conversation_id).map_err(|e| e.to_string())?;
+        let mut settings = self.settings.lock().unwrap().clone();
+        self.ensure_managed_llama_running(&mut settings.ai, settings.backend)?;
+
+        let mut entries = self.load_screenshots(&conversation_id);
+        let Some(entry) = entries.iter().find(|s| s.id == screenshot_id) else {
+            return Err("Screenshot not found".to_owned());
+        };
+        let img_path = self
+            .recording_dir(&conversation_id)
+            .join(&entry.relative_path);
+        let raw_bytes = fs::read(&img_path).map_err(|e| format!("Read screenshot image: {e}"))?;
+        // Always bake destructive redactions + annotations before any VLM upload.
+        let flattened = flatten_annotated_jpeg(&raw_bytes, &entry.annotations, Some(1024), 82)?;
+        let context_hint = [
+            entry.app_name.as_deref().unwrap_or(""),
+            entry.window_title.as_deref().unwrap_or(""),
+            entry.ocr_text.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+
+        let description = ai::analyze_screenshot_image(
+            &settings.ai,
+            &flattened,
+            &context_hint,
+            &settings.ui_language,
+        )?;
+
+        if let Some(target) = entries.iter_mut().find(|s| s.id == screenshot_id) {
+            target.caption = Some(description);
+            target.pinned = true;
+            if target.status != ScreenshotStatus::Promoted {
+                self.promote_entry_file(&conversation_id, target)?;
+            }
+        }
+        let doc = ScreenshotsV1::new(conv_id, entries);
+        self.save_screenshots_doc(&conversation_id, &doc)?;
+        Ok(self.emit_current())
+    }
+
+    fn build_visual_context_lines(&self, conversation_id: &str) -> Vec<String> {
+        self.load_screenshots(conversation_id)
+            .into_iter()
+            .filter(|s| s.status == ScreenshotStatus::Promoted || s.pinned)
+            .take(12)
+            .filter_map(|s| {
+                let ts = voxi_whisper::format_timestamp_mm_ss(s.timestamp_ms);
+                let title = [
+                    s.app_name.as_deref().unwrap_or(""),
+                    s.window_title.as_deref().unwrap_or(""),
+                ]
+                .into_iter()
+                .filter(|v| !v.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" — ");
+                let snippet: String = s
+                    .caption
+                    .as_deref()
+                    .or(s.ocr_text.as_deref())
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(160)
+                    .collect();
+                if title.is_empty() && snippet.is_empty() {
+                    return None;
+                }
+                if snippet.is_empty() {
+                    Some(format!("[{ts}] {title}"))
+                } else if title.is_empty() {
+                    Some(format!("[{ts}] {snippet}"))
+                } else {
+                    Some(format!("[{ts}] {title}: {snippet}"))
+                }
+            })
+            .collect()
+    }
+
+    fn promote_entry_file(
+        &self,
+        conversation_id: &str,
+        entry: &mut ScreenshotEntry,
+    ) -> Result<(), String> {
+        let rec_dir = self.recording_dir(conversation_id);
+        let shots_dir = rec_dir.join("screenshots");
+        fs::create_dir_all(&shots_dir).map_err(|e| e.to_string())?;
+        let file_name = Path::new(&entry.relative_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.jpg", entry.id));
+        let dst = shots_dir.join(&file_name);
+        let src = rec_dir.join(&entry.relative_path);
+        if src != dst && src.is_file() && !dst.is_file() {
+            fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        }
+        entry.relative_path = format!("screenshots/{file_name}");
+        entry.status = ScreenshotStatus::Promoted;
+        Ok(())
+    }
+
+    fn finalize_visual_mvp(
+        &self,
+        conversation_id: ConversationId,
+        visual: &CapturedVisualSession,
+    ) -> Result<(), String> {
+        if visual.frames.is_empty() {
+            return Ok(());
+        }
+        let id_str = conversation_id.to_string();
+        let rec_dir = self.recording_dir(&id_str);
+        let shots_dir = rec_dir.join("screenshots");
+        fs::create_dir_all(&shots_dir).map_err(|e| e.to_string())?;
+
+        let mut entries = Vec::with_capacity(visual.frames.len());
+        for frame in &visual.frames {
+            let src = visual.spool_dir.join("frames").join(&frame.file_name);
+            let dst = shots_dir.join(&frame.file_name);
+            if src.is_file() && fs::rename(&src, &dst).is_err() {
+                fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+            }
+            entries.push(spool_frame_to_entry(
+                frame,
+                format!("screenshots/{}", frame.file_name),
+            ));
+        }
+
+        let doc = ScreenshotsV1::new(conversation_id, entries);
+        self.save_screenshots_doc(&id_str, &doc)
+    }
+
+    pub fn align_recording_screenshots(
+        &self,
+        conversation_id: &str,
+        turns: &[TranscriptTurn],
+    ) -> Result<(), String> {
+        let conv_id = ConversationId::parse(conversation_id).map_err(|e| e.to_string())?;
+        let settings = self.settings.lock().unwrap().screen_capture.clone();
+        let vad_markers = self
+            .pending_vad_markers
+            .lock()
+            .unwrap()
+            .remove(conversation_id)
+            .unwrap_or_default();
+        let rec_dir = self.recording_dir(conversation_id);
+        let Some(aligned) =
+            align_and_prune_recording_dir(conv_id, &rec_dir, turns, &vad_markers, &settings)?
+        else {
+            return Ok(());
+        };
+        self.save_screenshots_doc(conversation_id, &aligned.screenshots)?;
+        self.refresh_recording_storage_bytes(conversation_id);
+        let _ = prune_filmstrip_storage(
+            &self.data_root.join(RECORDINGS_DIR),
+            settings.filmstrip_retention_days,
+            settings.disk_budget_mb,
+        );
+        Ok(())
+    }
+
+    fn save_screenshots_doc(&self, id: &str, doc: &ScreenshotsV1) -> Result<(), String> {
+        ConversationId::parse(id).map_err(|e| e.to_string())?;
+        let dir = self.recording_dir(id);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        let json_str = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!("{SCREENSHOTS_FILE}.part"));
+        fs::write(&tmp, json_str).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, dir.join(SCREENSHOTS_FILE)).map_err(|e| e.to_string())?;
+
+        let conn = self.db.lock().unwrap();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM screenshots WHERE conversation_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        for item in &doc.items {
+            let trigger_str = match item.trigger {
+                voxi_domain::ScreenshotTrigger::Auto => "auto",
+                voxi_domain::ScreenshotTrigger::Manual => "manual",
+            };
+            let status_str = match item.status {
+                ScreenshotStatus::Promoted => "promoted",
+                ScreenshotStatus::Filmstrip => "filmstrip",
+                ScreenshotStatus::Dismissed => "dismissed",
+            };
+            let annotations_json =
+                serde_json::to_string(&item.annotations).map_err(|e| e.to_string())?;
+            let has_redaction = i32::from(item.annotations.has_redaction());
+            tx.execute(
+                "INSERT INTO screenshots (
+                    id, conversation_id, timestamp_ms, end_timestamp_ms, relative_path, filmstrip_path,
+                    width, height, app_name, window_title, trigger, status, score_bps, pinned,
+                    caption, ocr_text, linked_turn_index, annotations_json, has_redaction
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    item.id,
+                    id,
+                    item.timestamp_ms as i64,
+                    item.end_timestamp_ms as i64,
+                    item.relative_path,
+                    item.filmstrip_path,
+                    item.width as i64,
+                    item.height as i64,
+                    item.app_name,
+                    item.window_title,
+                    trigger_str,
+                    status_str,
+                    i64::from(item.score_bps),
+                    i32::from(item.pinned),
+                    item.caption,
+                    item.ocr_text,
+                    item.linked_turn_index.map(i64::from),
+                    annotations_json,
+                    has_redaction,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        graph::sync_screenshots_fts(&tx, id, &doc.items)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn load_screenshots(&self, id: &str) -> Vec<ScreenshotEntry> {
+        if ConversationId::parse(id).is_err() {
+            return Vec::new();
+        }
+        let path = self.recording_dir(id).join(SCREENSHOTS_FILE);
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(doc) = serde_json::from_slice::<ScreenshotsV1>(&bytes) {
+                return doc.items;
+            }
+        }
+        Vec::new()
+    }
+
+    fn refresh_recording_storage_bytes(&self, id: &str) {
+        let dir = self.recording_dir(id);
+        let bytes = path_size_bytes(&dir.join("microphone.flac"))
+            + path_size_bytes(&dir.join("system.flac"))
+            + path_size_bytes(&dir.join("screenshots"))
+            + path_size_bytes(&dir.join("filmstrip"));
+        if let Ok(conn) = self.db.lock() {
+            let _ = conn.execute(
+                "UPDATE recordings SET storage_bytes = ?1 WHERE id = ?2",
+                params![bytes as i64, id],
+            );
+        }
     }
 
     fn save_analysis_files(
@@ -2624,6 +3223,33 @@ impl AppBackend {
     }
 }
 
+fn spool_frame_to_entry(frame: &SpoolVisualFrame, relative_path: String) -> ScreenshotEntry {
+    ScreenshotEntry {
+        id: frame.id.clone(),
+        timestamp_ms: frame.timestamp_ms,
+        end_timestamp_ms: frame.end_timestamp_ms,
+        intervals: frame.intervals.clone(),
+        relative_path,
+        filmstrip_path: None,
+        width: frame.width,
+        height: frame.height,
+        app_name: frame.app_name.clone(),
+        window_title: frame.window_title.clone(),
+        trigger: frame.trigger,
+        status: ScreenshotStatus::Promoted,
+        score_bps: if frame.trigger == voxi_domain::ScreenshotTrigger::Manual || frame.pinned {
+            10_000
+        } else {
+            7_500
+        },
+        pinned: frame.pinned,
+        caption: frame.caption.clone(),
+        ocr_text: None,
+        linked_turn_index: None,
+        annotations: frame.annotations.clone(),
+    }
+}
+
 fn load_settings(path: &Path) -> AppSettings {
     fs::read(path)
         .ok()
@@ -2788,5 +3414,221 @@ mod tests {
             updated.settings.engine_models.get("whisper"),
             Some(&voxi_whisper::ModelId::Small)
         );
+    }
+
+    #[test]
+    fn manages_screenshot_annotations_promotion_filmstrip_cleanup_and_delete() {
+        use std::sync::Arc;
+        use voxi_domain::{
+            AnnotationItem, AnnotationsV1, ConversationId, RedactStyle, ScreenshotEntry,
+            ScreenshotInterval, ScreenshotStatus, ScreenshotTrigger, ScreenshotsV1,
+        };
+        use voxi_screen_capture::session::encode_rgba_to_jpeg;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend =
+            super::AppBackend::open(tmp.path().to_path_buf(), Arc::new(super::NullEmitter))
+                .unwrap();
+        let conv_id = ConversationId::new();
+        let id = conv_id.to_string();
+        backend
+            .upsert_recording_row(
+                &id,
+                "Screen Call",
+                1_700_000_000_000,
+                30_000,
+                "ready",
+                0,
+                None,
+            )
+            .unwrap();
+        backend.select_recording(id.clone()).unwrap();
+
+        let rec_dir = backend.recording_dir(&id);
+        std::fs::create_dir_all(rec_dir.join("filmstrip")).unwrap();
+        let rgba = vec![200u8; 160 * 90 * 4];
+        let jpg = encode_rgba_to_jpeg(&rgba, 160, 90, 82).unwrap();
+        std::fs::write(rec_dir.join("filmstrip/s_1000.jpg"), &jpg).unwrap();
+
+        let doc = ScreenshotsV1::new(
+            conv_id,
+            vec![ScreenshotEntry {
+                id: "s_1000".to_owned(),
+                timestamp_ms: 1_000,
+                end_timestamp_ms: 5_000,
+                intervals: vec![ScreenshotInterval {
+                    start_ms: 1_000,
+                    end_ms: 5_000,
+                }],
+                relative_path: "filmstrip/s_1000.jpg".to_owned(),
+                filmstrip_path: Some("filmstrip/s_1000.jpg".to_owned()),
+                width: 160,
+                height: 90,
+                app_name: Some("Figma".to_owned()),
+                window_title: Some("UI".to_owned()),
+                trigger: ScreenshotTrigger::Auto,
+                status: ScreenshotStatus::Filmstrip,
+                score_bps: 4000,
+                pinned: false,
+                caption: None,
+                ocr_text: Some("Login Secret".to_owned()),
+                linked_turn_index: None,
+                annotations: AnnotationsV1::default(),
+            }],
+        );
+        backend.save_screenshots_doc(&id, &doc).unwrap();
+        assert!(backend
+            .list_storage_items()
+            .iter()
+            .any(|item| item.id == "cache:filmstrip"));
+
+        // Annotating promotes from filmstrip -> screenshots and bakes redactions on flatten.
+        let ann = AnnotationsV1 {
+            schema_version: 1,
+            items: vec![AnnotationItem::Redact {
+                id: "r1".to_owned(),
+                x: 0.0,
+                y: 0.0,
+                w: 0.5,
+                h: 0.5,
+                style: RedactStyle::Solid,
+            }],
+        };
+        let state = backend
+            .update_screenshot_annotations(
+                id.clone(),
+                "s_1000".to_owned(),
+                ann,
+                Some("API token hidden".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(state.screenshots[0].status, ScreenshotStatus::Promoted);
+        assert!(state.screenshots[0].pinned);
+        assert!(rec_dir.join("screenshots/s_1000.jpg").is_file());
+
+        let (fw, fh, flat_rgba) = backend.flattened_screenshot_rgba(&id, "s_1000").unwrap();
+        assert_eq!((fw, fh), (160, 90));
+        assert!(flat_rgba[0] < 25);
+
+        backend
+            .delete_storage_items(vec!["cache:filmstrip".to_owned()])
+            .unwrap();
+        assert!(!rec_dir.join("filmstrip").exists());
+
+        backend.delete_recording(id.clone()).unwrap();
+        assert!(backend.load_screenshots(&id).is_empty());
+    }
+
+    #[test]
+    fn post_call_alignment_promotes_deictic_and_demotes_flash_to_filmstrip() {
+        use std::sync::Arc;
+        use voxi_domain::{
+            AnnotationsV1, ConversationId, ScreenshotEntry, ScreenshotInterval, ScreenshotStatus,
+            ScreenshotTrigger, ScreenshotsV1, TrackRole, TranscriptTurn,
+        };
+        use voxi_screen_capture::session::encode_rgba_to_jpeg;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend =
+            super::AppBackend::open(tmp.path().to_path_buf(), Arc::new(super::NullEmitter))
+                .unwrap();
+        let mut settings = backend.snapshot().settings;
+        settings.screen_capture.ocr_enabled = false;
+        backend.update_settings(settings).unwrap();
+
+        let conv_id = ConversationId::new();
+        let id = conv_id.to_string();
+        backend
+            .upsert_recording_row(
+                &id,
+                "Alignment Call",
+                1_700_000_000_000,
+                40_000,
+                "ready",
+                0,
+                None,
+            )
+            .unwrap();
+        let rec_dir = backend.recording_dir(&id);
+        std::fs::create_dir_all(rec_dir.join("screenshots")).unwrap();
+
+        let rgba = vec![140u8; 320 * 180 * 4];
+        let jpg = encode_rgba_to_jpeg(&rgba, 320, 180, 82).unwrap();
+        std::fs::write(rec_dir.join("screenshots/s_1000.jpg"), &jpg).unwrap();
+        std::fs::write(rec_dir.join("screenshots/s_15000.jpg"), &jpg).unwrap();
+
+        let doc = ScreenshotsV1::new(
+            conv_id,
+            vec![
+                ScreenshotEntry {
+                    id: "s_1000".to_owned(),
+                    timestamp_ms: 1_000,
+                    end_timestamp_ms: 1_500,
+                    intervals: vec![ScreenshotInterval {
+                        start_ms: 1_000,
+                        end_ms: 1_500,
+                    }],
+                    relative_path: "screenshots/s_1000.jpg".to_owned(),
+                    filmstrip_path: None,
+                    width: 320,
+                    height: 180,
+                    app_name: Some("Finder".to_owned()),
+                    window_title: Some("Desktop".to_owned()),
+                    trigger: ScreenshotTrigger::Auto,
+                    status: ScreenshotStatus::Promoted,
+                    score_bps: 7500,
+                    pinned: false,
+                    caption: None,
+                    ocr_text: None,
+                    linked_turn_index: None,
+                    annotations: AnnotationsV1::default(),
+                },
+                ScreenshotEntry {
+                    id: "s_15000".to_owned(),
+                    timestamp_ms: 15_000,
+                    end_timestamp_ms: 25_000,
+                    intervals: vec![ScreenshotInterval {
+                        start_ms: 15_000,
+                        end_ms: 25_000,
+                    }],
+                    relative_path: "screenshots/s_15000.jpg".to_owned(),
+                    filmstrip_path: None,
+                    width: 320,
+                    height: 180,
+                    app_name: Some("Figma".to_owned()),
+                    window_title: Some("Architecture Diagram".to_owned()),
+                    trigger: ScreenshotTrigger::Auto,
+                    status: ScreenshotStatus::Promoted,
+                    score_bps: 7500,
+                    pinned: false,
+                    caption: None,
+                    ocr_text: None,
+                    linked_turn_index: None,
+                    annotations: AnnotationsV1::default(),
+                },
+            ],
+        );
+        backend.save_screenshots_doc(&id, &doc).unwrap();
+
+        let turns = vec![TranscriptTurn {
+            start_ms: 15_200,
+            end_ms: 18_500,
+            speaker: "Я".to_owned(),
+            track: TrackRole::Microphone,
+            text: "Смотри сюда на этот график и диаграмму".to_owned(),
+        }];
+        backend.align_recording_screenshots(&id, &turns).unwrap();
+
+        let aligned = backend.load_screenshots(&id);
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].status, ScreenshotStatus::Filmstrip);
+        assert_eq!(aligned[0].relative_path, "filmstrip/s_1000.jpg");
+        assert!(rec_dir.join("filmstrip/s_1000.jpg").is_file());
+        assert!(!rec_dir.join("screenshots/s_1000.jpg").exists());
+
+        assert_eq!(aligned[1].status, ScreenshotStatus::Promoted);
+        assert_eq!(aligned[1].relative_path, "screenshots/s_15000.jpg");
+        assert_eq!(aligned[1].linked_turn_index, Some(0));
+        assert!(rec_dir.join("screenshots/s_15000.jpg").is_file());
     }
 }

@@ -13,7 +13,9 @@ import { getStrings } from "../i18n";
 import {
   audioTrackUrl,
   formatMmSs,
+  screenshotImageUrl,
   type AudioTracksAvailability,
+  type ScreenshotEntry,
   type TranscriptTurn,
 } from "../model";
 import { IconPause, IconPlay } from "./icons";
@@ -30,9 +32,11 @@ export interface AudioPlayerProps {
   audioTracks: AudioTracksAvailability;
   durationMs: number;
   turns?: readonly TranscriptTurn[];
+  screenshots?: readonly ScreenshotEntry[];
   seekRequest: SeekRequest | null;
   uiLanguage?: string;
   onTimeChange?: (ms: number, playing: boolean) => void;
+  onSelectScreenshot?: (screenshot: ScreenshotEntry) => void;
 }
 
 const PLAYER_SPEED_KEY = "voxi.player_speed";
@@ -263,9 +267,11 @@ export function AudioPlayer({
   audioTracks,
   durationMs,
   turns = [],
+  screenshots = [],
   seekRequest,
   uiLanguage,
   onTimeChange,
+  onSelectScreenshot,
 }: AudioPlayerProps) {
   const s = getStrings(uiLanguage).transcript;
   const isDemo = getDemoPreset() !== null;
@@ -308,6 +314,7 @@ export function AudioPlayer({
   const [mediaDurationMs, setMediaDurationMs] = useState(durationMs);
   const [micMuted, setMicMuted] = useState(false);
   const [sysMuted, setSysMuted] = useState(false);
+  const [hoveredShotId, setHoveredShotId] = useState<string | null>(null);
   const [speedIdx, setSpeedIdx] = useState(readSavedSpeedIdx);
   const [micReady, setMicReady] = useState(!audioTracks.microphone);
   const [sysReady, setSysReady] = useState(!audioTracks.system);
@@ -1078,6 +1085,51 @@ export function AudioPlayer({
           style={{ left: `${progressPct.toFixed(3)}%` }}
           aria-hidden="true"
         />
+
+        {screenshots
+          .filter((shot) => shot.status === "promoted" || shot.pinned)
+          .map((shot) => {
+            const pct =
+              effectiveDurationMs > 0
+                ? Math.min(99, Math.max(1, (shot.timestamp_ms / effectiveDurationMs) * 100))
+                : 50;
+            const thumbUrl = screenshotImageUrl(
+              audioBaseUrl,
+              conversationId,
+              shot.relative_path,
+            );
+            const isManualOrMarked =
+              shot.trigger === "manual" ||
+              shot.pinned ||
+              shot.annotations.items.length > 0;
+            return (
+              <button
+                key={shot.id}
+                type="button"
+                className={`audio-wave__shot-tick${isManualOrMarked ? " is-manual" : ""}`}
+                style={{ left: `${pct.toFixed(3)}%` }}
+                title={`${formatMmSs(shot.timestamp_ms)}${shot.window_title ? ` · ${shot.window_title}` : ""}`}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                }}
+                onMouseEnter={() => setHoveredShotId(shot.id)}
+                onMouseLeave={() =>
+                  setHoveredShotId((cur) => (cur === shot.id ? null : cur))
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectScreenshot?.(shot);
+                }}
+              >
+                {hoveredShotId === shot.id && thumbUrl && (
+                  <span className="audio-wave__shot-preview" aria-hidden="true">
+                    <img src={thumbUrl} alt="" />
+                    <span>{formatMmSs(shot.timestamp_ms)}</span>
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
         {hoverPct !== null && (
           <>

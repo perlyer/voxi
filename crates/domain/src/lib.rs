@@ -1,6 +1,7 @@
 mod analysis;
 mod ids;
 mod manifest;
+mod screenshots;
 mod transcript;
 
 use serde::{Deserialize, Deserializer, Serializer};
@@ -8,6 +9,10 @@ use serde::{Deserialize, Deserializer, Serializer};
 pub use analysis::{AnalysisActionItem, AnalysisEntity, AnalysisKeyPoint, AnalysisV1};
 pub use ids::{ConversationId, TimestampNs, TrackRole, VoxiError};
 pub use manifest::{ArtifactV1, ManifestV1};
+pub use screenshots::{
+    AnnotationItem, AnnotationsV1, RedactStyle, ScreenshotEntry, ScreenshotInterval,
+    ScreenshotStatus, ScreenshotTrigger, ScreenshotsV1,
+};
 pub use transcript::{TranscriptTurn, TranscriptV1};
 
 pub(crate) fn deserialize_v1_schema_version<'de, D>(deserializer: D) -> Result<u32, D::Error>

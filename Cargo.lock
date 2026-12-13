@@ -1733,6 +1733,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4418,7 +4420,7 @@ dependencies = [
 
 [[package]]
 name = "voxi-desktop"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -4439,6 +4441,7 @@ dependencies = [
  "voxi-capture-windows",
  "voxi-domain",
  "voxi-recorder",
+ "voxi-screen-capture",
  "voxi-storage",
  "voxi-whisper",
 ]
@@ -4467,6 +4470,21 @@ dependencies = [
  "tempfile",
  "tokio",
  "voxi-capture-api",
+ "voxi-domain",
+ "voxi-storage",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "voxi-screen-capture"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "voxi-capture-macos",
  "voxi-domain",
  "voxi-storage",
  "windows-sys 0.52.0",

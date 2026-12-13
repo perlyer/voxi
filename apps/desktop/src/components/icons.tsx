@@ -570,3 +570,49 @@ export function IconExport() {
     </svg>
   );
 }
+
+export function IconMonitor() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <rect
+        x="2"
+        y="2.5"
+        width="12"
+        height="8.5"
+        rx="1.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+      />
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        d="M6 13.5 H10 M8 11 V13.5"
+      />
+    </svg>
+  );
+}
+
+export function IconCamera() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+        d="M2.5 5.2 A1.2 1.2 0 0 1 3.7 4 H5.4 L6.4 2.7 H9.6 L10.6 4 H12.3 A1.2 1.2 0 0 1 13.5 5.2 V11.8 A1.2 1.2 0 0 1 12.3 13 H3.7 A1.2 1.2 0 0 1 2.5 11.8 Z"
+      />
+      <circle
+        cx="8"
+        cy="8.4"
+        r="2.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+    </svg>
+  );
+}

@@ -245,6 +245,7 @@ pub struct RelatedCallContext {
 pub struct AiMemoryContext {
     pub known_entities: Vec<(String, String)>,
     pub related_calls: Vec<RelatedCallContext>,
+    pub visual_context: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -487,7 +488,10 @@ pub fn chunk_transcript_lines(lines: &[String], max_chars: usize) -> Vec<String>
 }
 
 pub fn format_memory_context_block(memory: &AiMemoryContext) -> String {
-    if memory.known_entities.is_empty() && memory.related_calls.is_empty() {
+    if memory.known_entities.is_empty()
+        && memory.related_calls.is_empty()
+        && memory.visual_context.is_empty()
+    {
         return String::new();
     }
     let mut sections = Vec::new();
@@ -520,8 +524,130 @@ pub fn format_memory_context_block(memory: &AiMemoryContext) -> String {
         }
         sections.push(prior.join("\n"));
     }
+    if !memory.visual_context.is_empty() {
+        let mut vis = vec![
+            "On-screen context from key call screenshots (use to enrich key points & entities):"
+                .to_owned(),
+        ];
+        for line in memory.visual_context.iter().take(12) {
+            vis.push(format!("- {line}"));
+        }
+        sections.push(vis.join("\n"));
+    }
     let joined = sections.join("\n");
-    joined.chars().take(1_200).collect()
+    joined.chars().take(2_000).collect()
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn analyze_screenshot_image(
+    settings: &AiSettings,
+    jpeg_bytes: &[u8],
+    context_hint: &str,
+    ui_language: &str,
+) -> Result<String, String> {
+    if settings.provider == AiProvider::Disabled {
+        return Err("AI provider is disabled in Settings".to_owned());
+    }
+    let base_url = normalize_base_url(&settings.base_url)?;
+    let model = settings.model.trim();
+    if model.is_empty() {
+        return Err("AI model name is required".to_owned());
+    }
+    let api_key = settings.api_key.trim();
+    if settings.provider == AiProvider::Cloud && api_key.is_empty() {
+        return Err("API key is required for Cloud AI provider".to_owned());
+    }
+
+    let b64 = encode_base64(jpeg_bytes);
+    let client = build_client(INFERENCE_TIMEOUT)?;
+    let lang_hint = if ui_language.eq_ignore_ascii_case("en") {
+        "Respond concisely in English (1-2 sentences)."
+    } else {
+        "Ответь кратко на русском языке (1-2 предложения)."
+    };
+    let system_prompt = format!(
+        "You describe call screenshots concisely for meeting notes. {lang_hint} Focus on what is shown and any highlighted/annotated area."
+    );
+    let prompt_text = if context_hint.trim().is_empty() {
+        "Summarize what is shown in this call screenshot.".to_owned()
+    } else {
+        format!(
+            "Summarize what is shown in this call screenshot. Context: {}",
+            cap_text(context_hint, 200)
+        )
+    };
+
+    let messages = if is_anthropic_url(&base_url) {
+        vec![json!({
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": b64
+                    }
+                },
+                { "type": "text", "text": prompt_text }
+            ]
+        })]
+    } else {
+        vec![json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": prompt_text },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:image/jpeg;base64,{b64}")
+                    }
+                }
+            ]
+        })]
+    };
+
+    let raw = chat_completion_messages_with_budget(
+        &client,
+        &base_url,
+        api_key,
+        model,
+        &system_prompt,
+        &messages,
+        false,
+        350,
+        None,
+        None,
+    )?;
+    let cleaned = raw.trim().trim_matches('"').to_owned();
+    if cleaned.is_empty() {
+        Err("AI response returned empty text".to_owned())
+    } else {
+        Ok(cleaned)
+    }
 }
 
 pub fn analyze_transcript(
@@ -2183,9 +2309,12 @@ mod tests {
                 summary: "Shipped onboarding".to_owned(),
                 entities: vec!["Voxi".to_owned()],
             }],
+            visual_context: vec!["[01:15] Figma — Architecture".to_owned()],
         });
         assert!(mem_block.contains("project:Voxi"));
         assert!(mem_block.contains("c-prev"));
+        assert!(mem_block.contains("Figma"));
+        assert_eq!(encode_base64(b"voxi"), "dm94aQ==");
     }
 
     #[test]

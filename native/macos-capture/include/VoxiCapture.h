@@ -26,4 +26,21 @@ int32_t voxi_capture_stop(voxi_capture_session *session);
  * This function does not stop capture; destroying a non-quiescent session is invalid. */
 void voxi_capture_destroy(voxi_capture_session *session);
 
+/* Screen capture & OCR (returns 0 on success, 2 when frontmost app is excluded,
+ * -2 on permission denied, -3 on capture error). */
+int32_t voxi_screen_capture_frame(
+    int32_t scope_active_window,
+    uint32_t max_dimension,
+    const char *excluded_apps,
+    uint8_t **out_rgba,
+    size_t *out_len,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    char **out_app_name,
+    char **out_window_title
+);
+void voxi_screen_free_frame(uint8_t *rgba, char *app_name, char *window_title);
+int32_t voxi_screen_ocr_image(const uint8_t *image_bytes, size_t image_len, char **out_text);
+void voxi_screen_free_text(char *text);
+
 #endif

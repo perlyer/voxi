@@ -70,6 +70,9 @@ export interface UiStrings {
     diagnosticsCopied: string;
     analysisCopied: string;
     fullNoteCopied: string;
+    screenshotSaved: string;
+    annotationsSaved: string;
+    screenshotCopied: string;
   };
   sidebar: {
     sidebarLabel: string;
@@ -165,6 +168,14 @@ export interface UiStrings {
     liveFeedTitle: string;
     liveFeedEmpty: string;
     stop: string;
+    screenActive: string;
+    screenPaused: string;
+    screenExcluded: string;
+    screenCount: (count: number) => string;
+    snapBtn: string;
+    annotateBtn: string;
+    pauseScreenBtn: string;
+    resumeScreenBtn: string;
   };
   processing: {
     screenLabel: string;
@@ -205,6 +216,40 @@ export interface UiStrings {
     copyPathChoices: Record<ResultPathKind, string>;
     tabTranscript: string;
     tabAnalysis: string;
+    tabVisuals: string;
+    visualsEmpty: string;
+    visualsEmptyHint: string;
+    visualsPromote: string;
+    visualsDismiss: string;
+    visualsPinned: string;
+    visualsAuto: string;
+    visualsManual: string;
+    visualsInlineToggle: string;
+    visualsAnnotationsCount: (n: number) => string;
+    filmstripTitle: (n: number) => string;
+    filmstripEmpty: string;
+    annotatorTitle: string;
+    annotatorToolSelect: string;
+    annotatorToolArrow: string;
+    annotatorToolRect: string;
+    annotatorToolPen: string;
+    annotatorToolHighlight: string;
+    annotatorToolText: string;
+    annotatorToolRedactPixel: string;
+    annotatorToolRedactSolid: string;
+    annotatorUndo: string;
+    annotatorRedo: string;
+    annotatorDelete: string;
+    annotatorCaptionPlaceholder: string;
+    annotatorTextPrompt: string;
+    annotatorJumpAudio: string;
+    annotatorCopyImage: string;
+    annotatorDescribeAi: string;
+    annotatorDescribingAi: string;
+    annotatorSave: string;
+    annotatorSaveClose: string;
+    annotatorClose: string;
+    annotatorQuickHint: string;
     analyzeBtn: string;
     reAnalyzeBtn: string;
     analysisPresetLabel: string;
@@ -365,10 +410,27 @@ export interface UiStrings {
     navLabel: string;
     categories: {
       speech: string;
+      screen: string;
       ai: string;
       general: string;
       system: string;
     };
+    screenHeading: string;
+    screenDesc: string;
+    screenModeLabel: string;
+    screenModes: Record<"off" | "manual" | "auto", string>;
+    screenScopeLabel: string;
+    screenScopes: Record<"active_window" | "display", string>;
+    screenResLabel: string;
+    screenExcludedLabel: string;
+    screenExcludedHint: string;
+    screenDiskBudgetLabel: string;
+    screenRetentionLabel: string;
+    screenOcrLabel: string;
+    screenOcrHint: string;
+    screenAutoLinkAiLabel: string;
+    screenAutoLinkAiHint: string;
+    screenShortcutsHint: string;
     generalHeading: string;
     uiLanguageLabel: string;
     shortcutsHeading: string;
@@ -468,6 +530,9 @@ const RU: UiStrings = {
     diagnosticsCopied: "Диагностический отчёт скопирован",
     analysisCopied: "Разбор скопирован",
     fullNoteCopied: "Разбор и транскрипт скопированы",
+    screenshotSaved: "Скриншот сохранён",
+    annotationsSaved: "Аннотации сохранены",
+    screenshotCopied: "Скриншот скопирован в буфер обмена",
   },
   sidebar: {
     sidebarLabel: "Библиотека записей",
@@ -576,6 +641,14 @@ const RU: UiStrings = {
     liveFeedTitle: "Live-расшифровка",
     liveFeedEmpty: "Речь распознаётся автоматически во время пауз…",
     stop: "Остановить",
+    screenActive: "Аудио + Экран",
+    screenPaused: "Экран на паузе",
+    screenExcluded: "Скрытое окно",
+    screenCount: (count) => `Кадров: ${count}`,
+    snapBtn: "Скриншот",
+    annotateBtn: "Пометить",
+    pauseScreenBtn: "Пауза экрана",
+    resumeScreenBtn: "Возобновить экран",
   },
   processing: {
     screenLabel: "Обработка записи",
@@ -625,6 +698,40 @@ const RU: UiStrings = {
     },
     tabTranscript: "Транскрипт",
     tabAnalysis: "Разбор ИИ",
+    tabVisuals: "Экран",
+    visualsEmpty: "Для этой записи пока нет скриншотов.",
+    visualsEmptyHint: "Включите захват экрана в Настройках или делайте кадры кнопкой / шорткатом ⌘⇧9.",
+    visualsPromote: "Закрепить",
+    visualsDismiss: "Скрыть",
+    visualsPinned: "Закреплён",
+    visualsAuto: "Авто",
+    visualsManual: "Вручную",
+    visualsInlineToggle: "Показывать скрины в тексте",
+    visualsAnnotationsCount: (n) => `Пометок: ${n}`,
+    filmstripTitle: (n) => `Лента экрана (${n})`,
+    filmstripEmpty: "Дополнительных кадров ленты нет.",
+    annotatorTitle: "Разметка скриншота",
+    annotatorToolSelect: "Выбор",
+    annotatorToolArrow: "Стрелка",
+    annotatorToolRect: "Рамка",
+    annotatorToolPen: "Перо",
+    annotatorToolHighlight: "Маркер",
+    annotatorToolText: "Текст",
+    annotatorToolRedactPixel: "Пиксели",
+    annotatorToolRedactSolid: "Замазать",
+    annotatorUndo: "Отменить",
+    annotatorRedo: "Повторить",
+    annotatorDelete: "Удалить выбранное",
+    annotatorCaptionPlaceholder: "Подпись или заметка к кадру…",
+    annotatorTextPrompt: "Введите текст пометки:",
+    annotatorJumpAudio: "К моменту в аудио",
+    annotatorCopyImage: "Копировать PNG",
+    annotatorDescribeAi: "Описать с ИИ",
+    annotatorDescribingAi: "Анализ кадра…",
+    annotatorSave: "Сохранить",
+    annotatorSaveClose: "Сохранить и закрыть",
+    annotatorClose: "Закрыть",
+    annotatorQuickHint: "Enter — сохранить и закрыть · Esc — закрыть без правок",
     analyzeBtn: "Разобрать с ИИ",
     reAnalyzeBtn: "Обновить разбор",
     analysisPresetLabel: "Фокус разбора",
@@ -833,10 +940,34 @@ const RU: UiStrings = {
     navLabel: "Категории настроек",
     categories: {
       speech: "Распознавание",
+      screen: "Экран и заметки",
       ai: "ИИ-разбор",
       general: "Интерфейс",
       system: "Система",
     },
+    screenHeading: "Захват экрана и умные скриншоты",
+    screenDesc: "Сверхлёгкие JPEG-снимки при изменении экрана (< 20 МБ RAM) с автоотбором после расшифровки.",
+    screenModeLabel: "Режим захвата экрана",
+    screenModes: {
+      off: "Выключен (только аудио)",
+      manual: "Вручную (⌘⇧9 / кнопка)",
+      auto: "Авто (умные ключевые кадры)",
+    },
+    screenScopeLabel: "Область захвата",
+    screenScopes: {
+      active_window: "Активное окно (безопаснее)",
+      display: "Весь экран (исключая приватные)",
+    },
+    screenResLabel: "Максимальное разрешение",
+    screenExcludedLabel: "Список исключений (через запятую или с новой строки)",
+    screenExcludedHint: "При активном окне из списка кадры пропускаются, а в режиме экрана окна скрываются.",
+    screenDiskBudgetLabel: "Бюджет кэша ленты (МБ)",
+    screenRetentionLabel: "Хранение ленты (дней)",
+    screenOcrLabel: "Распознавание текста на слайдах (OCR)",
+    screenOcrHint: "Локальный системный OCR улучшает автоотбор кадров и добавляет поиск по слайдам в «Спроси Voxi».",
+    screenAutoLinkAiLabel: "Передавать контекст экрана в ИИ-разбор",
+    screenAutoLinkAiHint: "Добавляет заголовки окон и текст ключевых скриншотов в промпт резюме.",
+    screenShortcutsHint: "Хоткеи: ⌘⇧9 — быстрый скрин · ⌘⇧8 — скрин + пометка · ⌘⇧7 — пауза приватности экрана.",
     generalHeading: "Язык и внешний вид",
     uiLanguageLabel: "Язык интерфейса",
     shortcutsHeading: "Горячие клавиши и трей",
@@ -949,6 +1080,9 @@ const EN: UiStrings = {
     diagnosticsCopied: "Diagnostics report copied",
     analysisCopied: "Summary copied",
     fullNoteCopied: "Analysis and transcript copied",
+    screenshotSaved: "Screenshot saved",
+    annotationsSaved: "Annotations saved",
+    screenshotCopied: "Screenshot copied to clipboard",
   },
   sidebar: {
     sidebarLabel: "Recordings library",
@@ -1058,6 +1192,14 @@ const EN: UiStrings = {
     liveFeedTitle: "Live Transcript",
     liveFeedEmpty: "Speech is transcribed automatically during pauses…",
     stop: "Stop",
+    screenActive: "Audio + Screen",
+    screenPaused: "Screen paused",
+    screenExcluded: "Excluded app",
+    screenCount: (count) => `Frames: ${count}`,
+    snapBtn: "Snap",
+    annotateBtn: "Annotate",
+    pauseScreenBtn: "Pause screen",
+    resumeScreenBtn: "Resume screen",
   },
   processing: {
     screenLabel: "Processing recording",
@@ -1107,6 +1249,40 @@ const EN: UiStrings = {
     },
     tabTranscript: "Transcript",
     tabAnalysis: "AI Summary",
+    tabVisuals: "Screen",
+    visualsEmpty: "No screenshots captured for this recording yet.",
+    visualsEmptyHint: "Enable Screen Capture in Settings or take manual snaps via button / ⌘⇧9.",
+    visualsPromote: "Pin",
+    visualsDismiss: "Dismiss",
+    visualsPinned: "Pinned",
+    visualsAuto: "Auto",
+    visualsManual: "Manual",
+    visualsInlineToggle: "Inline screenshots in transcript",
+    visualsAnnotationsCount: (n) => `Marks: ${n}`,
+    filmstripTitle: (n) => `Screen Filmstrip (${n})`,
+    filmstripEmpty: "No extra filmstrip frames.",
+    annotatorTitle: "Screenshot Markup",
+    annotatorToolSelect: "Select",
+    annotatorToolArrow: "Arrow",
+    annotatorToolRect: "Rect",
+    annotatorToolPen: "Pen",
+    annotatorToolHighlight: "Highlight",
+    annotatorToolText: "Text",
+    annotatorToolRedactPixel: "Pixelate",
+    annotatorToolRedactSolid: "Redact",
+    annotatorUndo: "Undo",
+    annotatorRedo: "Redo",
+    annotatorDelete: "Delete selected",
+    annotatorCaptionPlaceholder: "Caption or note for this frame…",
+    annotatorTextPrompt: "Enter annotation text:",
+    annotatorJumpAudio: "Jump to audio",
+    annotatorCopyImage: "Copy image",
+    annotatorDescribeAi: "Describe with AI",
+    annotatorDescribingAi: "Analyzing frame…",
+    annotatorSave: "Save",
+    annotatorSaveClose: "Save & Close",
+    annotatorClose: "Close",
+    annotatorQuickHint: "Enter to save & close · Esc to close",
     analyzeBtn: "Analyze with AI",
     reAnalyzeBtn: "Re-run Analysis",
     analysisPresetLabel: "Analysis focus",
@@ -1315,10 +1491,34 @@ const EN: UiStrings = {
     navLabel: "Settings categories",
     categories: {
       speech: "Speech & Whisper",
+      screen: "Screen & Markup",
       ai: "AI Summary",
       general: "General",
       system: "System",
     },
+    screenHeading: "Screen Capture & Smart Screenshots",
+    screenDesc: "Ultra-low-RAM JPEG snapshots on visual changes (< 20 MB RAM) with post-call smart selection.",
+    screenModeLabel: "Screen Capture Mode",
+    screenModes: {
+      off: "Off (Audio only)",
+      manual: "Manual (⌘⇧9 / button)",
+      auto: "Auto (Smart keyframes)",
+    },
+    screenScopeLabel: "Capture Scope",
+    screenScopes: {
+      active_window: "Active window (safer)",
+      display: "Full display (hides excluded apps)",
+    },
+    screenResLabel: "Max Resolution",
+    screenExcludedLabel: "Privacy Exclusion List (comma or newline separated)",
+    screenExcludedHint: "Frames are skipped when an excluded app is focused, and hidden from display captures.",
+    screenDiskBudgetLabel: "Filmstrip Disk Budget (MB)",
+    screenRetentionLabel: "Filmstrip Retention (days)",
+    screenOcrLabel: "Native Slide Text Recognition (OCR)",
+    screenOcrHint: "On-device OS OCR boosts post-call frame selection and powers slide search in Ask Voxi.",
+    screenAutoLinkAiLabel: "Include screen context in AI summary",
+    screenAutoLinkAiHint: "Passes window titles and OCR snippets from key screenshots into the summary prompt.",
+    screenShortcutsHint: "Shortcuts: ⌘⇧9 Quick Snap · ⌘⇧8 Snap & Annotate · ⌘⇧7 Privacy Pause.",
     generalHeading: "Language & Appearance",
     uiLanguageLabel: "Interface Language",
     shortcutsHeading: "Shortcuts & Tray",

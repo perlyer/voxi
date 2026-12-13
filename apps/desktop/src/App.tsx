@@ -2,7 +2,15 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 import "./styles.css";
 
-import { checkUpdates, getDefaultMicrophone } from "./api";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+import {
+  checkUpdates,
+  getDefaultMicrophone,
+  getLiveScreenshotContext,
+  saveLiveScreenshotAnnotations,
+  type LiveScreenshotContext,
+} from "./api";
 import { AppShell } from "./components/AppShell";
 import { AsciiOverlay } from "./components/AsciiEffects";
 import { AskView, type AskChatEntry } from "./components/AskView";
@@ -13,6 +21,7 @@ import { OnboardingView } from "./components/OnboardingView";
 import { ProcessingView } from "./components/ProcessingView";
 import { ReadyView } from "./components/ReadyView";
 import { RecordingView } from "./components/RecordingView";
+import { ScreenshotAnnotator } from "./components/ScreenshotAnnotator";
 import {
   aiProfileKey,
   findAiPreset,
@@ -155,6 +164,9 @@ function Stage({
         uiLanguage={view.settings.ui_language}
         platform={view.engine.platform}
         onStop={desktop.stopRecording}
+        onCaptureScreenshot={() => void desktop.captureScreenshotNow()}
+        onQuickAnnotate={desktop.openQuickAnnotateHud}
+        onToggleScreenPause={desktop.toggleScreenCapturePause}
         onOpenPermissionSettings={desktop.openPermissionSettings}
       />
     );
@@ -255,6 +267,7 @@ function Stage({
         audioBaseUrl={view.audio_base_url}
         turns={view.turns}
         analysis={view.analysis}
+        screenshots={view.screenshots ?? []}
         audioTracks={view.audio_tracks}
         durationMs={selectedRec?.duration_ms ?? 0}
         relatedRecordings={view.related_recordings}
@@ -336,6 +349,26 @@ function Stage({
         onCopyPath={desktop.copyResultPath}
         onOpenFolder={desktop.openResultFolder}
         onAskAboutCall={onAskAboutCall}
+        onSaveScreenshotAnnotations={(shotId, annotations, caption) =>
+          selectedId
+            ? desktop.updateScreenshotAnnotations(selectedId, shotId, annotations, caption)
+            : Promise.resolve(false)
+        }
+        onSetScreenshotStatus={(shotId, status) => {
+          if (selectedId) {
+            void desktop.setScreenshotStatus(selectedId, shotId, status);
+          }
+        }}
+        onCopyScreenshotImage={(shotId) => {
+          if (selectedId) {
+            void desktop.copyScreenshotImage(selectedId, shotId);
+          }
+        }}
+        onDescribeScreenshotAi={async (shotId) => {
+          if (selectedId) {
+            await desktop.analyzeScreenshotVisual(selectedId, shotId);
+          }
+        }}
       />
     );
   }
@@ -360,7 +393,86 @@ function initialSidebarView(): SidebarView {
   return "library";
 }
 
+function QuickAnnotateHud({
+  convId,
+  shotId,
+}: {
+  convId: string;
+  shotId: string;
+}) {
+  const [ctx, setCtx] = useState<LiveScreenshotContext | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getLiveScreenshotContext(convId, shotId)
+      .then((res) => {
+        if (!cancelled) setCtx(res);
+      })
+      .catch((e) => {
+        if (!cancelled) setErr(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [convId, shotId]);
+
+  const closeHud = () => {
+    try {
+      void getCurrentWindow().close();
+    } catch {
+      window.close();
+    }
+  };
+
+  if (err) {
+    return (
+      <div className="annotator-hud" style={{ padding: 24, color: "#ff6b6b" }}>
+        <p>{err}</p>
+        <button type="button" className="btn btn--ghost" onClick={closeHud}>
+          Close
+        </button>
+      </div>
+    );
+  }
+  if (!ctx) {
+    return (
+      <div className="annotator-hud" style={{ alignItems: "center", justifyContent: "center" }}>
+        <BrandMark mood="idle" />
+      </div>
+    );
+  }
+
+  return (
+    <ScreenshotAnnotator
+      conversationId={convId}
+      screenshot={ctx.screenshot}
+      audioBaseUrl={ctx.audio_base_url}
+      uiLanguage={ctx.ui_language}
+      quickMode
+      onSave={async (annotations, caption) => {
+        await saveLiveScreenshotAnnotations(convId, shotId, annotations, caption);
+      }}
+      onClose={closeHud}
+    />
+  );
+}
+
 export function App() {
+  const quickParams =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search)
+      : null;
+  const isQuickHud = quickParams?.get("quickAnnotate") === "1";
+  const quickConv = quickParams?.get("conv") ?? "";
+  const quickShot = quickParams?.get("shot") ?? "";
+  if (isQuickHud && quickConv && quickShot) {
+    return <QuickAnnotateHud convId={quickConv} shotId={quickShot} />;
+  }
+  return <MainApp />;
+}
+
+function MainApp() {
   const desktop = useDesktopState();
   const [activeView, setActiveView] = useState<SidebarView>(initialSidebarView);
   const [askScope, setAskScope] = useState<"all" | "current">("all");
