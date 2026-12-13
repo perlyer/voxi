@@ -486,7 +486,8 @@ describe("App", () => {
     expect(
       await screen.findByText("Доступна новая версия v0.2.0"),
     ).toBeInTheDocument();
-    expect(screen.getByText("Добавлен чат Ask Voxi")).toBeInTheDocument();
+    expect(screen.queryByText("Добавлен чат Ask Voxi")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Релиз" })).toBeInTheDocument();
   });
 
   it("changes transcription mode via custom SelectMenu and saves", async () => {
@@ -2809,5 +2810,40 @@ describe("App", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("hides raw release notes when up-to-date and shows Release button", async () => {
+    mocks.getState.mockResolvedValue(makeView());
+    mocks.checkUpdates.mockResolvedValue({
+      current_version: "0.4.0",
+      latest_version: "0.4.0",
+      update_available: false,
+      release_url: "https://github.com/perlyer/voxi/releases/tag/v0.4.0",
+      notes: "**Voxi v0.4.0** raw markdown changelog body",
+      error: null,
+      download_url: null,
+      asset_name: null,
+      asset_size: null,
+      sha256_url: null,
+      can_auto_install: false,
+    });
+    mocks.openExternalUrl.mockResolvedValue(undefined);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Система" }));
+    fireEvent.click(screen.getByRole("button", { name: "Проверить обновления" }));
+
+    expect(
+      await screen.findByText("Установлена актуальная версия v0.4.0"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/raw markdown changelog body/i),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Релиз" }));
+    expect(mocks.openExternalUrl).toHaveBeenCalledWith(
+      "https://github.com/perlyer/voxi/releases/tag/v0.4.0",
+    );
   });
 });

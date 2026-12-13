@@ -2277,43 +2277,44 @@ export function SettingsModal({
                                   updateInfo.current_version,
                               )}
                         </span>
-                        {updateInfo.update_available && (
-                          <div className="settings-update-actions">
-                            {updateInfo.can_auto_install &&
-                              updateInfo.download_url &&
-                              updateInfo.asset_name && (
-                                <button
-                                  type="button"
-                                  className="btn btn--primary btn--compact"
-                                  disabled={
-                                    installingUpdate ||
-                                    updateRestarting ||
-                                    updateBlockedBySession
-                                  }
-                                  onClick={() => void runInstallUpdate()}
-                                >
-                                  <span>
-                                    {updateRestarting
-                                      ? s.restartingForUpdate
-                                      : installingUpdate
-                                        ? s.installingUpdate
-                                        : s.installUpdateBtn}
-                                  </span>
-                                </button>
-                              )}
+                        <div className="settings-update-actions">
+                          {updateInfo.update_available &&
+                            updateInfo.can_auto_install &&
+                            updateInfo.download_url &&
+                            updateInfo.asset_name && (
+                              <button
+                                type="button"
+                                className="btn btn--primary btn--compact"
+                                disabled={
+                                  installingUpdate ||
+                                  updateRestarting ||
+                                  updateBlockedBySession
+                                }
+                                onClick={() => void runInstallUpdate()}
+                              >
+                                <span>
+                                  {updateRestarting
+                                    ? s.restartingForUpdate
+                                    : installingUpdate
+                                      ? s.installingUpdate
+                                      : s.installUpdateBtn}
+                                </span>
+                              </button>
+                            )}
+                          {updateInfo.release_url && (
                             <button
                               type="button"
-                              className="btn-link"
+                              className="btn btn--ghost btn--compact"
                               onClick={() =>
                                 void Promise.resolve(
                                   openExternalUrl(updateInfo.release_url),
                                 ).catch(() => {})
                               }
                             >
-                              {s.openReleaseBtn}
+                              <span>{s.openReleaseBtn}</span>
                             </button>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
                       {updateInfo.update_available &&
                         updateInfo.can_auto_install &&
@@ -2324,11 +2325,6 @@ export function SettingsModal({
                         <p className="settings-ai-status is-ok">
                           {s.restartingForUpdate}
                         </p>
-                      )}
-                      {updateInfo.notes && (
-                        <pre className="settings-update-notes">
-                          {updateInfo.notes}
-                        </pre>
                       )}
                     </div>
                   )}
