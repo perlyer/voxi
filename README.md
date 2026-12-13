@@ -41,6 +41,7 @@
 - **Speaker labels & filters.** Multi-speaker color distinction, inline click-to-rename persisted to Markdown/JSON/FTS5, and 1-click speaker filter chips.
 - **Optional AI Summary & built-in `llama-server`.** Structured summaries, clickable key moments `[MM:SS]`, action items, visual slide context, and meeting presets (`Auto`, `Daily`, `1-on-1`, `Client`, `Interview`). Works with Ollama, LM Studio, cloud APIs, or the built-in managed `llama.cpp` runner with 1-click GGUF downloads (`Qwen3`, `Gemma 3`).
 - **Visual Ask Voxi, Knowledge Graph & Obsidian export.** Full-text search across spoken transcripts and on-screen OCR text (`SQLite FTS5`), chat with clickable `[MM:SS]` citations, explore cross-call entity links on HTML5 Canvas, batch-analyze your archive, and export linked Markdown notes with embedded annotated screenshots directly to **Obsidian**.
+- **Automatic background update checks & auto-update (System Settings).** Checks GitHub Releases at startup and every 6 hours, with opt-in idle auto-install (SHA-256 verified) plus macOS/Windows/Linux in-app updating.
 - **System tray & global shortcuts.** Control audio and visual capture from any app without breaking flow:
   - `⌘⇧0` / `Ctrl+Shift+0` — Start / Stop recording
   - `⌘⇧9` / `Ctrl+Shift+9` — Quick screenshot (silent, pinned)
@@ -50,12 +51,22 @@
 <table>
   <tr>
     <td width="50%">
+      <img src="./.github/readme/visuals.png" width="100%" alt="Voxi Screen tab showing annotated screenshots aligned to transcript timestamps and filmstrip" />
+      <p align="center"><sub><strong>Screen Tab &amp; Annotations</strong> — key slides synced to playback + collapsible filmstrip</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./.github/readme/settings.png" width="100%" alt="Voxi Screen Capture settings with privacy exclusion chips, OCR toggles, and shortcuts" />
+      <p align="center"><sub><strong>Screen &amp; Privacy Settings</strong> — Smart capture, exclusion chips, OCR, and AI context</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <img src="./.github/readme/graph.png" width="100%" alt="Interactive Knowledge Graph connecting calls, projects, people, and topics" />
       <p align="center"><sub><strong>Knowledge Graph &amp; Batch AI</strong> — interactive entity connections + archive analysis</sub></p>
     </td>
     <td width="50%">
-      <img src="./.github/readme/settings.png" width="100%" alt="Voxi Settings for Whisper, GigaAM v3, local llama.cpp, and AI providers" />
-      <p align="center"><sub><strong>Engines, Models &amp; AI</strong> — Whisper, GigaAM v3, Screen Capture, Ollama, LM Studio, or built-in llama.cpp</sub></p>
+      <img src="./.github/readme/recording.png" width="100%" alt="Voxi dual-track live recording view with quick screenshot and annotation controls" />
+      <p align="center"><sub><strong>Live Call Capture</strong> — dual waveforms, live transcript, and instant snap/annotate bar</sub></p>
     </td>
   </tr>
 </table>
