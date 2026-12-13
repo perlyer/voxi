@@ -43,6 +43,7 @@ import {
   IconGemini,
   IconGitHub,
   IconGroq,
+  IconKeyboard,
   IconLlamaCpp,
   IconLmStudio,
   IconMic,
@@ -62,7 +63,34 @@ import {
 } from "./icons";
 import { SelectMenu } from "./SelectMenu";
 
-export type SettingsCategory = "speech" | "screen" | "ai" | "general" | "system";
+export type SettingsCategory =
+  | "speech"
+  | "screen"
+  | "ai"
+  | "shortcuts"
+  | "general"
+  | "system";
+
+const MAC_KEY_SYMBOLS = new Set(["⌘", "⇧", "⌥", "⌃", "←", "→"]);
+
+function KeyCombo({ keys }: { keys: readonly string[] }) {
+  return (
+    <span className="key-combo">
+      {keys.map((k, idx) => {
+        const isSym = MAC_KEY_SYMBOLS.has(k);
+        const isWide = k.length > 2;
+        return (
+          <kbd
+            key={`${k}-${idx}`}
+            className={`keycap${isSym ? " keycap--sym" : ""}${isWide ? " keycap--wide" : ""}`}
+          >
+            {k}
+          </kbd>
+        );
+      })}
+    </span>
+  );
+}
 
 const CUSTOM_AI_MODEL_VALUE = "__voxi_custom_model__";
 const VOXI_GITHUB_URL = "https://github.com/perlyer/Voxi";
@@ -1061,6 +1089,7 @@ export function SettingsModal({
     { id: "speech", label: s.categories.speech, icon: <IconMic /> },
     { id: "screen", label: s.categories.screen, icon: <IconMonitor /> },
     { id: "ai", label: s.categories.ai, icon: <IconSparkles /> },
+    { id: "shortcuts", label: s.categories.shortcuts, icon: <IconKeyboard /> },
     { id: "general", label: s.categories.general, icon: <IconSliders /> },
     {
       id: "system",
@@ -2090,21 +2119,136 @@ export function SettingsModal({
                       </label>
                     </div>
 
-                    <div className="screen-shortcuts-strip">
-                      <span className="screen-shortcut-pill">
-                        <kbd>⌘⇧9</kbd> {s.screenShortcutSnap}
-                      </span>
-                      <span className="screen-shortcut-pill">
-                        <kbd>⌘⇧8</kbd> {s.screenShortcutAnnotate}
-                      </span>
-                      <span className="screen-shortcut-pill">
-                        <kbd>⌘⇧7</kbd> {s.screenShortcutPause}
-                      </span>
-                    </div>
                   </section>
                 )}
               </>
             )}
+
+            {category === "shortcuts" && (() => {
+              const isMac = view.engine.platform === "macos";
+              const mod = isMac ? "⌘" : "Ctrl";
+              const shift = isMac ? "⇧" : "Shift";
+              const screenOff = (draft.screen_capture?.mode ?? "off") === "off";
+              const globalEnabled = draft.global_shortcut_enabled ?? true;
+              const globalRows: Array<{
+                label: string;
+                keys: readonly string[];
+                requiresScreen?: boolean;
+              }> = [
+                { label: s.shortcutActions.recordToggle, keys: [mod, shift, "0"] },
+                {
+                  label: s.shortcutActions.quickSnap,
+                  keys: [mod, shift, "9"],
+                  requiresScreen: true,
+                },
+                {
+                  label: s.shortcutActions.quickAnnotate,
+                  keys: [mod, shift, "8"],
+                  requiresScreen: true,
+                },
+                {
+                  label: s.shortcutActions.pauseScreen,
+                  keys: [mod, shift, "7"],
+                  requiresScreen: true,
+                },
+              ];
+              const appRows: Array<{ label: string; keys: readonly string[] }> = [
+                { label: s.shortcutActions.searchCalls, keys: [mod, "K"] },
+                { label: s.shortcutActions.searchTranscript, keys: [mod, "F"] },
+                { label: s.shortcutActions.copyTranscript, keys: [mod, shift, "C"] },
+                { label: s.shortcutActions.openSettings, keys: [mod, ","] },
+              ];
+              const mediaRows: Array<{
+                label: string;
+                keys: readonly string[];
+                pairKeys?: readonly string[];
+              }> = [
+                { label: s.shortcutActions.playPause, keys: ["Space"] },
+                { label: s.shortcutActions.seekAudio, keys: ["←"], pairKeys: ["→"] },
+                { label: s.shortcutActions.undoMarkup, keys: [mod, "Z"] },
+                { label: s.shortcutActions.redoMarkup, keys: [mod, shift, "Z"] },
+              ];
+
+              return (
+                <>
+                  <section className="settings-card">
+                    <h3>{s.shortcutsGlobalHeading}</h3>
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.globalShortcutLabel}</strong>
+                        <small>{s.globalShortcutHint}</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        checked={globalEnabled}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            global_shortcut_enabled: e.target.checked,
+                          })
+                        }
+                      />
+                    </label>
+                    <ul
+                      className={`shortcut-list${globalEnabled ? "" : " is-muted"}`}
+                    >
+                      {globalRows.map((row) => (
+                        <li key={row.label} className="shortcut-row">
+                          <span className="shortcut-row__label">
+                            <span>{row.label}</span>
+                            {row.requiresScreen && screenOff && (
+                              <button
+                                type="button"
+                                className="shortcut-row__tag"
+                                onClick={() => setCategory("screen")}
+                              >
+                                {s.shortcutsScreenOffTag}
+                              </button>
+                            )}
+                          </span>
+                          <KeyCombo keys={row.keys} />
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+
+                  <section className="settings-card">
+                    <h3>{s.shortcutsAppHeading}</h3>
+                    <ul className="shortcut-list">
+                      {appRows.map((row) => (
+                        <li key={row.label} className="shortcut-row">
+                          <span className="shortcut-row__label">{row.label}</span>
+                          <KeyCombo keys={row.keys} />
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+
+                  <section className="settings-card">
+                    <h3>{s.shortcutsMediaHeading}</h3>
+                    <ul className="shortcut-list">
+                      {mediaRows.map((row) => (
+                        <li key={row.label} className="shortcut-row">
+                          <span className="shortcut-row__label">{row.label}</span>
+                          {row.pairKeys ? (
+                            <span className="shortcut-pair">
+                              <KeyCombo keys={row.keys} />
+                              <span className="shortcut-pair__sep" aria-hidden="true">
+                                /
+                              </span>
+                              <KeyCombo keys={row.pairKeys} />
+                            </span>
+                          ) : (
+                            <KeyCombo keys={row.keys} />
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                </>
+              );
+            })()}
 
             {category === "general" && (
               <>
@@ -2141,28 +2285,6 @@ export function SettingsModal({
                       </button>
                     </div>
                   </div>
-                </section>
-
-                <section className="settings-card">
-                  <h3>{s.shortcutsHeading}</h3>
-                  <p className="settings-note">{s.shortcutsDesc}</p>
-                  <label className="settings-toggle">
-                    <span>
-                      <strong>{s.globalShortcutLabel}</strong>
-                      <small>{s.globalShortcutHint}</small>
-                    </span>
-                    <input
-                      type="checkbox"
-                      className="settings-switch"
-                      checked={draft.global_shortcut_enabled ?? true}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          global_shortcut_enabled: e.target.checked,
-                        })
-                      }
-                    />
-                  </label>
                 </section>
 
                 {onOpenOnboarding && (

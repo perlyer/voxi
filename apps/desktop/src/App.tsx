@@ -586,6 +586,7 @@ function MainApp() {
       const demo = getDemoPreset();
       if (demo === "settings") return "speech";
       if (demo === "settings-screen") return "screen";
+      if (demo === "settings-shortcuts") return "shortcuts";
       return null;
     });
   const [onboardingOpen, setOnboardingOpen] = useState(

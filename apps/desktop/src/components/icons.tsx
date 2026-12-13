@@ -616,3 +616,24 @@ export function IconCamera() {
     </svg>
   );
 }
+
+export function IconKeyboard() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <rect
+        x="1.75"
+        y="3.5"
+        width="12.5"
+        height="9"
+        rx="1.6"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+      />
+      <path
+        fill="currentColor"
+        d="M4 6.2 h1.2 v1.2 H4 Z M6.4 6.2 h1.2 v1.2 H6.4 Z M8.8 6.2 h1.2 v1.2 H8.8 Z M11.2 6.2 h1.2 v1.2 H11.2 Z M5.5 9.2 h5 v1.1 h-5 Z"
+      />
+    </svg>
+  );
+}

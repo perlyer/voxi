@@ -414,6 +414,7 @@ export interface UiStrings {
       speech: string;
       screen: string;
       ai: string;
+      shortcuts: string;
       general: string;
       system: string;
     };
@@ -435,13 +436,27 @@ export interface UiStrings {
     screenOcrHint: string;
     screenAutoLinkAiLabel: string;
     screenAutoLinkAiHint: string;
-    screenShortcutSnap: string;
-    screenShortcutAnnotate: string;
-    screenShortcutPause: string;
     generalHeading: string;
     uiLanguageLabel: string;
     shortcutsHeading: string;
-    shortcutsDesc: string;
+    shortcutsGlobalHeading: string;
+    shortcutsAppHeading: string;
+    shortcutsMediaHeading: string;
+    shortcutsScreenOffTag: string;
+    shortcutActions: {
+      recordToggle: string;
+      quickSnap: string;
+      quickAnnotate: string;
+      pauseScreen: string;
+      searchCalls: string;
+      searchTranscript: string;
+      copyTranscript: string;
+      openSettings: string;
+      playPause: string;
+      seekAudio: string;
+      undoMarkup: string;
+      redoMarkup: string;
+    };
     setupWizardHeading: string;
     setupWizardDesc: string;
     updatesHeading: string;
@@ -921,8 +936,8 @@ const RU: UiStrings = {
     llamaCatalogHeading: "Скачать GGUF-модель (HuggingFace)",
     llamaDownloadBtn: (sizeMb) => `Скачать (${sizeMb} МБ)`,
     llamaDownloadedTag: "На диске",
-    globalShortcutLabel: "Глобальная клавиша записи (⌘⇧0 / Ctrl+Shift+0)",
-    globalShortcutHint: "Мгновенный старт и остановка записи из любого приложения, а также управление из трея.",
+    globalShortcutLabel: "Глобальные клавиши",
+    globalShortcutHint: "Работают поверх любых окон и в системном трее.",
     cleanupOpenBtn: "Очистить",
     cleanupSystemHeading: "Хранилище и очистка",
     cleanupSystemDesc: "Выборочное удаление скачанных моделей, локальных движков и временного кэша.",
@@ -955,6 +970,7 @@ const RU: UiStrings = {
       speech: "Распознавание",
       screen: "Экран",
       ai: "ИИ-разбор",
+      shortcuts: "Клавиши",
       general: "Интерфейс",
       system: "Система",
     },
@@ -983,13 +999,27 @@ const RU: UiStrings = {
     screenOcrHint: "Поиск по тексту на слайдах",
     screenAutoLinkAiLabel: "Контекст экрана в ИИ",
     screenAutoLinkAiHint: "Передавать текст слайдов в саммари",
-    screenShortcutSnap: "Скрин",
-    screenShortcutAnnotate: "Пометка",
-    screenShortcutPause: "Пауза",
     generalHeading: "Язык и внешний вид",
     uiLanguageLabel: "Язык интерфейса",
-    shortcutsHeading: "Горячие клавиши и трей",
-    shortcutsDesc: "Быстрое управление записью поверх других окон.",
+    shortcutsHeading: "Горячие клавиши",
+    shortcutsGlobalHeading: "Глобальные",
+    shortcutsAppHeading: "Навигация",
+    shortcutsMediaHeading: "Плеер и разметка",
+    shortcutsScreenOffTag: "Экран выкл",
+    shortcutActions: {
+      recordToggle: "Начать / остановить запись",
+      quickSnap: "Быстрый скриншот",
+      quickAnnotate: "Скриншот и пометка (HUD)",
+      pauseScreen: "Пауза захвата экрана",
+      searchCalls: "Поиск по записям",
+      searchTranscript: "Поиск в транскрипте",
+      copyTranscript: "Скопировать транскрипт",
+      openSettings: "Настройки",
+      playPause: "Воспроизведение / пауза",
+      seekAudio: "Перемотка ±5 сек",
+      undoMarkup: "Отменить пометку",
+      redoMarkup: "Повторить пометку",
+    },
     setupWizardHeading: "Первоначальная настройка",
     setupWizardDesc: "Пошаговая проверка прав доступа, движка Whisper и загрузки модели.",
     updatesHeading: "Обновления Voxi",
@@ -1483,8 +1513,8 @@ const EN: UiStrings = {
     llamaCatalogHeading: "Download GGUF Model (HuggingFace)",
     llamaDownloadBtn: (sizeMb) => `Download (${sizeMb} MB)`,
     llamaDownloadedTag: "On disk",
-    globalShortcutLabel: "Global recording shortcut (⌘⇧0 / Ctrl+Shift+0)",
-    globalShortcutHint: "Start or stop recording from any app, plus quick tray menu controls.",
+    globalShortcutLabel: "Global shortcuts",
+    globalShortcutHint: "Work from any app and the system tray.",
     cleanupOpenBtn: "Clean up",
     cleanupSystemHeading: "Storage & Cleanup",
     cleanupSystemDesc: "Selectively remove downloaded models, managed engines, and temporary cache.",
@@ -1517,6 +1547,7 @@ const EN: UiStrings = {
       speech: "Speech & Whisper",
       screen: "Screen",
       ai: "AI Summary",
+      shortcuts: "Shortcuts",
       general: "General",
       system: "System",
     },
@@ -1545,13 +1576,27 @@ const EN: UiStrings = {
     screenOcrHint: "Search text inside slides",
     screenAutoLinkAiLabel: "Screen context in AI",
     screenAutoLinkAiHint: "Include slide text in summaries",
-    screenShortcutSnap: "Snap",
-    screenShortcutAnnotate: "Annotate",
-    screenShortcutPause: "Pause",
     generalHeading: "Language & Appearance",
     uiLanguageLabel: "Interface Language",
-    shortcutsHeading: "Shortcuts & Tray",
-    shortcutsDesc: "Quick recording controls from any app.",
+    shortcutsHeading: "Keyboard Shortcuts",
+    shortcutsGlobalHeading: "Global",
+    shortcutsAppHeading: "Navigation",
+    shortcutsMediaHeading: "Playback & Markup",
+    shortcutsScreenOffTag: "Screen off",
+    shortcutActions: {
+      recordToggle: "Start / Stop recording",
+      quickSnap: "Quick screenshot",
+      quickAnnotate: "Snap & Quick-Annotate HUD",
+      pauseScreen: "Pause / Resume screen capture",
+      searchCalls: "Search recordings",
+      searchTranscript: "Search transcript",
+      copyTranscript: "Copy transcript",
+      openSettings: "Settings",
+      playPause: "Play / Pause audio",
+      seekAudio: "Seek ±5 seconds",
+      undoMarkup: "Undo annotation",
+      redoMarkup: "Redo annotation",
+    },
     setupWizardHeading: "Initial Setup Wizard",
     setupWizardDesc: "Step-by-step check for audio permissions, Whisper engine, and model download.",
     updatesHeading: "Voxi Updates",

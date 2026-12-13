@@ -16,6 +16,7 @@ export type DemoPreset =
   | "recording"
   | "settings"
   | "settings-screen"
+  | "settings-shortcuts"
   | "onboarding"
   | "graph"
   | "ask";
@@ -31,6 +32,7 @@ export function getDemoPreset(): DemoPreset | null {
     param === "recording" ||
     param === "settings" ||
     param === "settings-screen" ||
+    param === "settings-shortcuts" ||
     param === "onboarding" ||
     param === "graph" ||
     param === "ask"

@@ -1603,10 +1603,10 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Скачать (2381 МБ)" }));
     expect(mocks.downloadLlamaModel).toHaveBeenCalledWith("qwen3_4b");
 
-    fireEvent.click(screen.getByRole("tab", { name: "Интерфейс" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Клавиши" }));
     expect(
       await screen.findByRole("checkbox", {
-        name: /Глобальная клавиша записи/i,
+        name: /Глобальные клавиши/i,
       }),
     ).toBeChecked();
   });
@@ -2543,30 +2543,34 @@ describe("App", () => {
     });
   });
 
-  it("places global shortcut pill switch in its own Shortcuts & Tray card", async () => {
+  it("renders dedicated Shortcuts tab with keycaps and global shortcut switch", async () => {
     mocks.getState.mockResolvedValue(makeView());
 
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
-    fireEvent.click(screen.getByRole("tab", { name: "Интерфейс" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Клавиши" }));
 
-    const langHeading = await screen.findByRole("heading", {
-      name: "Язык и внешний вид",
-    });
-    const shortcutsHeading = screen.getByRole("heading", {
-      name: "Горячие клавиши и трей",
+    const globalHeading = await screen.findByRole("heading", {
+      name: "Глобальные",
     });
     const shortcutToggle = screen.getByRole("checkbox", {
-      name: /Глобальная клавиша записи/i,
+      name: /Глобальные клавиши/i,
     });
 
     expect(shortcutToggle).toHaveClass("settings-switch");
-    expect(shortcutToggle.closest(".settings-card")).not.toBe(
-      langHeading.closest(".settings-card"),
-    );
     expect(shortcutToggle.closest(".settings-card")).toBe(
-      shortcutsHeading.closest(".settings-card"),
+      globalHeading.closest(".settings-card"),
     );
+    expect(screen.getByText("Начать / остановить запись")).toBeInTheDocument();
+    expect(screen.getByText("Воспроизведение / пауза")).toBeInTheDocument();
+    expect(document.querySelectorAll(".keycap").length).toBeGreaterThanOrEqual(8);
+
+    // Clicking "Экран выкл" tag navigates directly to Screen settings
+    const screenTags = screen.getAllByRole("button", { name: "Экран выкл" });
+    fireEvent.click(screenTags[0]);
+    expect(
+      await screen.findByRole("heading", { name: "Захват экрана" }),
+    ).toBeInTheDocument();
   });
 
   it("installs self-update from System settings and shows restarting status", async () => {
