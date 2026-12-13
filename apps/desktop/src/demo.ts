@@ -1,17 +1,21 @@
 /// <reference types="vite/client" />
 
-import type {
-  AskAnswer,
-  DesktopViewState,
-  EntityKind,
-  KnowledgeGraphView,
-  RecordingSummary,
+import {
+  DEFAULT_SCREEN_CAPTURE_SETTINGS,
+  type AskAnswer,
+  type DesktopViewState,
+  type EntityKind,
+  type KnowledgeGraphView,
+  type RecordingSummary,
+  type ScreenshotEntry,
 } from "./model";
 
 export type DemoPreset =
   | "hero"
+  | "visuals"
   | "recording"
   | "settings"
+  | "settings-screen"
   | "onboarding"
   | "graph"
   | "ask";
@@ -23,8 +27,10 @@ export function getDemoPreset(): DemoPreset | null {
   const param = new URLSearchParams(window.location.search).get("demo");
   if (
     param === "hero" ||
+    param === "visuals" ||
     param === "recording" ||
     param === "settings" ||
+    param === "settings-screen" ||
     param === "onboarding" ||
     param === "graph" ||
     param === "ask"
@@ -33,6 +39,130 @@ export function getDemoPreset(): DemoPreset | null {
   }
   return null;
 }
+
+function demoSlideDataUrl(svgBody: string): string {
+  const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">${svgBody}</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(fullSvg)}`;
+}
+
+const DEMO_SCREENSHOTS: ScreenshotEntry[] = [
+  {
+    id: "s_004000",
+    timestamp_ms: 4_000,
+    end_timestamp_ms: 14_000,
+    intervals: [{ start_ms: 4_000, end_ms: 14_000 }],
+    relative_path: demoSlideDataUrl(`
+      <rect width="960" height="540" fill="#08080b"/>
+      <rect x="28" y="28" width="904" height="484" rx="14" fill="#0f0f14" stroke="#262632" stroke-width="2"/>
+      <text x="56" y="76" fill="#ff6b00" font-family="monospace" font-size="16" font-weight="bold">APPLE METAL ASR LATENCY · WHISPER.CPP</text>
+      <line x1="56" y1="96" x2="904" y2="96" stroke="#1e1e28"/>
+      <g font-family="monospace" font-size="14" fill="#94a3b8">
+        <text x="72" y="160">CPU Fallback</text>
+        <rect x="250" y="140" width="540" height="28" rx="6" fill="#1e293b"/>
+        <text x="804" y="160" fill="#e2e8f0">1.84s</text>
+        <text x="72" y="220">Metal Q5_0</text>
+        <rect x="250" y="200" width="235" height="28" rx="6" fill="#ff6b00"/>
+        <text x="500" y="220" fill="#ff6b00" font-weight="bold">0.72s</text>
+        <text x="72" y="280">GigaAM v3 RNN-T</text>
+        <rect x="250" y="260" width="190" height="28" rx="6" fill="#3ecf8e"/>
+        <text x="454" y="280" fill="#3ecf8e" font-weight="bold">0.58s</text>
+      </g>
+      <rect x="56" y="334" width="848" height="142" rx="10" fill="#0a0a0e" stroke="#22222c"/>
+      <text x="76" y="370" fill="#e2e8f0" font-family="monospace" font-size="15">Tile-MAD Visual Diff: 57.6 KB/frame · Auto-align post-call</text>
+      <text x="76" y="404" fill="#94a3b8" font-family="monospace" font-size="14">ScreenCaptureKit → FLAC Spool + Visual Keyframes → Obsidian</text>
+      <rect x="708" y="352" width="172" height="92" rx="8" fill="none" stroke="#ff6b00" stroke-width="3"/>
+      <line x1="650" y1="398" x2="700" y2="398" stroke="#ff6b00" stroke-width="3"/>
+    `),
+    width: 960,
+    height: 540,
+    app_name: "Figma",
+    window_title: "Architecture — Metal ASR & Visual Memory",
+    trigger: "manual",
+    status: "promoted",
+    score_bps: 9200,
+    pinned: true,
+    caption: "Metal + GigaAM latency comparison (< 800 ms)",
+    ocr_text: "Apple Metal ASR Latency whisper.cpp Tile-MAD Visual Diff",
+    linked_turn_index: 0,
+    annotations: {
+      schema_version: 1,
+      items: [
+        {
+          kind: "rect",
+          id: "a1",
+          x: 0.72,
+          y: 0.64,
+          w: 0.2,
+          h: 0.18,
+          color: "#ff6b00",
+          stroke_width: 0.004,
+        },
+      ],
+    },
+  },
+  {
+    id: "s_022000",
+    timestamp_ms: 22_000,
+    end_timestamp_ms: 34_000,
+    intervals: [{ start_ms: 22_000, end_ms: 34_000 }],
+    relative_path: demoSlideDataUrl(`
+      <rect width="960" height="540" fill="#08080b"/>
+      <rect x="28" y="28" width="904" height="484" rx="14" fill="#0f0f14" stroke="#262632" stroke-width="2"/>
+      <text x="56" y="76" fill="#3ecf8e" font-family="monospace" font-size="16" font-weight="bold">CROSS-PLATFORM AUDIO &amp; SCREEN PIPELINE</text>
+      <line x1="56" y1="96" x2="904" y2="96" stroke="#1e1e28"/>
+      <rect x="64" y="140" width="240" height="110" rx="10" fill="#13131b" stroke="#3ecf8e" stroke-width="2"/>
+      <text x="86" y="182" fill="#e2e8f0" font-family="monospace" font-size="16">ScreenCaptureKit</text>
+      <text x="86" y="210" fill="#94a3b8" font-family="monospace" font-size="13">macOS Audio + Screen</text>
+      <rect x="360" y="140" width="240" height="110" rx="10" fill="#13131b" stroke="#ff6b00" stroke-width="2"/>
+      <text x="382" y="182" fill="#e2e8f0" font-family="monospace" font-size="16">WASAPI Loopback</text>
+      <text x="382" y="210" fill="#94a3b8" font-family="monospace" font-size="13">Windows GDI + FLAC</text>
+      <rect x="656" y="140" width="240" height="110" rx="10" fill="#13131b" stroke="#38bdf8" stroke-width="2"/>
+      <text x="678" y="182" fill="#e2e8f0" font-family="monospace" font-size="16">PipeWire / Pulse</text>
+      <text x="678" y="210" fill="#94a3b8" font-family="monospace" font-size="13">Linux Dual-Track</text>
+      <rect x="64" y="304" width="832" height="156" rx="10" fill="#0a0a0e" stroke="#22222c"/>
+      <text x="86" y="346" fill="#e2e8f0" font-family="monospace" font-size="15">Post-Call Screen Alignment</text>
+      <text x="86" y="382" fill="#94a3b8" font-family="monospace" font-size="14">Deictic Cues + VAD Markers + On-Device OCR + 12s NMS</text>
+      <text x="86" y="418" fill="#ff6b00" font-family="monospace" font-size="14">Zero bot joins · Zero cloud telemetry · Local SQLite FTS5</text>
+    `),
+    width: 960,
+    height: 540,
+    app_name: "Excalidraw",
+    window_title: "Dual-Track Audio + Screen Topology",
+    trigger: "auto",
+    status: "promoted",
+    score_bps: 8700,
+    pinned: false,
+    caption: "Cross-platform capture architecture",
+    ocr_text: "ScreenCaptureKit WASAPI Loopback PipeWire Post-Call Alignment",
+    linked_turn_index: 2,
+    annotations: { schema_version: 1, items: [] },
+  },
+  {
+    id: "s_046000",
+    timestamp_ms: 46_000,
+    end_timestamp_ms: 56_000,
+    intervals: [{ start_ms: 46_000, end_ms: 56_000 }],
+    relative_path: demoSlideDataUrl(`
+      <rect width="960" height="540" fill="#09090d"/>
+      <rect x="44" y="44" width="872" height="452" rx="12" fill="#101016" stroke="#262632"/>
+      <text x="72" y="102" fill="#94a3b8" font-family="monospace" font-size="18">TERMINAL · CARGO TEST --WORKSPACE</text>
+      <text x="72" y="156" fill="#3ecf8e" font-family="monospace" font-size="16">test result: ok. 112 passed; 0 failed</text>
+      <text x="72" y="198" fill="#e2e8f0" font-family="monospace" font-size="15">voxi-screen-capture · 15 passed</text>
+    `),
+    width: 960,
+    height: 540,
+    app_name: "Terminal",
+    window_title: "cargo test --workspace",
+    trigger: "auto",
+    status: "filmstrip",
+    score_bps: 3400,
+    pinned: false,
+    caption: null,
+    ocr_text: "cargo test workspace ok passed",
+    linked_turn_index: null,
+    annotations: { schema_version: 1, items: [] },
+  },
+];
 
 const DEMO_RECORDINGS: RecordingSummary[] = [
   {
@@ -111,6 +241,12 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
       custom_sherpa_path: null,
       ui_language: "en",
       global_shortcut_enabled: true,
+      auto_check_updates: true,
+      auto_install_updates: false,
+      screen_capture: {
+        ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+        mode: "auto",
+      },
       ai: {
         provider: "local",
         base_url: "http://127.0.0.1:11434/v1",
@@ -169,7 +305,7 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
     recordings: DEMO_RECORDINGS,
     selected_conversation_id: DEMO_RECORDINGS[0].conversation_id,
     recording_title: DEMO_RECORDINGS[0].title,
-    screenshots: [],
+    screenshots: DEMO_SCREENSHOTS,
     audio_base_url: null,
     audio_tracks: {
       microphone: true,
@@ -314,6 +450,14 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
         system_active: sysLevel > 20,
         microphone_level: micLevel,
         system_level: sysLevel,
+        screen_capture: {
+          mode: "auto",
+          paused: false,
+          captured_count: 6,
+          excluded_app_active: false,
+          last_capture_ms: 254_000,
+          last_error: null,
+        },
         live_turns: [
           {
             start_ms: 192_000,

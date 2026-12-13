@@ -333,12 +333,12 @@ export function SettingsModal({
   const [vocabText, setVocabText] = useState(
     view.settings.custom_vocabulary.join(", "),
   );
-  const [excludedAppsText, setExcludedAppsText] = useState(
-    (
+  const [excludedApps, setExcludedApps] = useState<string[]>(
+    () =>
       view.settings.screen_capture?.excluded_apps ??
-      DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps
-    ).join(", "),
+      DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
   );
+  const [excludedAppInput, setExcludedAppInput] = useState("");
   const [aiCheck, setAiCheck] = useState<AiConnectionCheck | null>(null);
   const [testingAi, setTestingAi] = useState(false);
   const [startingLlama, setStartingLlama] = useState(false);
@@ -834,15 +834,44 @@ export function SettingsModal({
         )
       : 0;
 
+  const parseExcludedTokens = (raw: string): string[] =>
+    raw
+      .split(/[\n,;]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+
+  const mergeExcludedApps = (current: readonly string[], additions: readonly string[]) => {
+    const next = [...current];
+    const seen = new Set(next.map((a) => a.toLowerCase()));
+    for (const item of additions) {
+      const lower = item.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        next.push(item);
+      }
+    }
+    return next;
+  };
+
+  const addExcludedApps = (raw: string) => {
+    const tokens = parseExcludedTokens(raw);
+    if (tokens.length > 0) {
+      setExcludedApps((prev) => mergeExcludedApps(prev, tokens));
+    }
+    setExcludedAppInput("");
+  };
+
+  const removeExcludedApp = (appName: string) => {
+    setExcludedApps((prev) => prev.filter((item) => item !== appName));
+  };
+
   const saveAndClose = async () => {
     const custom_vocabulary = vocabText
       .split(/[\n,;]+/)
       .map((item) => item.trim())
       .filter((item) => item.length > 0);
-    const excluded_apps = excludedAppsText
-      .split(/[\n,;]+/)
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
+    const pendingExcluded = parseExcludedTokens(excludedAppInput);
+    const excluded_apps = mergeExcludedApps(excludedApps, pendingExcluded);
     const currentEngine: AsrEngine = draft.asr_engine ?? "whisper";
     const finalAi: AiSettings = {
       ...draft.ai,
@@ -857,9 +886,15 @@ export function SettingsModal({
       ...(draft.screen_capture ?? {}),
       excluded_apps,
     };
+    const autoCheckUpdates = draft.auto_check_updates ?? true;
+    const autoInstallUpdates = autoCheckUpdates
+      ? (draft.auto_install_updates ?? false)
+      : false;
     try {
       const ok = await onSaveSettings({
         ...draft,
+        auto_check_updates: autoCheckUpdates,
+        auto_install_updates: autoInstallUpdates,
         engine_models: {
           ...(draft.engine_models ?? {}),
           [currentEngine]: draft.model_id,
@@ -1850,17 +1885,48 @@ export function SettingsModal({
 
                   {(draft.screen_capture?.mode ?? "off") !== "off" && (
                     <>
-                      <div className="settings-field">
-                        <span>{s.screenScopeLabel}</span>
-                        <div className="settings-row">
-                          {(["active_window", "display"] as CaptureScope[]).map(
-                            (scope) => (
+                      <div className="settings-grid-2">
+                        <div className="settings-field">
+                          <span>{s.screenScopeLabel}</span>
+                          <div className="settings-row">
+                            {(["active_window", "display"] as CaptureScope[]).map(
+                              (scope) => (
+                                <button
+                                  key={scope}
+                                  type="button"
+                                  className={`btn btn--compact ${
+                                    (draft.screen_capture?.scope ?? "active_window") ===
+                                    scope
+                                      ? "btn--primary"
+                                      : "btn--ghost"
+                                  }`}
+                                  onClick={() =>
+                                    setDraft((prev) => ({
+                                      ...prev,
+                                      screen_capture: {
+                                        ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                        ...(prev.screen_capture ?? {}),
+                                        scope,
+                                      },
+                                    }))
+                                  }
+                                >
+                                  <span>{s.screenScopes[scope]}</span>
+                                </button>
+                              ),
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="settings-field">
+                          <span>{s.screenResLabel}</span>
+                          <div className="settings-row">
+                            {[1920, 2560].map((dim) => (
                               <button
-                                key={scope}
+                                key={dim}
                                 type="button"
                                 className={`btn btn--compact ${
-                                  (draft.screen_capture?.scope ?? "active_window") ===
-                                  scope
+                                  (draft.screen_capture?.max_dimension ?? 1920) === dim
                                     ? "btn--primary"
                                     : "btn--ghost"
                                 }`}
@@ -1870,149 +1936,173 @@ export function SettingsModal({
                                     screen_capture: {
                                       ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
                                       ...(prev.screen_capture ?? {}),
-                                      scope,
+                                      max_dimension: dim,
                                     },
                                   }))
                                 }
                               >
-                                <span>{s.screenScopes[scope]}</span>
+                                <span>{dim === 1920 ? "1080p" : "1440p"}</span>
                               </button>
-                            ),
-                          )}
+                            ))}
+                          </div>
                         </div>
                       </div>
 
-                      <div className="settings-field">
-                        <span>{s.screenResLabel}</span>
-                        <div className="settings-row">
-                          {[1920, 2560].map((dim) => (
-                            <button
-                              key={dim}
-                              type="button"
-                              className={`btn btn--compact ${
-                                (draft.screen_capture?.max_dimension ?? 1920) === dim
-                                  ? "btn--primary"
-                                  : "btn--ghost"
-                              }`}
-                              onClick={() =>
-                                setDraft((prev) => ({
-                                  ...prev,
-                                  screen_capture: {
-                                    ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
-                                    ...(prev.screen_capture ?? {}),
-                                    max_dimension: dim,
-                                  },
-                                }))
-                              }
-                            >
-                              <span>{dim === 1920 ? "1080p (1920px)" : "1440p (2560px)"}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <label className="settings-field">
-                        <span>{s.screenExcludedLabel}</span>
-                        <textarea
-                          rows={3}
-                          value={excludedAppsText}
-                          onChange={(e) => setExcludedAppsText(e.target.value)}
-                        />
-                        <small className="settings-note">{s.screenExcludedHint}</small>
-                      </label>
-
-                      <div className="settings-row">
-                        <label className="settings-field" style={{ flex: 1 }}>
-                          <span>{s.screenDiskBudgetLabel}</span>
+                      <div className="settings-toggle-list">
+                        <label className="settings-toggle">
+                          <span>
+                            <strong>{s.screenOcrLabel}</strong>
+                            <small>{s.screenOcrHint}</small>
+                          </span>
                           <input
-                            type="number"
-                            min={50}
-                            max={10000}
-                            value={draft.screen_capture?.disk_budget_mb ?? 500}
+                            type="checkbox"
+                            className="settings-switch"
+                            checked={draft.screen_capture?.ocr_enabled ?? true}
                             onChange={(e) =>
                               setDraft((prev) => ({
                                 ...prev,
                                 screen_capture: {
                                   ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
                                   ...(prev.screen_capture ?? {}),
-                                  disk_budget_mb: Math.max(50, Number(e.target.value) || 500),
+                                  ocr_enabled: e.target.checked,
                                 },
                               }))
                             }
                           />
                         </label>
-                        <label className="settings-field" style={{ flex: 1 }}>
-                          <span>{s.screenRetentionLabel}</span>
+
+                        <label className="settings-toggle">
+                          <span>
+                            <strong>{s.screenAutoLinkAiLabel}</strong>
+                            <small>{s.screenAutoLinkAiHint}</small>
+                          </span>
                           <input
-                            type="number"
-                            min={1}
-                            max={365}
-                            value={draft.screen_capture?.filmstrip_retention_days ?? 14}
+                            type="checkbox"
+                            className="settings-switch"
+                            checked={draft.screen_capture?.auto_link_ai ?? true}
                             onChange={(e) =>
                               setDraft((prev) => ({
                                 ...prev,
                                 screen_capture: {
                                   ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
                                   ...(prev.screen_capture ?? {}),
-                                  filmstrip_retention_days: Math.max(
-                                    1,
-                                    Number(e.target.value) || 14,
-                                  ),
+                                  auto_link_ai: e.target.checked,
                                 },
                               }))
                             }
                           />
                         </label>
                       </div>
-
-                      <label className="settings-toggle">
-                        <span>
-                          <strong>{s.screenOcrLabel}</strong>
-                          <small>{s.screenOcrHint}</small>
-                        </span>
-                        <input
-                          type="checkbox"
-                          className="settings-switch"
-                          checked={draft.screen_capture?.ocr_enabled ?? true}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              screen_capture: {
-                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
-                                ...(prev.screen_capture ?? {}),
-                                ocr_enabled: e.target.checked,
-                              },
-                            }))
-                          }
-                        />
-                      </label>
-
-                      <label className="settings-toggle">
-                        <span>
-                          <strong>{s.screenAutoLinkAiLabel}</strong>
-                          <small>{s.screenAutoLinkAiHint}</small>
-                        </span>
-                        <input
-                          type="checkbox"
-                          className="settings-switch"
-                          checked={draft.screen_capture?.auto_link_ai ?? true}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              screen_capture: {
-                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
-                                ...(prev.screen_capture ?? {}),
-                                auto_link_ai: e.target.checked,
-                              },
-                            }))
-                          }
-                        />
-                      </label>
-
-                      <p className="settings-note">{s.screenShortcutsHint}</p>
                     </>
                   )}
                 </section>
+
+                {(draft.screen_capture?.mode ?? "off") !== "off" && (
+                  <section className="settings-card">
+                    <h3>{s.screenPrivacyHeading}</h3>
+
+                    <div className="settings-field">
+                      <span>{s.screenExcludedLabel}</span>
+                      <div className="excluded-apps-editor">
+                        {excludedApps.map((appName) => (
+                          <span key={appName} className="excluded-app-chip">
+                            <span>{appName}</span>
+                            <button
+                              type="button"
+                              className="excluded-app-chip__remove"
+                              aria-label={s.screenExcludedRemove(appName)}
+                              onClick={() => removeExcludedApp(appName)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                        <input
+                          type="text"
+                          className="excluded-apps-editor__input"
+                          aria-label={s.screenExcludedLabel}
+                          placeholder={s.screenExcludedPlaceholder}
+                          value={excludedAppInput}
+                          onChange={(e) => setExcludedAppInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === ",") {
+                              e.preventDefault();
+                              addExcludedApps(excludedAppInput);
+                            } else if (
+                              e.key === "Backspace" &&
+                              excludedAppInput === "" &&
+                              excludedApps.length > 0
+                            ) {
+                              setExcludedApps((prev) => prev.slice(0, -1));
+                            }
+                          }}
+                          onBlur={() => {
+                            if (excludedAppInput.trim()) {
+                              addExcludedApps(excludedAppInput);
+                            }
+                          }}
+                        />
+                      </div>
+                      <small className="settings-note">{s.screenExcludedHint}</small>
+                    </div>
+
+                    <div className="settings-grid-2">
+                      <label className="settings-field">
+                        <span>{s.screenDiskBudgetLabel}</span>
+                        <input
+                          type="number"
+                          min={50}
+                          max={10000}
+                          value={draft.screen_capture?.disk_budget_mb ?? 500}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              screen_capture: {
+                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...(prev.screen_capture ?? {}),
+                                disk_budget_mb: Math.max(50, Number(e.target.value) || 500),
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+                      <label className="settings-field">
+                        <span>{s.screenRetentionLabel}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={draft.screen_capture?.filmstrip_retention_days ?? 14}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              screen_capture: {
+                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...(prev.screen_capture ?? {}),
+                                filmstrip_retention_days: Math.max(
+                                  1,
+                                  Number(e.target.value) || 14,
+                                ),
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+                    </div>
+
+                    <div className="screen-shortcuts-strip">
+                      <span className="screen-shortcut-pill">
+                        <kbd>⌘⇧9</kbd> {s.screenShortcutSnap}
+                      </span>
+                      <span className="screen-shortcut-pill">
+                        <kbd>⌘⇧8</kbd> {s.screenShortcutAnnotate}
+                      </span>
+                      <span className="screen-shortcut-pill">
+                        <kbd>⌘⇧7</kbd> {s.screenShortcutPause}
+                      </span>
+                    </div>
+                  </section>
+                )}
               </>
             )}
 
@@ -2116,6 +2206,49 @@ export function SettingsModal({
                         {checkingUpdates ? s.checkingUpdates : s.checkUpdatesBtn}
                       </span>
                     </button>
+                  </div>
+
+                  <div className="settings-toggle-list">
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.autoCheckUpdatesLabel}</strong>
+                        <small>{s.autoCheckUpdatesHint}</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        checked={draft.auto_check_updates ?? true}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_check_updates: e.target.checked,
+                            ...(e.target.checked ? {} : { auto_install_updates: false }),
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.autoInstallUpdatesLabel}</strong>
+                        <small>{s.autoInstallUpdatesHint}</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        disabled={!(draft.auto_check_updates ?? true)}
+                        checked={
+                          (draft.auto_check_updates ?? true) &&
+                          (draft.auto_install_updates ?? false)
+                        }
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_install_updates: e.target.checked,
+                          }))
+                        }
+                      />
+                    </label>
                   </div>
 
                   {updateError !== null && (

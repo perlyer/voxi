@@ -73,6 +73,7 @@ export interface UiStrings {
     screenshotSaved: string;
     annotationsSaved: string;
     screenshotCopied: string;
+    autoUpdating: (v: string) => string;
   };
   sidebar: {
     sidebarLabel: string;
@@ -219,6 +220,7 @@ export interface UiStrings {
     tabVisuals: string;
     visualsEmpty: string;
     visualsEmptyHint: string;
+    visualsConfigureBtn: string;
     visualsPromote: string;
     visualsDismiss: string;
     visualsPinned: string;
@@ -417,12 +419,15 @@ export interface UiStrings {
     };
     screenHeading: string;
     screenDesc: string;
+    screenPrivacyHeading: string;
     screenModeLabel: string;
     screenModes: Record<"off" | "manual" | "auto", string>;
     screenScopeLabel: string;
     screenScopes: Record<"active_window" | "display", string>;
     screenResLabel: string;
     screenExcludedLabel: string;
+    screenExcludedPlaceholder: string;
+    screenExcludedRemove: (app: string) => string;
     screenExcludedHint: string;
     screenDiskBudgetLabel: string;
     screenRetentionLabel: string;
@@ -430,7 +435,9 @@ export interface UiStrings {
     screenOcrHint: string;
     screenAutoLinkAiLabel: string;
     screenAutoLinkAiHint: string;
-    screenShortcutsHint: string;
+    screenShortcutSnap: string;
+    screenShortcutAnnotate: string;
+    screenShortcutPause: string;
     generalHeading: string;
     uiLanguageLabel: string;
     shortcutsHeading: string;
@@ -439,6 +446,10 @@ export interface UiStrings {
     setupWizardDesc: string;
     updatesHeading: string;
     updatesDesc: string;
+    autoCheckUpdatesLabel: string;
+    autoCheckUpdatesHint: string;
+    autoInstallUpdatesLabel: string;
+    autoInstallUpdatesHint: string;
     versionLabel: (v: string) => string;
     checkUpdatesBtn: string;
     checkingUpdates: string;
@@ -533,6 +544,7 @@ const RU: UiStrings = {
     screenshotSaved: "Скриншот сохранён",
     annotationsSaved: "Аннотации сохранены",
     screenshotCopied: "Скриншот скопирован в буфер обмена",
+    autoUpdating: (v) => `Автообновление до Voxi v${v}…`,
   },
   sidebar: {
     sidebarLabel: "Библиотека записей",
@@ -699,14 +711,15 @@ const RU: UiStrings = {
     tabTranscript: "Транскрипт",
     tabAnalysis: "Разбор ИИ",
     tabVisuals: "Экран",
-    visualsEmpty: "Для этой записи пока нет скриншотов.",
-    visualsEmptyHint: "Включите захват экрана в Настройках или делайте кадры кнопкой / шорткатом ⌘⇧9.",
+    visualsEmpty: "Скриншотов пока нет",
+    visualsEmptyHint: "Включите захват экрана или нажмите ⌘⇧9 во время записи.",
+    visualsConfigureBtn: "Настроить экран",
     visualsPromote: "Закрепить",
     visualsDismiss: "Скрыть",
     visualsPinned: "Закреплён",
     visualsAuto: "Авто",
     visualsManual: "Вручную",
-    visualsInlineToggle: "Показывать скрины в тексте",
+    visualsInlineToggle: "В тексте",
     visualsAnnotationsCount: (n) => `Пометок: ${n}`,
     filmstripTitle: (n) => `Лента экрана (${n})`,
     filmstripEmpty: "Дополнительных кадров ленты нет.",
@@ -940,34 +953,39 @@ const RU: UiStrings = {
     navLabel: "Категории настроек",
     categories: {
       speech: "Распознавание",
-      screen: "Экран и заметки",
+      screen: "Экран",
       ai: "ИИ-разбор",
       general: "Интерфейс",
       system: "Система",
     },
-    screenHeading: "Захват экрана и умные скриншоты",
-    screenDesc: "Сверхлёгкие JPEG-снимки при изменении экрана (< 20 МБ RAM) с автоотбором после расшифровки.",
-    screenModeLabel: "Режим захвата экрана",
+    screenHeading: "Захват экрана",
+    screenDesc: "Снимки ключевых кадров во время созвона и отбор после расшифровки.",
+    screenPrivacyHeading: "Приватность и кэш",
+    screenModeLabel: "Режим",
     screenModes: {
-      off: "Выключен (только аудио)",
-      manual: "Вручную (⌘⇧9 / кнопка)",
-      auto: "Авто (умные ключевые кадры)",
+      off: "Выкл",
+      manual: "Вручную",
+      auto: "Авто",
     },
-    screenScopeLabel: "Область захвата",
+    screenScopeLabel: "Область",
     screenScopes: {
-      active_window: "Активное окно (безопаснее)",
-      display: "Весь экран (исключая приватные)",
+      active_window: "Активное окно",
+      display: "Весь экран",
     },
-    screenResLabel: "Максимальное разрешение",
-    screenExcludedLabel: "Список исключений (через запятую или с новой строки)",
-    screenExcludedHint: "При активном окне из списка кадры пропускаются, а в режиме экрана окна скрываются.",
-    screenDiskBudgetLabel: "Бюджет кэша ленты (МБ)",
-    screenRetentionLabel: "Хранение ленты (дней)",
-    screenOcrLabel: "Распознавание текста на слайдах (OCR)",
-    screenOcrHint: "Локальный системный OCR улучшает автоотбор кадров и добавляет поиск по слайдам в «Спроси Voxi».",
-    screenAutoLinkAiLabel: "Передавать контекст экрана в ИИ-разбор",
-    screenAutoLinkAiHint: "Добавляет заголовки окон и текст ключевых скриншотов в промпт резюме.",
-    screenShortcutsHint: "Хоткеи: ⌘⇧9 — быстрый скрин · ⌘⇧8 — скрин + пометка · ⌘⇧7 — пауза приватности экрана.",
+    screenResLabel: "Разрешение",
+    screenExcludedLabel: "Исключённые приложения",
+    screenExcludedPlaceholder: "Добавить приложение…",
+    screenExcludedRemove: (app) => `Убрать ${app}`,
+    screenExcludedHint: "Скрытые окна не попадают в кадры и ленту.",
+    screenDiskBudgetLabel: "Кэш ленты, МБ",
+    screenRetentionLabel: "Хранить, дней",
+    screenOcrLabel: "Локальный OCR",
+    screenOcrHint: "Поиск по тексту на слайдах",
+    screenAutoLinkAiLabel: "Контекст экрана в ИИ",
+    screenAutoLinkAiHint: "Передавать текст слайдов в саммари",
+    screenShortcutSnap: "Скрин",
+    screenShortcutAnnotate: "Пометка",
+    screenShortcutPause: "Пауза",
     generalHeading: "Язык и внешний вид",
     uiLanguageLabel: "Язык интерфейса",
     shortcutsHeading: "Горячие клавиши и трей",
@@ -975,7 +993,11 @@ const RU: UiStrings = {
     setupWizardHeading: "Первоначальная настройка",
     setupWizardDesc: "Пошаговая проверка прав доступа, движка Whisper и загрузки модели.",
     updatesHeading: "Обновления Voxi",
-    updatesDesc: "Проверка новых релизов приложения на GitHub.",
+    updatesDesc: "Проверка и установка новых релизов с GitHub.",
+    autoCheckUpdatesLabel: "Проверять обновления автоматически",
+    autoCheckUpdatesHint: "При запуске и каждые 6 часов в фоне",
+    autoInstallUpdatesLabel: "Автообновление",
+    autoInstallUpdatesHint: "Скачивать и устанавливать обновления, когда запись не идёт",
     versionLabel: (v) => `Версия ${v}`,
     checkUpdatesBtn: "Проверить обновления",
     checkingUpdates: "Проверка…",
@@ -1083,6 +1105,7 @@ const EN: UiStrings = {
     screenshotSaved: "Screenshot saved",
     annotationsSaved: "Annotations saved",
     screenshotCopied: "Screenshot copied to clipboard",
+    autoUpdating: (v) => `Auto-updating Voxi to v${v}…`,
   },
   sidebar: {
     sidebarLabel: "Recordings library",
@@ -1250,14 +1273,15 @@ const EN: UiStrings = {
     tabTranscript: "Transcript",
     tabAnalysis: "AI Summary",
     tabVisuals: "Screen",
-    visualsEmpty: "No screenshots captured for this recording yet.",
-    visualsEmptyHint: "Enable Screen Capture in Settings or take manual snaps via button / ⌘⇧9.",
+    visualsEmpty: "No screenshots yet",
+    visualsEmptyHint: "Enable Screen Capture or press ⌘⇧9 while recording.",
+    visualsConfigureBtn: "Screen Settings",
     visualsPromote: "Pin",
     visualsDismiss: "Dismiss",
     visualsPinned: "Pinned",
     visualsAuto: "Auto",
     visualsManual: "Manual",
-    visualsInlineToggle: "Inline screenshots in transcript",
+    visualsInlineToggle: "Inline",
     visualsAnnotationsCount: (n) => `Marks: ${n}`,
     filmstripTitle: (n) => `Screen Filmstrip (${n})`,
     filmstripEmpty: "No extra filmstrip frames.",
@@ -1491,34 +1515,39 @@ const EN: UiStrings = {
     navLabel: "Settings categories",
     categories: {
       speech: "Speech & Whisper",
-      screen: "Screen & Markup",
+      screen: "Screen",
       ai: "AI Summary",
       general: "General",
       system: "System",
     },
-    screenHeading: "Screen Capture & Smart Screenshots",
-    screenDesc: "Ultra-low-RAM JPEG snapshots on visual changes (< 20 MB RAM) with post-call smart selection.",
-    screenModeLabel: "Screen Capture Mode",
+    screenHeading: "Screen Capture",
+    screenDesc: "Key-frame snapshots during calls, matched to the transcript.",
+    screenPrivacyHeading: "Privacy & Storage",
+    screenModeLabel: "Mode",
     screenModes: {
-      off: "Off (Audio only)",
-      manual: "Manual (⌘⇧9 / button)",
-      auto: "Auto (Smart keyframes)",
+      off: "Off",
+      manual: "Manual",
+      auto: "Auto",
     },
-    screenScopeLabel: "Capture Scope",
+    screenScopeLabel: "Scope",
     screenScopes: {
-      active_window: "Active window (safer)",
-      display: "Full display (hides excluded apps)",
+      active_window: "Active window",
+      display: "Full display",
     },
-    screenResLabel: "Max Resolution",
-    screenExcludedLabel: "Privacy Exclusion List (comma or newline separated)",
-    screenExcludedHint: "Frames are skipped when an excluded app is focused, and hidden from display captures.",
-    screenDiskBudgetLabel: "Filmstrip Disk Budget (MB)",
-    screenRetentionLabel: "Filmstrip Retention (days)",
-    screenOcrLabel: "Native Slide Text Recognition (OCR)",
-    screenOcrHint: "On-device OS OCR boosts post-call frame selection and powers slide search in Ask Voxi.",
-    screenAutoLinkAiLabel: "Include screen context in AI summary",
-    screenAutoLinkAiHint: "Passes window titles and OCR snippets from key screenshots into the summary prompt.",
-    screenShortcutsHint: "Shortcuts: ⌘⇧9 Quick Snap · ⌘⇧8 Snap & Annotate · ⌘⇧7 Privacy Pause.",
+    screenResLabel: "Resolution",
+    screenExcludedLabel: "Excluded apps",
+    screenExcludedPlaceholder: "Add app…",
+    screenExcludedRemove: (app) => `Remove ${app}`,
+    screenExcludedHint: "Excluded windows are skipped or hidden from captures.",
+    screenDiskBudgetLabel: "Filmstrip cache, MB",
+    screenRetentionLabel: "Keep for, days",
+    screenOcrLabel: "On-device OCR",
+    screenOcrHint: "Search text inside slides",
+    screenAutoLinkAiLabel: "Screen context in AI",
+    screenAutoLinkAiHint: "Include slide text in summaries",
+    screenShortcutSnap: "Snap",
+    screenShortcutAnnotate: "Annotate",
+    screenShortcutPause: "Pause",
     generalHeading: "Language & Appearance",
     uiLanguageLabel: "Interface Language",
     shortcutsHeading: "Shortcuts & Tray",
@@ -1526,7 +1555,11 @@ const EN: UiStrings = {
     setupWizardHeading: "Initial Setup Wizard",
     setupWizardDesc: "Step-by-step check for audio permissions, Whisper engine, and model download.",
     updatesHeading: "Voxi Updates",
-    updatesDesc: "Check GitHub Releases for newer versions of Voxi.",
+    updatesDesc: "Check and install new GitHub releases.",
+    autoCheckUpdatesLabel: "Check for updates automatically",
+    autoCheckUpdatesHint: "At startup and every 6 hours in the background",
+    autoInstallUpdatesLabel: "Automatic updates",
+    autoInstallUpdatesHint: "Download and install updates when idle",
     versionLabel: (v) => `Version ${v}`,
     checkUpdatesBtn: "Check for Updates",
     checkingUpdates: "Checking…",

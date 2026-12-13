@@ -2263,7 +2263,8 @@ main.app-shell {
 }
 
 .settings-field input,
-.settings-field select {
+.settings-field select,
+.settings-field textarea {
   padding: 0.46rem 0.65rem;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
@@ -2275,6 +2276,12 @@ main.app-shell {
   transition:
     border-color 160ms var(--ease),
     box-shadow 160ms var(--ease);
+}
+
+.settings-field textarea {
+  resize: vertical;
+  min-height: 64px;
+  line-height: 1.45;
 }
 
 .settings-field select {
@@ -2474,9 +2481,107 @@ main.app-shell {
 }
 
 .settings-field input:focus,
-.settings-field select:focus {
+.settings-field select:focus,
+.settings-field textarea:focus {
   border-color: var(--accent);
   box-shadow: var(--focus-ring);
+}
+
+.excluded-apps-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  min-height: 40px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-elevated);
+  transition:
+    border-color 160ms var(--ease),
+    box-shadow 160ms var(--ease);
+}
+
+.excluded-apps-editor:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.excluded-app-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.excluded-app-chip__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.excluded-app-chip__remove:hover {
+  background: rgba(255, 107, 0, 0.16);
+  color: var(--accent);
+}
+
+.excluded-apps-editor__input {
+  flex: 1 1 130px;
+  min-width: 110px;
+  padding: 2px 4px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-size: 12px !important;
+  color: var(--foreground);
+  outline: none;
+}
+
+.screen-shortcuts-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.screen-shortcut-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.screen-shortcut-pill kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--foreground);
 }
 
 .settings-ai-grid {
@@ -3844,6 +3949,7 @@ main.app-shell {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+  white-space: nowrap;
   border-radius: var(--radius-pill);
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(11, 11, 14, 0.82);
@@ -3852,6 +3958,12 @@ main.app-shell {
   cursor: pointer;
   font-family: var(--font-mono);
   transition: border-color 140ms var(--ease), color 140ms var(--ease), background 140ms var(--ease);
+}
+
+.pill-btn svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
 }
 
 .pill-btn--sm {
@@ -6222,6 +6334,50 @@ mark.turn-mark {
   padding: 8px 0 24px;
 }
 
+.visuals-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 44px 20px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-lg);
+  background: rgba(255, 255, 255, 0.015);
+  text-align: center;
+}
+
+.visuals-empty__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-elevated);
+  color: var(--muted);
+}
+
+.visuals-empty__icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.visuals-empty__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.visuals-empty__hint {
+  margin: 0;
+  max-width: 340px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
 .visuals-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
@@ -6235,6 +6391,18 @@ mark.turn-mark {
   border-radius: var(--radius-md);
   background: var(--surface);
   overflow: hidden;
+  transition: border-color 160ms var(--ease);
+}
+
+.visual-card:hover {
+  border-color: var(--line-strong);
+}
+
+.annotator-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--line-strong);
 }
 
 .visual-card__thumb {
@@ -6574,6 +6742,7 @@ mark.turn-mark {
   color: var(--foreground);
   font-family: var(--font-mono);
   font-size: 12px;
+  outline: none;
 }
 
 .annotator-foot {
@@ -6594,6 +6763,15 @@ mark.turn-mark {
   color: var(--foreground);
   font-family: var(--font-mono);
   font-size: 12px;
+  outline: none;
+  transition:
+    border-color 160ms var(--ease),
+    box-shadow 160ms var(--ease);
+}
+
+.annotator-caption:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
 }
 
 .annotator-quick-hint {

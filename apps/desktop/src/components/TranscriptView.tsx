@@ -55,6 +55,7 @@ export interface TranscriptViewProps {
   aiModel?: string;
   aiModelChoices?: readonly string[];
   defaultAnalysisPreset?: AnalysisPreset;
+  initialTab?: "transcript" | "analysis" | "visuals";
   analyzing: boolean;
   analysisStage?: string | null;
   initialSeek?: { ms: number; seq: number } | null;
@@ -74,7 +75,7 @@ export interface TranscriptViewProps {
   onCopyAnalysis: () => void;
   onCopyFullNote?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
-  onOpenSettings: (category?: "speech" | "ai") => void;
+  onOpenSettings: (category?: "speech" | "screen" | "ai") => void;
   onOpenRecording: (conversationId: string) => void;
   onCopy: () => void;
   onCopyPath: (kind: ResultPathKind) => void;
@@ -226,6 +227,7 @@ export function TranscriptView({
   aiModel,
   aiModelChoices,
   defaultAnalysisPreset = "auto",
+  initialTab = "transcript",
   analyzing,
   analysisStage = null,
   initialSeek = null,
@@ -263,7 +265,7 @@ export function TranscriptView({
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<"transcript" | "analysis" | "visuals">(
-    "transcript",
+    initialTab,
   );
   const [activeScreenshotId, setActiveScreenshotId] = useState<string | null>(null);
   const [showInlineScreenshots, setShowInlineScreenshots] = useState(true);
@@ -1264,9 +1266,19 @@ export function TranscriptView({
         ) : activeTab === "visuals" ? (
           <div className="visuals-panel">
             {promotedScreenshots.length === 0 ? (
-              <div className="transcript-empty">
-                <p>{s.visualsEmpty}</p>
-                <p className="settings-note">{s.visualsEmptyHint}</p>
+              <div className="visuals-empty">
+                <div className="visuals-empty__icon" aria-hidden="true">
+                  <IconCamera />
+                </div>
+                <p className="visuals-empty__title">{s.visualsEmpty}</p>
+                <p className="visuals-empty__hint">{s.visualsEmptyHint}</p>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--compact"
+                  onClick={() => onOpenSettings("screen")}
+                >
+                  <span>{s.visualsConfigureBtn}</span>
+                </button>
               </div>
             ) : (
               <div className="visuals-grid">
@@ -1323,7 +1335,17 @@ export function TranscriptView({
                               className="btn btn--ghost btn--compact"
                               onClick={() => triggerAudioSeek(shot.timestamp_ms, true)}
                             >
+                              <IconPlay />
                               <span>{formatMmSs(shot.timestamp_ms)}</span>
+                            </button>
+                          )}
+                          {onCopyScreenshotImage && (
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--compact"
+                              onClick={() => onCopyScreenshotImage(shot.id)}
+                            >
+                              <span>{s.annotatorCopyImage}</span>
                             </button>
                           )}
                           {onSetScreenshotStatus && (

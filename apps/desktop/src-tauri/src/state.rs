@@ -79,6 +79,10 @@ pub struct AppSettings {
     pub ui_language: String,
     #[serde(default = "default_true")]
     pub global_shortcut_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_install_updates: bool,
     #[serde(default)]
     pub engine_models: BTreeMap<String, ModelId>,
     #[serde(default)]
@@ -100,6 +104,8 @@ impl Default for AppSettings {
             custom_sherpa_path: None,
             ui_language: "ru".to_owned(),
             global_shortcut_enabled: true,
+            auto_check_updates: true,
+            auto_install_updates: false,
             engine_models: BTreeMap::new(),
             ai: AiSettings::default(),
             screen_capture: ScreenCaptureSettings::default(),
@@ -3630,5 +3636,12 @@ mod tests {
         assert_eq!(aligned[1].relative_path, "screenshots/s_15000.jpg");
         assert_eq!(aligned[1].linked_turn_index, Some(0));
         assert!(rec_dir.join("screenshots/s_15000.jpg").is_file());
+    }
+
+    #[test]
+    fn legacy_settings_default_update_flags() {
+        let parsed: super::AppSettings = serde_json::from_str(r#"{"ui_language":"en"}"#).unwrap();
+        assert!(parsed.auto_check_updates);
+        assert!(!parsed.auto_install_updates);
     }
 }

@@ -8,6 +8,7 @@ import {
   checkUpdates,
   getDefaultMicrophone,
   getLiveScreenshotContext,
+  installUpdate,
   saveLiveScreenshotAnnotations,
   type LiveScreenshotContext,
 } from "./api";
@@ -278,6 +279,7 @@ function Stage({
         aiModel={view.settings.ai.model}
         aiModelChoices={aiModelChoices}
         defaultAnalysisPreset={view.settings.ai.analysis_preset ?? "auto"}
+        initialTab={getDemoPreset() === "visuals" ? "visuals" : "transcript"}
         analyzing={
           selectedId !== null && view.analyzing_conversation_id === selectedId
         }
@@ -492,6 +494,8 @@ function MainApp() {
   const sidebarSearchRef = useRef<HTMLInputElement>(null);
   const transcriptSearchRef = useRef<HTMLInputElement>(null);
   const localToastTimerRef = useRef<number | null>(null);
+  const autoInstallAttemptedRef = useRef<string | null>(null);
+  const notifyLocalRef = useRef<(msg: string, isError?: boolean) => void>(() => {});
 
   useEffect(() => {
     let active = true;
@@ -512,10 +516,13 @@ function MainApp() {
     };
   }, []);
 
+  const autoCheckUpdatesEnabled = desktop.view?.settings.auto_check_updates ?? true;
+  const viewLoaded = desktop.view !== null;
+
   useEffect(() => {
-    if (getDemoPreset() !== null) return;
+    if (getDemoPreset() !== null || !viewLoaded || !autoCheckUpdatesEnabled) return;
     let active = true;
-    const timer = window.setTimeout(() => {
+    const runCheck = () => {
       void Promise.resolve(checkUpdates())
         .then((res) => {
           if (active && !res.error && res.update_available) {
@@ -523,20 +530,64 @@ function MainApp() {
           }
         })
         .catch(() => {});
-    }, 3000);
+    };
+    const timer = window.setTimeout(runCheck, 3000);
+    const interval = window.setInterval(runCheck, 6 * 60 * 60 * 1000);
     return () => {
       active = false;
       window.clearTimeout(timer);
+      window.clearInterval(interval);
     };
-  }, []);
+  }, [viewLoaded, autoCheckUpdatesEnabled]);
+
+  useEffect(() => {
+    if (getDemoPreset() !== null || !desktop.view) return;
+    if (!desktop.view.settings.auto_install_updates) return;
+    if (
+      desktop.view.stage === "recording" ||
+      desktop.view.stage === "processing"
+    ) {
+      return;
+    }
+    if (
+      !availableUpdate?.update_available ||
+      !availableUpdate.can_auto_install ||
+      !availableUpdate.download_url ||
+      !availableUpdate.asset_name
+    ) {
+      return;
+    }
+    const targetVersion = availableUpdate.latest_version ?? availableUpdate.asset_name;
+    if (autoInstallAttemptedRef.current === targetVersion) return;
+    autoInstallAttemptedRef.current = targetVersion;
+
+    const langStrings = getStrings(desktop.view.settings.ui_language);
+    notifyLocalRef.current(langStrings.notices.autoUpdating(targetVersion));
+    void Promise.resolve(
+      installUpdate(
+        availableUpdate.download_url,
+        availableUpdate.asset_name,
+        availableUpdate.sha256_url ?? null,
+      ),
+    ).catch((err) => {
+      notifyLocalRef.current(
+        err instanceof Error ? err.message : String(err),
+        true,
+      );
+    });
+  }, [desktop.view, availableUpdate]);
+
   const [localToast, setLocalToast] = useState<{
     message: string;
     isError: boolean;
   } | null>(null);
   const [settingsCategory, setSettingsCategory] =
-    useState<SettingsCategory | null>(() =>
-      getDemoPreset() === "settings" ? "speech" : null,
-    );
+    useState<SettingsCategory | null>(() => {
+      const demo = getDemoPreset();
+      if (demo === "settings") return "speech";
+      if (demo === "settings-screen") return "screen";
+      return null;
+    });
   const [onboardingOpen, setOnboardingOpen] = useState(
     () => getDemoPreset() === "onboarding",
   );
@@ -699,6 +750,7 @@ function MainApp() {
       setLocalToast((cur) => (cur?.message === message ? null : cur));
     }, 3_200);
   };
+  notifyLocalRef.current = notifyLocal;
 
   const handleCopyTranscriptFor = async (conversationId: string) => {
     if (desktop.view?.selected_conversation_id !== conversationId) {

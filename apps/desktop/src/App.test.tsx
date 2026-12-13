@@ -2709,10 +2709,18 @@ describe("App", () => {
       );
     });
 
-    // Open Screen settings category and switch mode to Auto
+    // Open Screen settings category, switch mode to Auto, and edit excluded-app chips
     fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
-    fireEvent.click(screen.getByRole("tab", { name: "Экран и заметки" }));
-    fireEvent.click(screen.getByRole("button", { name: "Авто (умные ключевые кадры)" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Экран" }));
+    fireEvent.click(screen.getByRole("button", { name: "Авто" }));
+
+    const chipInput = await screen.findByPlaceholderText("Добавить приложение…");
+    fireEvent.change(chipInput, { target: { value: "Slack" } });
+    fireEvent.keyDown(chipInput, { key: "Enter" });
+    expect(screen.getByText("Slack")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Убрать Mail" }));
+    expect(screen.queryByRole("button", { name: "Убрать Mail" })).not.toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
 
     await waitFor(() => {
@@ -2720,5 +2728,86 @@ describe("App", () => {
     });
     const savedArg = mocks.updateSettings.mock.calls[0][0];
     expect(savedArg.screen_capture.mode).toBe("auto");
+    expect(savedArg.screen_capture.excluded_apps).toContain("Slack");
+    expect(savedArg.screen_capture.excluded_apps).not.toContain("Mail");
+  });
+
+  it("persists auto-check and auto-update toggles and installs updates only when idle", async () => {
+    const view = makeView();
+    mocks.getState.mockResolvedValue(view);
+    mocks.updateSettings.mockResolvedValue(view);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Система" }));
+
+    const autoCheckBox = await screen.findByRole("checkbox", {
+      name: /Проверять обновления автоматически/i,
+    });
+    const autoInstallBox = screen.getByRole("checkbox", {
+      name: /Автообновление/i,
+    });
+    expect(autoCheckBox).toBeChecked();
+    expect(autoInstallBox).not.toBeChecked();
+
+    fireEvent.click(autoInstallBox);
+    expect(autoInstallBox).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalled();
+    });
+    const saved = mocks.updateSettings.mock.calls[0][0];
+    expect(saved.auto_check_updates).toBe(true);
+    expect(saved.auto_install_updates).toBe(true);
+  });
+
+  it("auto-installs available update when auto_install_updates is enabled and idle, but skips while recording", async () => {
+    vi.useFakeTimers();
+    try {
+      const updatePayload = {
+        current_version: "0.4.0",
+        latest_version: "0.5.0",
+        update_available: true,
+        release_url: "https://github.com/perlyer/Voxi/releases/tag/v0.5.0",
+        notes: "Release notes",
+        error: null,
+        download_url:
+          "https://github.com/perlyer/Voxi/releases/download/v0.5.0/Voxi_0.5.0_aarch64.dmg",
+        asset_name: "Voxi_0.5.0_aarch64.dmg",
+        asset_size: 10_000_000,
+        sha256_url:
+          "https://github.com/perlyer/Voxi/releases/download/v0.5.0/Voxi_0.5.0_aarch64.dmg.sha256",
+        can_auto_install: true,
+      };
+      mocks.checkUpdates.mockResolvedValue(updatePayload);
+      mocks.installUpdate.mockResolvedValue(undefined);
+      mocks.getState.mockResolvedValue(
+        makeView({
+          stage: "recording",
+          recording: {
+            conversation_id: "rec-1",
+            elapsed_ms: 5_000,
+            microphone_active: true,
+            system_active: true,
+            microphone_level: 40,
+            system_level: 30,
+            live_turns: [],
+          },
+          settings: {
+            ...makeView().settings,
+            auto_check_updates: true,
+            auto_install_updates: true,
+          },
+        }),
+      );
+
+      render(<App />);
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(mocks.checkUpdates).toHaveBeenCalledTimes(1);
+      expect(mocks.installUpdate).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

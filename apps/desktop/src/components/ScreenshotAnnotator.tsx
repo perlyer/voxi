@@ -579,14 +579,16 @@ export function ScreenshotAnnotator({
         <div className="annotator-toolbar">
           <div className="annotator-tools">
             {tools.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                className={`btn btn--compact ${tool === t.id ? "btn--primary" : "btn--ghost"}`}
-                onClick={() => setTool(t.id)}
-              >
-                <span>{t.label}</span>
-              </button>
+              <span key={t.id} style={{ display: "contents" }}>
+                {t.id === "redact_pixel" && <span className="annotator-sep" aria-hidden="true" />}
+                <button
+                  type="button"
+                  className={`btn btn--compact ${tool === t.id ? "btn--primary" : "btn--ghost"}`}
+                  onClick={() => setTool(t.id)}
+                >
+                  <span>{t.label}</span>
+                </button>
+              </span>
             ))}
           </div>
 

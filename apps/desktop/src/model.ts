@@ -450,6 +450,8 @@ export interface AppSettings {
   custom_sherpa_path: string | null;
   ui_language: string;
   global_shortcut_enabled?: boolean;
+  auto_check_updates?: boolean;
+  auto_install_updates?: boolean;
   engine_models?: Partial<Record<AsrEngine, ModelId>>;
   ai: AiSettings;
   screen_capture?: ScreenCaptureSettings;
@@ -564,7 +566,9 @@ export function screenshotImageUrl(
   conversationId: string,
   relativePath: string,
 ): string | undefined {
-  if (!audioBaseUrl || !relativePath) return undefined;
+  if (!relativePath) return undefined;
+  if (relativePath.startsWith("data:")) return relativePath;
+  if (!audioBaseUrl) return undefined;
   const trimmed = audioBaseUrl.replace(/\/+$/, "");
   const safeRel = relativePath
     .split("/")
@@ -683,6 +687,8 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
       asr_engine: candidate.settings.asr_engine ?? "whisper",
       custom_sherpa_path: candidate.settings.custom_sherpa_path ?? null,
       global_shortcut_enabled: candidate.settings.global_shortcut_enabled ?? true,
+      auto_check_updates: candidate.settings.auto_check_updates ?? true,
+      auto_install_updates: candidate.settings.auto_install_updates ?? false,
       engine_models: candidate.settings.engine_models ?? {},
       ai: {
         ...DEFAULT_AI_SETTINGS,
