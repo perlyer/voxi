@@ -6,7 +6,7 @@
 
 <h1 align="center">Voxi</h1>
 
-<p align="center">The privacy-first local call &amp; meeting recorder, offline Whisper / GigaAM v3 transcription, and AI meeting memory.</p>
+<p align="center">The privacy-first local call &amp; meeting recorder, offline transcription (Whisper / GigaAM v3), smart screenshot alignment, and visual meeting memory.</p>
 
 <p align="center">
   <a href="https://github.com/perlyer/voxi/releases/latest"><strong>Download</strong></a> ·
@@ -29,17 +29,23 @@
   <img src="./.github/readme/hero.png" width="100%" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
 </p>
 
-**Voxi** silently records Zoom, Google Meet, Microsoft Teams, Discord, and browser calls into two lossless FLAC tracks (`You` / `Other`) and transcribes speech **100% offline** via `whisper.cpp` or Sber **GigaAM v3** (`sherpa-onnx`). Audio, transcripts, SQLite FTS5 search, local LLM AI meeting notes, Obsidian Markdown exports, and the cross-call knowledge graph stay on your machine with zero bots, zero cloud, and zero telemetry.
+**Voxi** silently records Zoom, Google Meet, Microsoft Teams, Discord, Telegram, and browser meetings into two lossless FLAC tracks (`You` / `Other`), captures key visual context on screen without recording heavy video, and transcribes speech **100% offline** via `whisper.cpp` or Sber **GigaAM v3** (`sherpa-onnx`). Audio, aligned call screenshots, OCR text, SQLite FTS5 search, local LLM meeting notes, Obsidian Markdown exports, and the cross-call knowledge graph stay on your machine with zero bots, zero cloud, and zero telemetry.
 
-## What's inside (v0.2.0)
+## What's inside (v0.4.0)
 
-- **Native capture across 3 OSes.** ScreenCaptureKit on macOS, WASAPI loopback on Windows (no virtual audio cables), and PipeWire / PulseAudio monitor on Linux, backed by an append-only crash-safe FLAC spool.
+- **Native bot-free capture across 3 OSes.** ScreenCaptureKit on macOS, WASAPI loopback on Windows (no virtual audio cables), and PipeWire / PulseAudio monitor on Linux, backed by an append-only crash-safe FLAC spool.
+- **Smart low-memory screen capture & post-call alignment (opt-in).** Instead of recording gigabytes of video, Voxi computes a lightweight visual diff (`~58 KB` per check) at `0.5–1 Hz`, deduplicates revisited tabs/slides, and waits until transcription completes to match frames against spoken cues (*"look at this slide"*, *"here is the chart"*, *"на экране"*), speech activity, and native OS **OCR** (`Apple Vision` / `Tesseract`)—works seamlessly in both **live** and **post-call** transcription modes.
+- **Screenshot annotation HUD & privacy redaction.** Mark up call screenshots immediately during a call or afterward with arrows, boxes, freehand pen, highlighter, text callouts, and destructive **pixelate / solid redaction** before copying PNGs to the clipboard, exporting, or sending to an optional Vision LLM. Built-in privacy guardrails automatically skip password managers, private/incognito windows, and your custom excluded apps list.
 - **Two local speech engines.** `whisper.cpp` (Apple Metal / NVIDIA CUDA / CPU) for 90+ languages and **GigaAM v3** (`RNN-T` / `CTC` via `sherpa-onnx`) with top-tier Russian accuracy and punctuation.
-- **Dual-track audio player.** Synchronized `You` / `Other` playback with an alternating speaker-colored waveform, track toggles, `1×`–`2×` speed, timestamp seek, and keyboard shortcuts (`Space`, `←` / `→`).
+- **Dual-track audio player with visual timeline.** Synchronized `You` / `Other` playback with an alternating speaker-colored waveform, track toggles, `1×`–`2×` speed, clickable screenshot markers on the scrub bar, and keyboard shortcuts (`Space`, `←` / `→`).
 - **Speaker labels & filters.** Multi-speaker color distinction, inline click-to-rename persisted to Markdown/JSON/FTS5, and 1-click speaker filter chips.
-- **Optional AI Summary & built-in `llama-server`.** Structured summaries, clickable key moments `[MM:SS]`, action items, and meeting presets (`Auto`, `Daily`, `1-on-1`, `Client`, `Interview`). Works with Ollama, LM Studio, cloud APIs, or the built-in managed `llama.cpp` runner with 1-click GGUF downloads (`Qwen3`, `Gemma 3`).
-- **Ask Voxi & Knowledge Graph.** Chat across a single call or your entire archive with clickable `[MM:SS]` citations, explore cross-call entity links interactively on HTML5 Canvas, batch-analyze the archive, and export linked Markdown notes directly to **Obsidian**.
-- **System tray & global shortcut.** Toggle recording from any app with `⌘⇧0` (`Ctrl+Shift+0`) or the menu bar tray icon.
+- **Optional AI Summary & built-in `llama-server`.** Structured summaries, clickable key moments `[MM:SS]`, action items, visual slide context, and meeting presets (`Auto`, `Daily`, `1-on-1`, `Client`, `Interview`). Works with Ollama, LM Studio, cloud APIs, or the built-in managed `llama.cpp` runner with 1-click GGUF downloads (`Qwen3`, `Gemma 3`).
+- **Visual Ask Voxi, Knowledge Graph & Obsidian export.** Full-text search across spoken transcripts and on-screen OCR text (`SQLite FTS5`), chat with clickable `[MM:SS]` citations, explore cross-call entity links on HTML5 Canvas, batch-analyze your archive, and export linked Markdown notes with embedded annotated screenshots directly to **Obsidian**.
+- **System tray & global shortcuts.** Control audio and visual capture from any app without breaking flow:
+  - `⌘⇧0` / `Ctrl+Shift+0` — Start / Stop recording
+  - `⌘⇧9` / `Ctrl+Shift+9` — Quick screenshot (silent, pinned)
+  - `⌘⇧8` / `Ctrl+Shift+8` — Snap & Quick-Annotate HUD
+  - `⌘⇧7` / `Ctrl+Shift+7` — Pause / Resume screen capture
 
 <table>
   <tr>
@@ -49,7 +55,7 @@
     </td>
     <td width="50%">
       <img src="./.github/readme/settings.png" width="100%" alt="Voxi Settings for Whisper, GigaAM v3, local llama.cpp, and AI providers" />
-      <p align="center"><sub><strong>Engines, Models &amp; AI</strong> — Whisper, GigaAM v3, Ollama, LM Studio, or built-in llama.cpp</sub></p>
+      <p align="center"><sub><strong>Engines, Models &amp; AI</strong> — Whisper, GigaAM v3, Screen Capture, Ollama, LM Studio, or built-in llama.cpp</sub></p>
     </td>
   </tr>
 </table>
@@ -75,7 +81,7 @@ Download the installer for your OS from [Releases](https://github.com/perlyer/vo
    ```bash
    xattr -dr com.apple.quarantine /Applications/Voxi.app
    ```
-3. Grant **Microphone** and **Screen &amp; System Audio Recording** permissions, then download a Whisper or GigaAM model in **Settings**.
+3. Grant **Microphone** and **Screen &amp; System Audio Recording** permissions, then download a Whisper or GigaAM model in **Settings**. (Screen capture is off by default and can be enabled under **Settings → Screen**.)
 
 <a name="windows"></a>
 ### Windows
@@ -86,7 +92,7 @@ Download the installer for your OS from [Releases](https://github.com/perlyer/vo
 <a name="linux"></a>
 ### Linux
 1. Run the `.AppImage` from [Releases](https://github.com/perlyer/voxi/releases/latest) and download `sherpa-onnx` (GigaAM v3) directly in **Settings**, or install `whisper-server` from `whisper.cpp` into `PATH`.
-2. Voxi captures your default microphone and PipeWire/PulseAudio default sink `.monitor`.
+2. Voxi captures your default microphone and PipeWire/PulseAudio default sink `.monitor`. For automatic screenshots on Linux, keep `grim` (Wayland) or `gnome-screenshot` / `spectacle` / `scrot` (X11) installed.
 
 ## Speech Models
 
@@ -106,10 +112,14 @@ All downloadable Whisper/GigaAM assets are verified against pinned **SHA-256** c
 
 - **Does Voxi join my Zoom, Meet, or Teams call as a bot?**  
   No. Voxi captures local microphone and system audio at the OS level (`ScreenCaptureKit`, `WASAPI loopback`, `PipeWire`), so it works silently with any meeting app, Discord, Telegram, or browser tab without notifying or joining calls.
+- **How does smart screen capture avoid eating RAM and disk space?**  
+  Voxi never records a full video stream during calls. It samples at most 0.5–1 frame per second, runs an in-memory 58 KB visual diff + revisit deduplication so static windows aren't stored twice, and after post-call transcription keeps key aligned screenshots while downscaling unused context frames into lightweight filmstrip thumbnails (auto-pruned after retention).
+- **How are passwords and private windows protected during screen capture?**  
+  Screen capture is opt-in (`Off` by default), ignores Voxi itself, pauses in 1 click or via `⌘⇧7`, automatically skips password managers (`1Password`, `Bitwarden`, `KeePassXC`), banking/private browser windows (`Incognito`, `InPrivate`, `Private Browsing`), and lets you bake destructive solid/pixelated redaction boxes directly onto saved images.
 - **Can Voxi run 100% offline without cloud API keys?**  
-  Yes. Transcription (`whisper.cpp` and `GigaAM v3`), full-text search (SQLite FTS5), and AI summaries (built-in `llama-server`, Ollama, or LM Studio) all run locally on your machine.
+  Yes. Transcription (`whisper.cpp` and `GigaAM v3`), visual OCR (`Apple Vision` / `Tesseract`), full-text search (SQLite FTS5), and AI summaries (built-in `llama-server`, Ollama, or LM Studio) all run locally on your machine.
 - **How does Obsidian export work?**  
-  Voxi exports structured Markdown notes with summaries, action items, speaker transcripts, `[MM:SS]` timestamps, and entity links directly into your Obsidian vault.
+  Voxi exports structured Markdown notes with summaries, action items, speaker transcripts, `[MM:SS]` timestamps, embedded annotated call screenshots, and entity links directly into your Obsidian vault.
 - **Why do macOS or Windows show a security prompt on first launch?**  
   Open-source releases use ad-hoc signing instead of paid Apple Developer ID / EV certificates. Every release includes `.sha256` checksums for verification.
 
