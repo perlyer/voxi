@@ -9,7 +9,13 @@ import {
   type ScreenshotEntry,
   type ScreenshotStatus,
 } from "../model";
-import { IconClose, IconSparkles, IconTrash } from "./icons";
+import {
+  IconChevronLeft,
+  IconChevronRight,
+  IconClose,
+  IconSparkles,
+  IconTrash,
+} from "./icons";
 
 export type AnnotatorTool =
   | "select"
@@ -22,16 +28,21 @@ export type AnnotatorTool =
   | "redact_solid";
 
 const PALETTE = ["#ff6b00", "#ffffff", "#3ecf8e", "#ff6b6b", "#38bdf8"] as const;
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 5;
+const ZOOM_STEP = 1.25;
 
 export interface ScreenshotAnnotatorProps {
   conversationId: string;
   screenshot: ScreenshotEntry;
+  screenshots?: readonly ScreenshotEntry[];
   audioBaseUrl: string | null;
   uiLanguage?: string;
   quickMode?: boolean;
   aiEnabled?: boolean;
   onSave: (annotations: AnnotationsV1, caption: string | null) => Promise<boolean> | Promise<void> | void;
   onClose: () => void;
+  onSelectScreenshot?: (screenshotId: string) => void;
   onJumpToAudio?: (ms: number) => void;
   onCopyImage?: (screenshotId: string) => void;
   onSetStatus?: (screenshotId: string, status: ScreenshotStatus) => void;
@@ -62,12 +73,14 @@ function normBox(x: number, y: number, w: number, h: number) {
 export function ScreenshotAnnotator({
   conversationId,
   screenshot,
+  screenshots,
   audioBaseUrl,
   uiLanguage,
   quickMode = false,
   aiEnabled = false,
   onSave,
   onClose,
+  onSelectScreenshot,
   onJumpToAudio,
   onCopyImage,
   onSetStatus,
@@ -75,7 +88,7 @@ export function ScreenshotAnnotator({
 }: ScreenshotAnnotatorProps) {
   const s = getStrings(uiLanguage).transcript;
   const arrowMarkerId = useId();
-  const [tool, setTool] = useState<AnnotatorTool>("arrow");
+  const [tool, setTool] = useState<AnnotatorTool>(() => (quickMode ? "arrow" : "select"));
   const [color, setColor] = useState<string>(PALETTE[0]);
   const [items, setItems] = useState<AnnotationItem[]>(
     () => screenshot.annotations?.items ?? [],
@@ -90,16 +103,48 @@ export function ScreenshotAnnotator({
   );
   const [saving, setSaving] = useState(false);
   const [describing, setDescribing] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [spacePressed, setSpacePressed] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const [bodySize, setBodySize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
 
+  const bodyRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const pixelCanvasRef = useRef<HTMLCanvasElement>(null);
+  const activeThumbRef = useRef<HTMLButtonElement>(null);
   const dragStartRef = useRef<[number, number] | null>(null);
+  const panDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
+  const switchingRef = useRef(false);
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const panRef = useRef(pan);
+  panRef.current = pan;
   const isDirtyRef = useRef(false);
   const lastServerCaptionRef = useRef<string>(screenshot.caption ?? "");
   const awaitingAiCaptionRef = useRef(false);
+
+  const navList =
+    !quickMode && screenshots && screenshots.length > 1 && onSelectScreenshot
+      ? screenshots
+      : null;
+  const currentIndex = navList
+    ? navList.findIndex((entry) => entry.id === screenshot.id)
+    : -1;
+  const hasPrev = Boolean(navList && currentIndex > 0);
+  const hasNext = Boolean(navList && currentIndex >= 0 && currentIndex < navList.length - 1);
 
   const imgUrl = screenshotImageUrl(
     audioBaseUrl,
@@ -117,9 +162,18 @@ export function ScreenshotAnnotator({
     setSelectedId(null);
     setDraftItem(null);
     setTextDraft(null);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setIsPanning(false);
+    panDragRef.current = null;
     isDirtyRef.current = false;
     lastServerCaptionRef.current = screenshot.caption ?? "";
     awaitingAiCaptionRef.current = false;
+    activeThumbRef.current?.scrollIntoView?.({
+      behavior: "smooth",
+      inline: "center",
+      block: "nearest",
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screenshot.id]);
 
@@ -284,6 +338,136 @@ export function ScreenshotAnnotator({
     }
   }, [caption, onSave]);
 
+  const navigateToScreenshot = useCallback(
+    async (targetId: string) => {
+      if (!onSelectScreenshot || targetId === screenshot.id || switchingRef.current) {
+        return;
+      }
+      switchingRef.current = true;
+      try {
+        await ensureSavedBeforeAction();
+        onSelectScreenshot(targetId);
+      } finally {
+        switchingRef.current = false;
+      }
+    },
+    [ensureSavedBeforeAction, onSelectScreenshot, screenshot.id],
+  );
+
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const updateSize = () => {
+      setBodySize((prev) => {
+        const width = body.clientWidth;
+        const height = body.clientHeight;
+        if (prev.width === width && prev.height === height) return prev;
+        return { width, height };
+      });
+    };
+    updateSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(body);
+    return () => ro.disconnect();
+  }, []);
+
+  const imgW = Math.max(1, screenshot.width);
+  const imgH = Math.max(1, screenshot.height);
+  const availW = Math.max(0, bodySize.width - 28);
+  const availH = Math.max(0, bodySize.height - 28);
+  let stageW = 0;
+  let stageH = 0;
+  if (availW > 0 && availH > 0) {
+    const aspect = imgW / imgH;
+    if (availW / availH > aspect) {
+      stageH = availH;
+      stageW = availH * aspect;
+    } else {
+      stageW = availW;
+      stageH = availW / aspect;
+    }
+  }
+
+  const clampPan = useCallback(
+    (nextPan: { x: number; y: number }, targetZoom: number) => {
+      if (targetZoom <= 1.001) return { x: 0, y: 0 };
+      const body = bodyRef.current;
+      const stage = stageRef.current;
+      const bw = body?.clientWidth ?? bodySize.width;
+      const bh = body?.clientHeight ?? bodySize.height;
+      const sw = (stage?.offsetWidth || stageW || bw) * targetZoom;
+      const sh = (stage?.offsetHeight || stageH || bh) * targetZoom;
+      const maxX = Math.max(0, (sw - bw) / 2 + 24);
+      const maxY = Math.max(0, (sh - bh) / 2 + 24);
+      return {
+        x: Math.max(-maxX, Math.min(maxX, nextPan.x)),
+        y: Math.max(-maxY, Math.min(maxY, nextPan.y)),
+      };
+    },
+    [bodySize.height, bodySize.width, stageH, stageW],
+  );
+
+  const applyZoom = useCallback(
+    (rawZoom: number, focal?: { clientX: number; clientY: number }) => {
+      const nextZoom =
+        rawZoom <= 1.02 ? MIN_ZOOM : Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, rawZoom));
+      const curZoom = zoomRef.current;
+      const curPan = panRef.current;
+      if (nextZoom === MIN_ZOOM) {
+        setZoom(MIN_ZOOM);
+        setPan({ x: 0, y: 0 });
+        return;
+      }
+      if (focal && bodyRef.current) {
+        const rect = bodyRef.current.getBoundingClientRect();
+        const dx = focal.clientX - (rect.left + rect.width / 2);
+        const dy = focal.clientY - (rect.top + rect.height / 2);
+        const wx = (dx - curPan.x) / curZoom;
+        const wy = (dy - curPan.y) / curZoom;
+        setPan(
+          clampPan(
+            { x: dx - wx * nextZoom, y: dy - wy * nextZoom },
+            nextZoom,
+          ),
+        );
+      } else {
+        const ratio = nextZoom / curZoom;
+        setPan(
+          clampPan(
+            { x: curPan.x * ratio, y: curPan.y * ratio },
+            nextZoom,
+          ),
+        );
+      }
+      setZoom(nextZoom);
+    },
+    [clampPan],
+  );
+
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const curZoom = zoomRef.current;
+      const intensity = e.ctrlKey ? 0.01 : 0.0025;
+      const factor = Math.exp(-e.deltaY * intensity);
+      const clampedFactor =
+        Math.abs(e.deltaY) >= 40 && !e.ctrlKey
+          ? e.deltaY < 0
+            ? 1.15
+            : 1 / 1.15
+          : Math.min(1.25, Math.max(0.8, factor));
+      applyZoom(curZoom * clampedFactor, {
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+    };
+    body.addEventListener("wheel", onWheel, { passive: false });
+    return () => body.removeEventListener("wheel", onWheel);
+  }, [applyZoom]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (textDraft !== null) {
@@ -316,13 +500,57 @@ export function ScreenshotAnnotator({
         }
         return;
       }
+      if (!inInput && e.key === "ArrowLeft" && navList && hasPrev) {
+        e.preventDefault();
+        void navigateToScreenshot(navList[currentIndex - 1].id);
+        return;
+      }
+      if (!inInput && e.key === "ArrowRight" && navList && hasNext) {
+        e.preventDefault();
+        void navigateToScreenshot(navList[currentIndex + 1].id);
+        return;
+      }
+      if (!inInput && (e.key === "+" || e.key === "=")) {
+        e.preventDefault();
+        applyZoom(zoomRef.current * ZOOM_STEP);
+        return;
+      }
+      if (!inInput && (e.key === "-" || e.key === "_")) {
+        e.preventDefault();
+        applyZoom(zoomRef.current / ZOOM_STEP);
+        return;
+      }
+      if (!inInput && e.key === "0") {
+        e.preventDefault();
+        applyZoom(MIN_ZOOM);
+        return;
+      }
+      if (!inInput && e.code === "Space") {
+        e.preventDefault();
+        setSpacePressed(true);
+        return;
+      }
       if (!inInput && (e.key === "Backspace" || e.key === "Delete")) {
         e.preventDefault();
         handleDeleteSelected();
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        setSpacePressed(false);
+      }
+    };
+    const onBlur = () => {
+      setSpacePressed(false);
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
   }, [
     textDraft,
     quickMode,
@@ -331,6 +559,12 @@ export function ScreenshotAnnotator({
     handleUndo,
     handleRedo,
     handleDeleteSelected,
+    navList,
+    hasPrev,
+    hasNext,
+    currentIndex,
+    navigateToScreenshot,
+    applyZoom,
   ]);
 
   const toNormPoint = (clientX: number, clientY: number): [number, number] => {
@@ -343,8 +577,57 @@ export function ScreenshotAnnotator({
     ];
   };
 
+  const handleBodyPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input")) return;
+    const shouldPan =
+      e.button === 1 ||
+      (e.button === 0 && zoomRef.current > MIN_ZOOM && (spacePressed || tool === "select"));
+    if (!shouldPan) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    panDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: panRef.current.x,
+      originY: panRef.current.y,
+    };
+    setIsPanning(true);
+  };
+
+  const handleBodyPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    setPan(
+      clampPan(
+        { x: drag.originX + dx, y: drag.originY + dy },
+        zoomRef.current,
+      ),
+    );
+  };
+
+  const handleBodyPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!panDragRef.current || panDragRef.current.pointerId !== e.pointerId) return;
+    panDragRef.current = null;
+    setIsPanning(false);
+  };
+
+  const handleBodyDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input")) return;
+    if (tool !== "select") return;
+    if (zoomRef.current > 1.05) {
+      applyZoom(MIN_ZOOM);
+    } else {
+      applyZoom(2.5, { clientX: e.clientX, clientY: e.clientY });
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || spacePressed) return;
     const [x, y] = toNormPoint(e.clientX, e.clientY);
     if (tool === "select") {
       setSelectedId(null);
@@ -355,7 +638,8 @@ export function ScreenshotAnnotator({
       return;
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
     dragStartRef.current = [x, y];
     const id = nextId();
     if (tool === "arrow") {
@@ -494,9 +778,19 @@ export function ScreenshotAnnotator({
       <div className="annotator-dialog">
         <header className="annotator-head">
           <div className="annotator-head__meta">
+            {navList && currentIndex >= 0 && (
+              <span className="annotator-counter">
+                {currentIndex + 1} / {navList.length}
+              </span>
+            )}
             <span className="annotator-ts">{formatMmSs(screenshot.timestamp_ms)}</span>
             {(screenshot.app_name || screenshot.window_title) && (
-              <span className="annotator-win">
+              <span
+                className="annotator-win"
+                title={[screenshot.app_name, screenshot.window_title]
+                  .filter(Boolean)
+                  .join(" — ")}
+              >
                 {[screenshot.app_name, screenshot.window_title]
                   .filter(Boolean)
                   .join(" — ")}
@@ -567,8 +861,9 @@ export function ScreenshotAnnotator({
             )}
             <button
               type="button"
-              className="btn-icon"
+              className="modal-close-btn annotator-close-btn"
               aria-label={s.annotatorClose}
+              title={s.annotatorClose}
               onClick={onClose}
             >
               <IconClose />
@@ -635,12 +930,23 @@ export function ScreenshotAnnotator({
           </div>
         </div>
 
-        <div className="annotator-body">
+        <div
+          ref={bodyRef}
+          className={`annotator-body${zoom > MIN_ZOOM && (tool === "select" || spacePressed) ? " is-pannable" : ""}${isPanning ? " is-panning" : ""}`}
+          onPointerDown={handleBodyPointerDown}
+          onPointerMove={handleBodyPointerMove}
+          onPointerUp={handleBodyPointerUp}
+          onPointerCancel={handleBodyPointerUp}
+          onDoubleClick={handleBodyDoubleClick}
+        >
           <div
             ref={stageRef}
             className="annotator-stage"
             style={{
-              aspectRatio: `${Math.max(1, screenshot.width)} / ${Math.max(1, screenshot.height)}`,
+              ...(stageW > 0 && stageH > 0
+                ? { width: `${stageW}px`, height: `${stageH}px` }
+                : { aspectRatio: `${imgW} / ${imgH}` }),
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
             }}
           >
             {imgUrl && (
@@ -649,12 +955,13 @@ export function ScreenshotAnnotator({
                 crossOrigin="anonymous"
                 src={imgUrl}
                 alt={screenshot.caption || screenshot.window_title || "Screenshot"}
+                draggable={false}
                 onLoad={drawRedactionsPreview}
               />
             )}
             <canvas ref={pixelCanvasRef} className="annotator-redact-canvas" />
             <svg
-              className="annotator-svg"
+              className={`annotator-svg${tool === "select" ? " is-select" : ""}${spacePressed ? " is-pan-override" : ""}`}
               viewBox="0 0 1000 1000"
               preserveAspectRatio="none"
               onPointerDown={handlePointerDown}
@@ -796,6 +1103,8 @@ export function ScreenshotAnnotator({
                 style={{
                   left: `${Math.min(75, Math.max(2, textDraft.x * 100))}%`,
                   top: `${Math.min(85, Math.max(2, textDraft.y * 100))}%`,
+                  transform: zoom > 1 ? `scale(${1 / zoom})` : undefined,
+                  transformOrigin: "top left",
                 }}
               >
                 <input
@@ -822,7 +1131,127 @@ export function ScreenshotAnnotator({
               </div>
             )}
           </div>
+
+          {navList && (
+            <>
+              <button
+                type="button"
+                className="annotator-nav annotator-nav--prev"
+                aria-label={s.annotatorPrev}
+                title={s.annotatorPrev}
+                disabled={!hasPrev}
+                onClick={() => {
+                  if (hasPrev) {
+                    void navigateToScreenshot(navList[currentIndex - 1].id);
+                  }
+                }}
+              >
+                <IconChevronLeft />
+              </button>
+              <button
+                type="button"
+                className="annotator-nav annotator-nav--next"
+                aria-label={s.annotatorNext}
+                title={s.annotatorNext}
+                disabled={!hasNext}
+                onClick={() => {
+                  if (hasNext) {
+                    void navigateToScreenshot(navList[currentIndex + 1].id);
+                  }
+                }}
+              >
+                <IconChevronRight />
+              </button>
+            </>
+          )}
+
+          <div className="annotator-zoom" role="group" aria-label={s.annotatorZoomSlider}>
+            <button
+              type="button"
+              className="annotator-zoom__btn"
+              aria-label={s.annotatorZoomOut}
+              title={s.annotatorZoomOut}
+              disabled={zoom <= MIN_ZOOM}
+              onClick={() => applyZoom(zoomRef.current / ZOOM_STEP)}
+            >
+              −
+            </button>
+            <input
+              type="range"
+              className="annotator-zoom__slider"
+              min={100}
+              max={500}
+              step={10}
+              value={Math.round(zoom * 100)}
+              aria-label={s.annotatorZoomSlider}
+              onChange={(e) => applyZoom(Number(e.target.value) / 100)}
+            />
+            <button
+              type="button"
+              className="annotator-zoom__pct"
+              aria-label={s.annotatorZoomReset}
+              title={s.annotatorZoomReset}
+              disabled={zoom <= MIN_ZOOM}
+              onClick={() => applyZoom(MIN_ZOOM)}
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              className="annotator-zoom__btn"
+              aria-label={s.annotatorZoomIn}
+              title={s.annotatorZoomIn}
+              disabled={zoom >= MAX_ZOOM}
+              onClick={() => applyZoom(zoomRef.current * ZOOM_STEP)}
+            >
+              +
+            </button>
+          </div>
         </div>
+
+        {navList && (
+          <div
+            className="annotator-strip"
+            role="listbox"
+            aria-label={s.annotatorFilmstripLabel}
+          >
+            {navList.map((entry) => {
+              const isActive = entry.id === screenshot.id;
+              const thumbUrl = screenshotImageUrl(
+                audioBaseUrl,
+                conversationId,
+                entry.relative_path,
+              );
+              return (
+                <button
+                  key={entry.id}
+                  ref={isActive ? activeThumbRef : undefined}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  className={`annotator-strip__item${isActive ? " is-active" : ""}`}
+                  title={
+                    entry.caption ||
+                    [entry.app_name, entry.window_title].filter(Boolean).join(" — ") ||
+                    formatMmSs(entry.timestamp_ms)
+                  }
+                  onClick={() => void navigateToScreenshot(entry.id)}
+                >
+                  {thumbUrl && (
+                    <img
+                      src={thumbUrl}
+                      alt={entry.caption || entry.window_title || formatMmSs(entry.timestamp_ms)}
+                      draggable={false}
+                    />
+                  )}
+                  <span className="annotator-strip__ts">
+                    {formatMmSs(entry.timestamp_ms)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <footer className="annotator-foot">
           <input

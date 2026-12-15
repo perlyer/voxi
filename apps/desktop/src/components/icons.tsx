@@ -120,6 +120,21 @@ export function IconClose() {
   );
 }
 
+export function IconChevronLeft() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M9.75 4.25 L6 8 L9.75 11.75"
+      />
+    </svg>
+  );
+}
+
 export function IconChevronRight() {
   return (
     <svg viewBox="0 0 16 16" aria-hidden="true">

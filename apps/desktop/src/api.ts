@@ -403,8 +403,8 @@ export function openPermissionSettings(kind: "microphone" | "screen_recording"):
 export function checkUpdates(): Promise<UpdateCheckResult> {
   if (getDemoPreset() !== null) {
     return Promise.resolve({
-      current_version: "0.4.0",
-      latest_version: "0.4.0",
+      current_version: "0.4.1",
+      latest_version: "0.4.1",
       update_available: false,
       release_url: "https://github.com/perlyer/Voxi/releases",
       notes: null,

@@ -528,6 +528,16 @@ export function TranscriptView({
         : null,
     [screenshots, activeScreenshotId],
   );
+  const annotatorScreenshots = useMemo(() => {
+    if (!activeScreenshot) return [];
+    if (promotedScreenshots.some((shot) => shot.id === activeScreenshot.id)) {
+      return promotedScreenshots;
+    }
+    if (filmstripScreenshots.some((shot) => shot.id === activeScreenshot.id)) {
+      return filmstripScreenshots;
+    }
+    return [activeScreenshot];
+  }, [activeScreenshot, promotedScreenshots, filmstripScreenshots]);
   const screenshotsByTurn = useMemo(() => {
     const map = new Map<number, ScreenshotEntry[]>();
     if (!showInlineScreenshots || promotedScreenshots.length === 0 || turns.length === 0) {
@@ -1690,6 +1700,7 @@ export function TranscriptView({
         <ScreenshotAnnotator
           conversationId={conversationId}
           screenshot={activeScreenshot}
+          screenshots={annotatorScreenshots}
           audioBaseUrl={audioBaseUrl}
           uiLanguage={uiLanguage}
           aiEnabled={aiConfigured}
@@ -1701,6 +1712,7 @@ export function TranscriptView({
             );
           }}
           onClose={() => setActiveScreenshotId(null)}
+          onSelectScreenshot={setActiveScreenshotId}
           onJumpToAudio={
             hasAudio ? (ms) => triggerAudioSeek(ms, true) : undefined
           }

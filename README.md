@@ -31,7 +31,7 @@
 
 **Voxi** silently records Zoom, Google Meet, Microsoft Teams, Discord, Telegram, and browser meetings into two lossless FLAC tracks (`You` / `Other`), captures key visual context on screen without recording heavy video, and transcribes speech **100% offline** via `whisper.cpp` or Sber **GigaAM v3** (`sherpa-onnx`). Audio, aligned call screenshots, OCR text, SQLite FTS5 search, local LLM meeting notes, Obsidian Markdown exports, and the cross-call knowledge graph stay on your machine with zero bots, zero cloud, and zero telemetry.
 
-## What's inside (v0.4.0)
+## What's inside (v0.4.1)
 
 - **Native bot-free capture across 3 OSes.** ScreenCaptureKit on macOS, WASAPI loopback on Windows (no virtual audio cables), and PipeWire / PulseAudio monitor on Linux, backed by an append-only crash-safe FLAC spool.
 - **Smart low-memory screen capture & post-call alignment (opt-in).** Instead of recording gigabytes of video, Voxi computes a lightweight visual diff (`~58 KB` per check) at `0.5–1 Hz`, deduplicates revisited tabs/slides, and waits until transcription completes to match frames against spoken cues (*"look at this slide"*, *"here is the chart"*, *"на экране"*), speech activity, and native OS **OCR** (`Apple Vision` / `Tesseract`)—works seamlessly in both **live** and **post-call** transcription modes.

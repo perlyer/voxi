@@ -2850,4 +2850,136 @@ describe("App", () => {
       "https://github.com/perlyer/voxi/releases/tag/v0.4.0",
     );
   });
+
+  it("supports screenshot slider navigation, zoom controls, and styled close button", async () => {
+    const baseView = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c-gallery",
+      recording_title: "Gallery call",
+      recordings: [
+        {
+          conversation_id: "c-gallery",
+          title: "Gallery call",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 90_000,
+          status: "ready",
+          storage_bytes: 2048,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      turns: [
+        {
+          start_ms: 0,
+          end_ms: 10_000,
+          speaker: "Я",
+          track: "microphone",
+          text: "Look at these slides.",
+        },
+      ],
+      audio_base_url: "http://127.0.0.1:4555/tok",
+      screenshots: [
+        {
+          id: "s_1000",
+          timestamp_ms: 45_000,
+          end_timestamp_ms: 55_000,
+          intervals: [{ start_ms: 45_000, end_ms: 55_000 }],
+          relative_path: "screenshots/001.jpg",
+          width: 1920,
+          height: 1080,
+          app_name: "Chrome",
+          window_title: "Slide 1",
+          trigger: "auto",
+          status: "promoted",
+          score_bps: 9000,
+          pinned: false,
+          caption: "First slide",
+          ocr_text: null,
+          linked_turn_index: 0,
+          annotations: { schema_version: 1, items: [] },
+        },
+        {
+          id: "s_2000",
+          timestamp_ms: 66_000,
+          end_timestamp_ms: 75_000,
+          intervals: [{ start_ms: 66_000, end_ms: 75_000 }],
+          relative_path: "screenshots/002.jpg",
+          width: 1920,
+          height: 1080,
+          app_name: "Chrome",
+          window_title: "Slide 2",
+          trigger: "auto",
+          status: "promoted",
+          score_bps: 8500,
+          pinned: false,
+          caption: "Second slide",
+          ocr_text: null,
+          linked_turn_index: 0,
+          annotations: { schema_version: 1, items: [] },
+        },
+      ],
+    });
+    mocks.getState.mockResolvedValue(baseView);
+    mocks.updateScreenshotAnnotations.mockResolvedValue(baseView);
+
+    render(<App />);
+
+    // Open Screen tab and click the first screenshot
+    fireEvent.click(await screen.findByRole("tab", { name: /Экран \(2\)/i }));
+    const cards = document.querySelectorAll(".visual-card__thumb");
+    expect(cards.length).toBe(2);
+    fireEvent.click(cards[0]);
+
+    // Counter, thumbnail slider, and properly styled close button are present
+    const dialog = await screen.findByRole("dialog", { name: "Разметка скриншота" });
+    expect(dialog.querySelector(".annotator-counter")?.textContent).toBe("1 / 2");
+    const closeBtn = dialog.querySelector(".modal-close-btn.annotator-close-btn");
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn?.querySelector("svg")).not.toBeNull();
+
+    const stripOptions = screen.getAllByRole("option");
+    expect(stripOptions).toHaveLength(2);
+    expect(stripOptions[0]).toHaveAttribute("aria-selected", "true");
+
+    // Zoom in via button and zoom slider, then reset
+    const stage = dialog.querySelector(".annotator-stage") as HTMLElement;
+    expect(stage.style.transform).toContain("scale(1)");
+
+    const zoomInBtn = screen.getByRole("button", { name: "Приблизить" });
+    fireEvent.click(zoomInBtn);
+    expect(stage.style.transform).toContain("scale(1.25)");
+    expect(screen.getByRole("button", { name: "Сбросить масштаб" })).toHaveTextContent("125%");
+
+    const zoomSlider = screen.getByRole("slider", { name: "Масштаб" });
+    fireEvent.change(zoomSlider, { target: { value: "250" } });
+    expect(stage.style.transform).toContain("scale(2.5)");
+    expect(screen.getByRole("button", { name: "Сбросить масштаб" })).toHaveTextContent("250%");
+
+    // Navigate to next slide via arrow button; zoom resets to 100%
+    fireEvent.click(screen.getByRole("button", { name: "Следующий кадр" }));
+    await waitFor(() => {
+      expect(dialog.querySelector(".annotator-counter")?.textContent).toBe("2 / 2");
+    });
+    expect(screen.getByPlaceholderText("Подпись или заметка к кадру…")).toHaveValue("Second slide");
+    expect(stage.style.transform).toContain("scale(1)");
+
+    // Navigate back with ArrowLeft keyboard shortcut
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    await waitFor(() => {
+      expect(dialog.querySelector(".annotator-counter")?.textContent).toBe("1 / 2");
+    });
+
+    // Navigate by clicking the second thumbnail in the strip
+    fireEvent.click(screen.getAllByRole("option")[1]);
+    await waitFor(() => {
+      expect(dialog.querySelector(".annotator-counter")?.textContent).toBe("2 / 2");
+    });
+
+    // Close modal with the top-right close cross button
+    fireEvent.click(closeBtn!);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Разметка скриншота" })).not.toBeInTheDocument();
+    });
+  });
 });

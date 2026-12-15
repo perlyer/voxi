@@ -346,7 +346,7 @@ export function AskView({
           {onClose && (
             <button
               type="button"
-              className="btn btn--ghost btn--compact"
+              className="modal-close-btn"
               aria-label={s.close}
               title={s.close}
               onClick={onClose}

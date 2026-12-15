@@ -187,7 +187,7 @@ private func renderRgba8(_ cgImage: CGImage, maxDimension: UInt32) -> (width: UI
     let bytesPerRow = dstW * 4
     let byteCount = bytesPerRow * dstH
 
-    guard let rawPtr = malloc(byteCount)?.assumingMemoryBound(to: UInt8.self) else {
+    guard let rawPtr = calloc(byteCount, 1)?.assumingMemoryBound(to: UInt8.self) else {
         return nil
     }
 
@@ -206,8 +206,11 @@ private func renderRgba8(_ cgImage: CGImage, maxDimension: UInt32) -> (width: UI
         return nil
     }
 
+    let drawRect = CGRect(x: 0, y: 0, width: dstW, height: dstH)
+    ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+    ctx.fill(drawRect)
     ctx.interpolationQuality = .high
-    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+    ctx.draw(cgImage, in: drawRect)
     return (UInt32(dstW), UInt32(dstH), rawPtr, byteCount)
 }
 
@@ -269,6 +272,7 @@ public func voxiScreenCaptureFrameImpl(
                 var targetW = 1920
                 var targetH = 1080
 
+                var isSingleWindow = false
                 if scopeActiveWindow, let meta = frontMeta, meta.windowID != kCGNullWindowID {
                     var scWindow = content.windows.first(where: { $0.windowID == meta.windowID })
                     if scWindow == nil {
@@ -286,12 +290,9 @@ public func voxiScreenCaptureFrameImpl(
                         outcome.appName = winApp
                         outcome.windowTitle = winTitle
                         filter = SCContentFilter(desktopIndependentWindow: scWindow)
-                        let fw = max(1, Int((scWindow.frame.width * 2.0).rounded()))
-                        let fh = max(1, Int((scWindow.frame.height * 2.0).rounded()))
-                        let cap = max(64, Int(maxDimension))
-                        let scale = max(fw, fh) > cap ? Double(cap) / Double(max(fw, fh)) : 1.0
-                        targetW = max(1, Int((Double(fw) * scale).rounded()))
-                        targetH = max(1, Int((Double(fh) * scale).rounded()))
+                        isSingleWindow = true
+                        targetW = max(1, Int(scWindow.frame.width.rounded()))
+                        targetH = max(1, Int(scWindow.frame.height.rounded()))
                     }
                 }
 
@@ -309,22 +310,30 @@ public func voxiScreenCaptureFrameImpl(
                         )
                     }
                     filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
-                    let dw = max(1, display.width * 2)
-                    let dh = max(1, display.height * 2)
-                    let cap = max(64, Int(maxDimension))
-                    let scale = max(dw, dh) > cap ? Double(cap) / Double(max(dw, dh)) : 1.0
-                    targetW = max(1, Int((Double(dw) * scale).rounded()))
-                    targetH = max(1, Int((Double(dh) * scale).rounded()))
+                    targetW = max(1, display.width)
+                    targetH = max(1, display.height)
                 }
 
                 guard let activeFilter = filter else {
                     outcome.code = -3
                     return
                 }
+                let pixelScale = max(1.0, Double(activeFilter.pointPixelScale))
+                let contentRect = activeFilter.contentRect
+                let srcW = contentRect.width > 1.0 ? Double(contentRect.width) * pixelScale : Double(targetW) * pixelScale
+                let srcH = contentRect.height > 1.0 ? Double(contentRect.height) * pixelScale : Double(targetH) * pixelScale
+                let cap = max(64.0, Double(maxDimension))
+                let scale = max(srcW, srcH) > cap ? cap / max(srcW, srcH) : 1.0
+
                 let config = SCStreamConfiguration()
-                config.width = targetW
-                config.height = targetH
+                config.width = max(1, Int((srcW * scale).rounded()))
+                config.height = max(1, Int((srcH * scale).rounded()))
+                config.scalesToFit = true
                 config.showsCursor = false
+                config.captureResolution = .best
+                if isSingleWindow {
+                    config.ignoreShadowsSingleWindow = true
+                }
 
                 outcome.image = try await SCScreenshotManager.captureImage(contentFilter: activeFilter, configuration: config)
                 outcome.code = 0

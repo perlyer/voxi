@@ -252,6 +252,13 @@ export interface UiStrings {
     annotatorSaveClose: string;
     annotatorClose: string;
     annotatorQuickHint: string;
+    annotatorPrev: string;
+    annotatorNext: string;
+    annotatorZoomIn: string;
+    annotatorZoomOut: string;
+    annotatorZoomReset: string;
+    annotatorZoomSlider: string;
+    annotatorFilmstripLabel: string;
     analyzeBtn: string;
     reAnalyzeBtn: string;
     analysisPresetLabel: string;
@@ -760,6 +767,13 @@ const RU: UiStrings = {
     annotatorSaveClose: "Сохранить и закрыть",
     annotatorClose: "Закрыть",
     annotatorQuickHint: "Enter — сохранить и закрыть · Esc — закрыть без правок",
+    annotatorPrev: "Предыдущий кадр",
+    annotatorNext: "Следующий кадр",
+    annotatorZoomIn: "Приблизить",
+    annotatorZoomOut: "Отдалить",
+    annotatorZoomReset: "Сбросить масштаб",
+    annotatorZoomSlider: "Масштаб",
+    annotatorFilmstripLabel: "Слайдер кадров",
     analyzeBtn: "Разобрать с ИИ",
     reAnalyzeBtn: "Обновить разбор",
     analysisPresetLabel: "Фокус разбора",
@@ -1337,6 +1351,13 @@ const EN: UiStrings = {
     annotatorSaveClose: "Save & Close",
     annotatorClose: "Close",
     annotatorQuickHint: "Enter to save & close · Esc to close",
+    annotatorPrev: "Previous frame",
+    annotatorNext: "Next frame",
+    annotatorZoomIn: "Zoom in",
+    annotatorZoomOut: "Zoom out",
+    annotatorZoomReset: "Reset zoom",
+    annotatorZoomSlider: "Zoom level",
+    annotatorFilmstripLabel: "Frame slider",
     analyzeBtn: "Analyze with AI",
     reAnalyzeBtn: "Re-run Analysis",
     analysisPresetLabel: "Analysis focus",
