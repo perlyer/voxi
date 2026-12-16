@@ -21,7 +21,11 @@ export function ProcessingView({
         mood="processing"
       />
       <p className="meta-label">
-        {asrEngine === "giga_am" ? s.localGigaAm : s.localWhisper}
+        {asrEngine === "universal"
+          ? s.localUniversal
+          : asrEngine === "giga_am"
+            ? s.localGigaAm
+            : s.localWhisper}
       </p>
       <p className="processing-percent">{processing.percent}%</p>
       <h2 className="hero-title processing-stage">{processing.stage_label}</h2>

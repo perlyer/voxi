@@ -18,6 +18,7 @@ typedef void (*voxi_capture_event_cb)(void *context, uint32_t kind, uint32_t rol
 typedef void (*voxi_capture_pcm_cb)(void *context, uint32_t role, const float *samples, uint32_t sample_count, uint64_t timestamp_ns, uint64_t generation);
 
 voxi_capture_session *voxi_capture_create(void *context, voxi_capture_event_cb event_callback, voxi_capture_pcm_cb pcm_callback);
+void voxi_capture_set_microphone(voxi_capture_session *session, const char *microphone_uid);
 int32_t voxi_capture_start(voxi_capture_session *session);
 /* Returns zero only after capture callbacks are quiescent. On a non-zero return,
  * the caller must retain both this session and its callback context and may retry. */
@@ -42,5 +43,14 @@ int32_t voxi_screen_capture_frame(
 void voxi_screen_free_frame(uint8_t *rgba, char *app_name, char *window_title);
 int32_t voxi_screen_ocr_image(const uint8_t *image_bytes, size_t image_len, char **out_text);
 void voxi_screen_free_text(char *text);
+
+int32_t voxi_apple_intelligence_available(void);
+int32_t voxi_apple_intelligence_generate(
+    const char *system_prompt,
+    const char *user_prompt,
+    char **out_text,
+    char **out_error
+);
+void voxi_apple_intelligence_free(char *ptr);
 
 #endif

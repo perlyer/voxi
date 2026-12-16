@@ -5,6 +5,13 @@ public func voxi_capture_create(_ context: UnsafeMutableRawPointer?, _ event: @e
     Unmanaged.passRetained(CaptureSession(context: context, eventCallback: event, pcmCallback: pcm)).toOpaque()
 }
 
+@_cdecl("voxi_capture_set_microphone")
+public func voxi_capture_set_microphone(_ handle: UnsafeMutableRawPointer?, _ microphoneUID: UnsafePointer<CChar>?) {
+    guard let handle else { return }
+    let uid = microphoneUID.map { String(cString: $0) }
+    Unmanaged<CaptureSession>.fromOpaque(handle).takeUnretainedValue().setPreferredMicrophoneID(uid)
+}
+
 @_cdecl("voxi_capture_start")
 public func voxi_capture_start(_ handle: UnsafeMutableRawPointer?) -> Int32 {
     guard let handle else { return -1 }
@@ -69,4 +76,29 @@ public func voxi_screen_ocr_image(
 @_cdecl("voxi_screen_free_text")
 public func voxi_screen_free_text(_ text: UnsafeMutablePointer<CChar>?) {
     voxiScreenFreeTextImpl(text: text)
+}
+
+@_cdecl("voxi_apple_intelligence_available")
+public func voxi_apple_intelligence_available() -> Int32 {
+    voxiAppleIntelligenceAvailableImpl()
+}
+
+@_cdecl("voxi_apple_intelligence_generate")
+public func voxi_apple_intelligence_generate(
+    _ systemPrompt: UnsafePointer<CChar>?,
+    _ userPrompt: UnsafePointer<CChar>?,
+    _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ outError: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    voxiAppleIntelligenceGenerateImpl(
+        systemPromptRaw: systemPrompt,
+        userPromptRaw: userPrompt,
+        outText: outText,
+        outError: outError
+    )
+}
+
+@_cdecl("voxi_apple_intelligence_free")
+public func voxi_apple_intelligence_free(_ ptr: UnsafeMutablePointer<CChar>?) {
+    voxiAppleIntelligenceFreeImpl(ptr: ptr)
 }

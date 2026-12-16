@@ -8,14 +8,23 @@ rust-version.workspace = true
 [dependencies]
 bzip2-rs.workspace = true
 claxon.workspace = true
+flacenc.workspace = true
 reqwest.workspace = true
+rubato = "0.16"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "alac", "aiff", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 tar.workspace = true
 tokio.workspace = true
 voxi-domain = { version = "=0.1.0", path = "../domain" }
 zip.workspace = true
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+transcribe-cpp = { version = "0.6.0", default-features = false, features = ["metal"] }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+transcribe-cpp = { version = "0.6.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.12"

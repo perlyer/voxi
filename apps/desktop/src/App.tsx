@@ -8,10 +8,13 @@ import {
   checkUpdates,
   getDefaultMicrophone,
   getLiveScreenshotContext,
+  importAudioFiles,
   installUpdate,
+  pickAndImportAudioFiles,
   saveLiveScreenshotAnnotations,
   type LiveScreenshotContext,
 } from "./api";
+import { playRecordingCue } from "./audioFeedback";
 import { AppShell } from "./components/AppShell";
 import { AsciiOverlay } from "./components/AsciiEffects";
 import { AskView, type AskChatEntry } from "./components/AskView";
@@ -32,13 +35,42 @@ import {
 } from "./components/SettingsModal";
 import { Toast, ToastHost } from "./components/Toast";
 import { TranscriptView } from "./components/TranscriptView";
+import { WhatsNewModal } from "./components/WhatsNewModal";
+import { IconUpload } from "./components/icons";
 import { getDemoPreset } from "./demo";
 import { useDesktopState } from "./hooks/useDesktopState";
 import { getStrings, resolveUiLang } from "./i18n";
-import type { DesktopViewState, SidebarView, UpdateCheckResult } from "./model";
+import {
+  DEFAULT_AI_TEMPLATES,
+  isActiveEngineFound,
+  type DesktopViewState,
+  type SidebarView,
+  type UpdateCheckResult,
+} from "./model";
 
 const ONBOARDING_DONE_KEY = "voxi.onboarding_completed";
 const UI_LANG_KEY = "voxi.ui_language";
+const CURRENT_APP_VERSION = "0.5.0";
+const IMPORTABLE_AUDIO_EXTENSIONS = new Set([
+  "mp3",
+  "m4a",
+  "mp4",
+  "wav",
+  "flac",
+  "ogg",
+  "aiff",
+  "aif",
+  "aac",
+  "mov",
+  "webm",
+  "opus",
+]);
+
+function isImportableAudioPath(path: string): boolean {
+  const dot = path.lastIndexOf(".");
+  if (dot < 0) return false;
+  return IMPORTABLE_AUDIO_EXTENSIONS.has(path.slice(dot + 1).toLowerCase());
+}
 
 function readInitialUiLanguage(): string {
   try {
@@ -83,7 +115,7 @@ function shouldAutoOpenOnboarding(view: DesktopViewState): boolean {
   if (readOnboardingDone()) return false;
   if (view.stage !== "ready" || view.recordings.length > 0) return false;
   return (
-    !view.engine.server_found ||
+    !isActiveEngineFound(view) ||
     !view.engine.active_model_installed ||
     view.engine.preflight_issues.length > 0
   );
@@ -104,6 +136,7 @@ function Stage({
   transcriptSearchRef,
   onCompleteOnboarding,
   onStartFromOnboarding,
+  onImportAudio,
   onOpenOnboarding,
   onOpenSettings,
   onOpenRecording,
@@ -128,6 +161,7 @@ function Stage({
   transcriptSearchRef: RefObject<HTMLInputElement>;
   onCompleteOnboarding: () => void;
   onStartFromOnboarding: () => void;
+  onImportAudio: () => void;
   onOpenOnboarding: () => void;
   onOpenSettings: (category?: SettingsCategory) => void;
   onOpenRecording: (conversationId: string) => void;
@@ -144,6 +178,7 @@ function Stage({
         pendingDownload={desktop.pending === "download"}
         onComplete={onCompleteOnboarding}
         onStartRecording={onStartFromOnboarding}
+        onImportAudio={onImportAudio}
         onUpdateSettings={desktop.updateSettings}
         onDownloadModel={desktop.downloadModel}
         onDownloadEngine={desktop.downloadEngine}
@@ -199,7 +234,7 @@ function Stage({
     );
   }
 
-  if (activeView === "graph") {
+  if (activeView === "graph" && view.settings.show_graph !== false) {
     return (
       <GraphView
         refreshKey={graphRefreshKey}
@@ -223,6 +258,7 @@ function Stage({
         pending={desktop.pending === "start"}
         defaultMicrophone={defaultMicrophone}
         onStart={desktop.startRecording}
+        onImportAudio={onImportAudio}
         onOpenSettings={() => onOpenSettings("speech")}
         onOpenOnboarding={onOpenOnboarding}
       />
@@ -235,7 +271,7 @@ function Stage({
       (r) => r.conversation_id === selectedId,
     );
     const canTranscribe =
-      view.engine.server_found && view.engine.active_model_installed;
+      isActiveEngineFound(view) && view.engine.active_model_installed;
     const profileKey = aiProfileKey(
       view.settings.ai.provider,
       view.settings.ai.base_url,
@@ -268,14 +304,21 @@ function Stage({
         audioBaseUrl={view.audio_base_url}
         turns={view.turns}
         analysis={view.analysis}
+        notes={view.notes ?? []}
+        aiTemplates={view.settings.ai.templates ?? DEFAULT_AI_TEMPLATES}
+        aiProjectRules={view.settings.ai.project_rules ?? []}
+        aiExportFolder={view.settings.ai.export_folder ?? null}
         screenshots={view.screenshots ?? []}
         audioTracks={view.audio_tracks}
         durationMs={selectedRec?.duration_ms ?? 0}
         relatedRecordings={view.related_recordings}
+        showGraph={view.settings.show_graph !== false}
         recordingTitle={view.recording_title}
         recordingStatus={selectedRec?.status ?? null}
         canTranscribe={canTranscribe}
         aiConfigured={view.settings.ai.provider !== "disabled"}
+        aiSettings={view.settings.ai}
+        appleIntelligenceAvailable={view.engine.apple_intelligence_available}
         aiModel={view.settings.ai.model}
         aiModelChoices={aiModelChoices}
         defaultAnalysisPreset={view.settings.ai.analysis_preset ?? "auto"}
@@ -302,6 +345,22 @@ function Stage({
         }}
         onAnalyze={(preset) => {
           if (selectedId) desktop.analyzeRecording(selectedId, preset);
+        }}
+        onRunTemplates={(templateIds, customPrompt, customTitle) => {
+          if (selectedId) {
+            desktop.runAiTemplates(selectedId, templateIds, customPrompt, customTitle);
+          }
+        }}
+        onDeleteAiNote={(noteId) => {
+          if (selectedId) {
+            void desktop.deleteAiNote(selectedId, noteId);
+          }
+        }}
+        onSelectAi={(nextAi) => {
+          void desktop.updateSettings({
+            ...view.settings,
+            ai: nextAi,
+          });
         }}
         onChangeAiModel={(model) => {
           if (!model.trim() || model === view.settings.ai.model) return;
@@ -359,6 +418,11 @@ function Stage({
         onSetScreenshotStatus={(shotId, status) => {
           if (selectedId) {
             void desktop.setScreenshotStatus(selectedId, shotId, status);
+          }
+        }}
+        onDeleteScreenshot={(shotId) => {
+          if (selectedId) {
+            void desktop.deleteScreenshot(selectedId, shotId);
           }
         }}
         onCopyScreenshotImage={(shotId) => {
@@ -581,6 +645,10 @@ function MainApp() {
     message: string;
     isError: boolean;
   } | null>(null);
+  const [draggingAudio, setDraggingAudio] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const whatsNewCheckedRef = useRef(false);
+  const prevStageRef = useRef<DesktopViewState["stage"] | null>(null);
   const [settingsCategory, setSettingsCategory] =
     useState<SettingsCategory | null>(() => {
       const demo = getDemoPreset();
@@ -607,10 +675,30 @@ function MainApp() {
   useEffect(() => {
     if (desktop.view === null) return;
     writeUiLanguage(desktop.view.settings.ui_language);
+
+    const prevStage = prevStageRef.current;
+    const nextStage = desktop.view.stage;
+    prevStageRef.current = nextStage;
+    if (
+      desktop.view.settings.audio_feedback_enabled &&
+      prevStage !== null &&
+      prevStage !== nextStage
+    ) {
+      if (nextStage === "recording") {
+        playRecordingCue("start");
+      } else if (prevStage === "recording") {
+        playRecordingCue("stop");
+      }
+    }
+
     if (
       desktop.view.stage === "recording" ||
       desktop.view.stage === "processing"
     ) {
+      setActiveView("library");
+    }
+    if (desktop.view.settings.show_graph === false && activeView === "graph") {
+      lastNonAskViewRef.current = "library";
       setActiveView("library");
     }
     if (!onboardingAutoChecked) {
@@ -619,7 +707,81 @@ function MainApp() {
         setOnboardingOpen(true);
       }
     }
-  }, [desktop.view, onboardingAutoChecked]);
+    if (!whatsNewCheckedRef.current && getDemoPreset() === null) {
+      whatsNewCheckedRef.current = true;
+      const s = desktop.view.settings;
+      if (s.show_whats_new_on_update !== false) {
+        const seen = s.last_seen_version ?? "";
+        if (seen === "" && desktop.view.recordings.length === 0) {
+          void desktop.updateSettings({
+            ...s,
+            last_seen_version: CURRENT_APP_VERSION,
+          });
+        } else if (seen !== CURRENT_APP_VERSION) {
+          setWhatsNewOpen(true);
+        }
+      }
+    }
+  }, [desktop.view, onboardingAutoChecked, activeView]);
+
+  const latestUiLangRef = useRef<string>("ru");
+  latestUiLangRef.current = desktop.view?.settings.ui_language ?? "ru";
+
+  useEffect(() => {
+    if (getDemoPreset() !== null) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    try {
+      const win = getCurrentWindow();
+      if (typeof win?.onDragDropEvent === "function") {
+        void win
+          .onDragDropEvent((event) => {
+            if (disposed) return;
+            const kind = event.payload.type;
+            if (kind === "enter" || kind === "over") {
+              setDraggingAudio(true);
+            } else if (kind === "leave") {
+              setDraggingAudio(false);
+            } else if (kind === "drop") {
+              setDraggingAudio(false);
+              const paths = (event.payload.paths ?? []).filter(
+                isImportableAudioPath,
+              );
+              if (paths.length === 0) return;
+              const str = getStrings(latestUiLangRef.current);
+              void importAudioFiles(paths)
+                .then(() => {
+                  notifyLocalRef.current(
+                    str.audioImport.imported(paths.length),
+                  );
+                })
+                .catch((err) => {
+                  notifyLocalRef.current(
+                    str.audioImport.failed(
+                      err instanceof Error ? err.message : String(err),
+                    ),
+                    true,
+                  );
+                });
+            }
+          })
+          .then((fn) => {
+            if (disposed) {
+              fn();
+            } else {
+              unlisten = fn;
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // Ignore in non-Tauri environments (tests / web preview).
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const shortcutCtxRef = useRef({
     view: desktop.view,
@@ -836,6 +998,37 @@ function MainApp() {
     setSettingsCategory(category);
   };
 
+  const handleImportAudio = () => {
+    if (onboardingOpen) {
+      writeOnboardingDone();
+      setOnboardingOpen(false);
+    }
+    void pickAndImportAudioFiles()
+      .then((nextView) => {
+        if (nextView !== null) {
+          notifyLocal(appStrings.audioImport.imported(1));
+        }
+      })
+      .catch((err) => {
+        notifyLocal(
+          appStrings.audioImport.failed(
+            err instanceof Error ? err.message : String(err),
+          ),
+          true,
+        );
+      });
+  };
+
+  const closeWhatsNew = () => {
+    setWhatsNewOpen(false);
+    if (desktop.view) {
+      void desktop.updateSettings({
+        ...desktop.view.settings,
+        last_seen_version: CURRENT_APP_VERSION,
+      });
+    }
+  };
+
   return (
     <>
       <AsciiOverlay
@@ -864,6 +1057,7 @@ function MainApp() {
           setActiveView("library");
           desktop.startRecording();
         }}
+        onImportAudio={handleImportAudio}
         onOpenSettings={openSettings}
         onUpdateSettings={desktop.updateSettings}
         availableUpdate={availableUpdate}
@@ -884,6 +1078,7 @@ function MainApp() {
           transcriptSearchRef={transcriptSearchRef}
           onCompleteOnboarding={completeOnboarding}
           onStartFromOnboarding={startFromOnboarding}
+          onImportAudio={handleImportAudio}
           onOpenOnboarding={() => setOnboardingOpen(true)}
           onOpenSettings={openSettings}
           onOpenRecording={handleOpenRecording}
@@ -893,6 +1088,30 @@ function MainApp() {
           onNotify={notifyLocal}
         />
       </AppShell>
+
+      {draggingAudio && (
+        <div className="drop-audio-overlay" aria-live="polite">
+          <div className="drop-audio-overlay__card">
+            <span className="drop-audio-overlay__icon" aria-hidden="true">
+              <IconUpload />
+            </span>
+            <p className="drop-audio-overlay__title">
+              {appStrings.audioImport.dropTitle}
+            </p>
+            <p className="drop-audio-overlay__hint">
+              {appStrings.audioImport.dropHint}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {whatsNewOpen && !showOnboarding && (
+        <WhatsNewModal
+          version={CURRENT_APP_VERSION}
+          uiLanguage={desktop.view.settings.ui_language}
+          onClose={closeWhatsNew}
+        />
+      )}
 
       {settingsCategory !== null && (
         <SettingsModal

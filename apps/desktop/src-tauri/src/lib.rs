@@ -4,8 +4,11 @@ pub mod capture;
 pub mod commands;
 pub mod graph;
 pub mod llama;
+pub mod mcp;
 pub mod platform;
 pub mod state;
+
+pub use mcp::run_mcp_stdio;
 
 use std::{
     path::{Path, PathBuf},
@@ -21,27 +24,43 @@ use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, RunEvent, Size, WebviewWindow,
     WindowEvent, Wry,
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use voxi_screen_capture::ScreenCaptureMode;
 
-use crate::state::{AppBackend, DesktopStage, DesktopViewState, TauriEmitter};
+use crate::state::{AppBackend, DesktopStage, DesktopViewState, ShortcutsSettings, TauriEmitter};
 
-const RECORDING_SHORTCUT: &str = "CmdOrCtrl+Shift+0";
-const SCREENSHOT_SHORTCUT: &str = "CmdOrCtrl+Shift+9";
-const ANNOTATE_SHORTCUT: &str = "CmdOrCtrl+Shift+8";
-const SCREEN_PAUSE_SHORTCUT: &str = "CmdOrCtrl+Shift+7";
-#[cfg(target_os = "macos")]
-const SHORTCUT_HINT: &str = "⌘⇧0";
-#[cfg(not(target_os = "macos"))]
-const SHORTCUT_HINT: &str = "Ctrl+Shift+0";
-#[cfg(target_os = "macos")]
-const SNAP_HINT: &str = "⌘⇧9";
-#[cfg(not(target_os = "macos"))]
-const SNAP_HINT: &str = "Ctrl+Shift+9";
-#[cfg(target_os = "macos")]
-const PAUSE_SCREEN_HINT: &str = "⌘⇧7";
-#[cfg(not(target_os = "macos"))]
-const PAUSE_SCREEN_HINT: &str = "Ctrl+Shift+7";
+struct ActiveShortcuts(Mutex<ShortcutsSettings>);
+
+fn format_shortcut_hint(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cfg!(target_os = "macos") {
+        parts
+            .into_iter()
+            .map(|p| match p.to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "cmd" | "command" | "super" | "meta" => "⌘".to_owned(),
+                "ctrl" | "control" => "⌃".to_owned(),
+                "alt" | "option" => "⌥".to_owned(),
+                "shift" => "⇧".to_owned(),
+                other => other.to_ascii_uppercase(),
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    } else {
+        parts
+            .into_iter()
+            .map(|p| match p.to_ascii_lowercase().as_str() {
+                "cmdorctrl" => "Ctrl".to_owned(),
+                other => other.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
 const TRAY_ID: &str = "voxi-tray";
 const TRAY_IDLE_BYTES: &[u8] = include_bytes!("../icons/tray-idle.png");
 const TRAY_RECORDING_BYTES: &[u8] = include_bytes!("../icons/tray-recording.png");
@@ -54,6 +73,9 @@ struct TrayRenderKey {
     processing_pct: u8,
     screen_active: bool,
     screen_paused: bool,
+    rec_shortcut: String,
+    snap_shortcut: String,
+    pause_shortcut: String,
 }
 
 pub struct TrayController {
@@ -203,6 +225,9 @@ pub fn sync_tray_and_window(app: &AppHandle, view: &DesktopViewState) {
         processing_pct,
         screen_active,
         screen_paused,
+        rec_shortcut: view.settings.shortcuts.toggle_recording.clone(),
+        snap_shortcut: view.settings.shortcuts.quick_screenshot.clone(),
+        pause_shortcut: view.settings.shortcuts.toggle_screen_pause.clone(),
     };
 
     {
@@ -214,7 +239,9 @@ pub fn sync_tray_and_window(app: &AppHandle, view: &DesktopViewState) {
     }
 
     let is_en = view.settings.ui_language.eq_ignore_ascii_case("en");
-    let shortcut_hint = SHORTCUT_HINT;
+    let shortcut_hint = format_shortcut_hint(&view.settings.shortcuts.toggle_recording);
+    let snap_hint = format_shortcut_hint(&view.settings.shortcuts.quick_screenshot);
+    let pause_screen_hint = format_shortcut_hint(&view.settings.shortcuts.toggle_screen_pause);
 
     let (toggle_text, toggle_enabled, tray_title, tooltip, window_title, is_recording) =
         match view.stage {
@@ -279,21 +306,21 @@ pub fn sync_tray_and_window(app: &AppHandle, view: &DesktopViewState) {
     let _ = ctrl.toggle_item.set_text(&toggle_text);
     let _ = ctrl.toggle_item.set_enabled(toggle_enabled);
     let _ = ctrl.snap_item.set_text(if is_en {
-        format!("Take Screenshot ({SNAP_HINT})")
+        format!("Take Screenshot ({snap_hint})")
     } else {
-        format!("Сделать скриншот ({SNAP_HINT})")
+        format!("Сделать скриншот ({snap_hint})")
     });
     let _ = ctrl.snap_item.set_enabled(screen_active);
     let _ = ctrl.pause_screen_item.set_text(if screen_paused {
         if is_en {
-            format!("Resume Screen Capture ({PAUSE_SCREEN_HINT})")
+            format!("Resume Screen Capture ({pause_screen_hint})")
         } else {
-            format!("Возобновить экран ({PAUSE_SCREEN_HINT})")
+            format!("Возобновить экран ({pause_screen_hint})")
         }
     } else if is_en {
-        format!("Pause Screen Capture ({PAUSE_SCREEN_HINT})")
+        format!("Pause Screen Capture ({pause_screen_hint})")
     } else {
-        format!("Пауза экрана ({PAUSE_SCREEN_HINT})")
+        format!("Пауза экрана ({pause_screen_hint})")
     });
     let _ = ctrl.pause_screen_item.set_enabled(screen_active);
     let _ = ctrl.show_item.set_text(if is_en {
@@ -423,46 +450,93 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-pub fn sync_global_shortcut(app: &AppHandle, enabled: bool, screen_enabled: bool) {
+pub fn sync_global_shortcut(
+    app: &AppHandle,
+    enabled: bool,
+    screen_enabled: bool,
+    shortcuts: &ShortcutsSettings,
+) {
+    if let Some(active) = app.try_state::<ActiveShortcuts>() {
+        if let Ok(mut guard) = active.0.lock() {
+            *guard = shortcuts.clone();
+        }
+    }
     let manager = app.global_shortcut();
     let _ = manager.unregister_all();
     if enabled {
-        let _ = manager.register(RECORDING_SHORTCUT);
+        if !shortcuts.toggle_recording.trim().is_empty() {
+            let _ = manager.register(shortcuts.toggle_recording.as_str());
+        }
         if screen_enabled {
-            let _ = manager.register(SCREENSHOT_SHORTCUT);
-            let _ = manager.register(ANNOTATE_SHORTCUT);
-            let _ = manager.register(SCREEN_PAUSE_SHORTCUT);
+            for raw in [
+                shortcuts.quick_screenshot.as_str(),
+                shortcuts.quick_annotate.as_str(),
+                shortcuts.toggle_screen_pause.as_str(),
+            ] {
+                if !raw.trim().is_empty() {
+                    let _ = manager.register(raw);
+                }
+            }
         }
     }
 }
 
+pub fn sync_autostart(app: &AppHandle, enabled: bool) {
+    let autostart = app.autolaunch();
+    if enabled {
+        let _ = autostart.enable();
+    } else {
+        let _ = autostart.disable();
+    }
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let cli_args: Vec<String> = std::env::args().collect();
+    let cli_start_hidden = cli_args.iter().any(|a| a == "--start-hidden");
+    let cli_toggle_recording = cli_args.iter().any(|a| a == "--toggle-recording");
+
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--start-hidden"]),
+        ))
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if argv.iter().any(|a| a == "--toggle-recording") {
+                toggle_recording_async(app.clone());
+            } else {
+                show_main_window(app);
+            }
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    if let Ok(rec) = RECORDING_SHORTCUT.parse::<Shortcut>() {
+                    let cfg = app
+                        .try_state::<ActiveShortcuts>()
+                        .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
+                        .unwrap_or_default();
+                    if let Ok(rec) = cfg.toggle_recording.parse::<Shortcut>() {
                         if *shortcut == rec {
                             toggle_recording_async(app.clone());
                             return;
                         }
                     }
-                    if let Ok(snap) = SCREENSHOT_SHORTCUT.parse::<Shortcut>() {
+                    if let Ok(snap) = cfg.quick_screenshot.parse::<Shortcut>() {
                         if *shortcut == snap {
                             capture_screenshot_async(app.clone());
                             return;
                         }
                     }
-                    if let Ok(ann) = ANNOTATE_SHORTCUT.parse::<Shortcut>() {
+                    if let Ok(ann) = cfg.quick_annotate.parse::<Shortcut>() {
                         if *shortcut == ann {
                             open_quick_annotate_async(app.clone());
                             return;
                         }
                     }
-                    if let Ok(pause) = SCREEN_PAUSE_SHORTCUT.parse::<Shortcut>() {
+                    if let Ok(pause) = cfg.toggle_screen_pause.parse::<Shortcut>() {
                         if *shortcut == pause {
                             toggle_screen_pause_async(app.clone());
                         }
@@ -470,16 +544,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
             let data_root = app.path().app_data_dir()?;
             let window_state_path = data_root.join("window_state.json");
             let emitter = Arc::new(TauriEmitter(app.handle().clone()));
             let backend = AppBackend::open(data_root, emitter).map_err(std::io::Error::other)?;
             let initial_view = backend.snapshot();
             let shortcut_enabled = initial_view.settings.global_shortcut_enabled;
+            let shortcuts_cfg = initial_view.settings.shortcuts.clone();
             let screen_enabled =
                 initial_view.settings.screen_capture.mode != ScreenCaptureMode::Off;
+            let start_hidden = cli_start_hidden || initial_view.settings.start_hidden;
+            let autostart_enabled = initial_view.settings.autostart_enabled;
             let is_en = initial_view.settings.ui_language.eq_ignore_ascii_case("en");
+            app.manage(ActiveShortcuts(Mutex::new(shortcuts_cfg.clone())));
             app.manage(backend);
             app.manage(WindowStateStore {
                 path: window_state_path.clone(),
@@ -487,9 +565,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
             if let Some(main_window) = app.get_webview_window("main") {
                 restore_window_bounds(&main_window, &window_state_path);
+                if start_hidden {
+                    let _ = main_window.hide();
+                }
             }
 
-            let shortcut_hint = SHORTCUT_HINT;
+            let shortcut_hint = format_shortcut_hint(&shortcuts_cfg.toggle_recording);
+            let snap_hint = format_shortcut_hint(&shortcuts_cfg.quick_screenshot);
+            let pause_screen_hint = format_shortcut_hint(&shortcuts_cfg.toggle_screen_pause);
             let toggle_item = MenuItem::with_id(
                 app,
                 "toggle_rec",
@@ -505,9 +588,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 app,
                 "snap_screen",
                 if is_en {
-                    format!("Take Screenshot ({SNAP_HINT})")
+                    format!("Take Screenshot ({snap_hint})")
                 } else {
-                    format!("Сделать скриншот ({SNAP_HINT})")
+                    format!("Сделать скриншот ({snap_hint})")
                 },
                 false,
                 None::<&str>,
@@ -516,9 +599,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 app,
                 "pause_screen",
                 if is_en {
-                    format!("Pause Screen Capture ({PAUSE_SCREEN_HINT})")
+                    format!("Pause Screen Capture ({pause_screen_hint})")
                 } else {
-                    format!("Пауза экрана ({PAUSE_SCREEN_HINT})")
+                    format!("Пауза экрана ({pause_screen_hint})")
                 },
                 false,
                 None::<&str>,
@@ -599,7 +682,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
             sync_tray_and_window(app.handle(), &initial_view);
 
-            sync_global_shortcut(app.handle(), shortcut_enabled, screen_enabled);
+            sync_global_shortcut(
+                app.handle(),
+                shortcut_enabled,
+                screen_enabled,
+                &shortcuts_cfg,
+            );
+            if autostart_enabled {
+                sync_autostart(app.handle(), true);
+            }
+            if cli_toggle_recording {
+                toggle_recording_async(app.handle().clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -623,6 +717,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::stop_recording,
             commands::re_transcribe,
             commands::analyze_recording,
+            commands::run_ai_templates,
+            commands::delete_ai_note,
+            commands::export_ai_notes,
+            commands::propose_ai_config,
+            commands::get_ai_config_prompt,
+            commands::preview_ai_config_patch,
+            commands::get_mcp_config_snippet,
+            commands::pick_export_folder,
+            commands::pick_template_markdown,
             commands::cancel_analysis,
             commands::batch_analyze_unanalyzed,
             commands::cancel_batch,
@@ -633,6 +736,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::test_ai_connection,
             commands::probe_local_ai_servers,
             commands::get_default_microphone,
+            commands::list_audio_inputs,
+            commands::import_audio_files,
+            commands::pick_and_import_audio_files,
+            commands::pick_custom_gguf_model,
+            commands::unload_asr_model,
             commands::select_recording,
             commands::rename_recording,
             commands::delete_recording,
@@ -662,6 +770,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::toggle_screen_capture_pause,
             commands::update_screenshot_annotations,
             commands::set_screenshot_status,
+            commands::delete_screenshot,
             commands::copy_screenshot_image,
             commands::open_quick_annotate_hud,
             commands::get_live_screenshot_context,
@@ -704,11 +813,12 @@ mod tests {
 
     #[test]
     fn recording_shortcut_parses_cleanly() {
+        let defaults = ShortcutsSettings::default();
         for raw in [
-            RECORDING_SHORTCUT,
-            SCREENSHOT_SHORTCUT,
-            ANNOTATE_SHORTCUT,
-            SCREEN_PAUSE_SHORTCUT,
+            defaults.toggle_recording.as_str(),
+            defaults.quick_screenshot.as_str(),
+            defaults.quick_annotate.as_str(),
+            defaults.toggle_screen_pause.as_str(),
         ] {
             let parsed: Result<tauri_plugin_global_shortcut::Shortcut, _> = raw.parse();
             assert!(parsed.is_ok(), "invalid shortcut {raw}: {parsed:?}");

@@ -13,8 +13,13 @@ import {
   IconChevronLeft,
   IconChevronRight,
   IconClose,
+  IconCopy,
+  IconPen,
+  IconPlay,
+  IconRedo,
   IconSparkles,
   IconTrash,
+  IconUndo,
 } from "./icons";
 
 export type AnnotatorTool =
@@ -46,6 +51,7 @@ export interface ScreenshotAnnotatorProps {
   onJumpToAudio?: (ms: number) => void;
   onCopyImage?: (screenshotId: string) => void;
   onSetStatus?: (screenshotId: string, status: ScreenshotStatus) => void;
+  onDelete?: (screenshotId: string) => void;
   onDescribeAi?: (screenshotId: string) => Promise<void>;
 }
 
@@ -84,11 +90,14 @@ export function ScreenshotAnnotator({
   onJumpToAudio,
   onCopyImage,
   onSetStatus,
+  onDelete,
   onDescribeAi,
 }: ScreenshotAnnotatorProps) {
   const s = getStrings(uiLanguage).transcript;
   const arrowMarkerId = useId();
+  const [markupOpen, setMarkupOpen] = useState<boolean>(quickMode);
   const [tool, setTool] = useState<AnnotatorTool>(() => (quickMode ? "arrow" : "select"));
+  const activeTool: AnnotatorTool = markupOpen ? tool : "select";
   const [color, setColor] = useState<string>(PALETTE[0]);
   const [items, setItems] = useState<AnnotationItem[]>(
     () => screenshot.annotations?.items ?? [],
@@ -103,6 +112,7 @@ export function ScreenshotAnnotator({
   );
   const [saving, setSaving] = useState(false);
   const [describing, setDescribing] = useState(false);
+  const [armedDelete, setArmedDelete] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [spacePressed, setSpacePressed] = useState(false);
@@ -143,6 +153,16 @@ export function ScreenshotAnnotator({
   const currentIndex = navList
     ? navList.findIndex((entry) => entry.id === screenshot.id)
     : -1;
+
+  useEffect(() => {
+    setArmedDelete(false);
+  }, [screenshot.id]);
+
+  useEffect(() => {
+    if (!armedDelete) return;
+    const timer = window.setTimeout(() => setArmedDelete(false), 3200);
+    return () => window.clearTimeout(timer);
+  }, [armedDelete]);
   const hasPrev = Boolean(navList && currentIndex > 0);
   const hasNext = Boolean(navList && currentIndex >= 0 && currentIndex < navList.length - 1);
 
@@ -579,10 +599,10 @@ export function ScreenshotAnnotator({
 
   const handleBodyPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input")) return;
+    if (target?.closest("button, input, .annotator-markup-overlay")) return;
     const shouldPan =
       e.button === 1 ||
-      (e.button === 0 && zoomRef.current > MIN_ZOOM && (spacePressed || tool === "select"));
+      (e.button === 0 && zoomRef.current > MIN_ZOOM && (spacePressed || activeTool === "select"));
     if (!shouldPan) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -617,8 +637,8 @@ export function ScreenshotAnnotator({
 
   const handleBodyDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input")) return;
-    if (tool !== "select") return;
+    if (target?.closest("button, input, .annotator-markup-overlay")) return;
+    if (activeTool !== "select") return;
     if (zoomRef.current > 1.05) {
       applyZoom(MIN_ZOOM);
     } else {
@@ -629,11 +649,11 @@ export function ScreenshotAnnotator({
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0 || spacePressed) return;
     const [x, y] = toNormPoint(e.clientX, e.clientY);
-    if (tool === "select") {
+    if (activeTool === "select") {
       setSelectedId(null);
       return;
     }
-    if (tool === "text") {
+    if (activeTool === "text") {
       setTextDraft({ x, y, value: "" });
       return;
     }
@@ -642,7 +662,7 @@ export function ScreenshotAnnotator({
     e.currentTarget.setPointerCapture?.(e.pointerId);
     dragStartRef.current = [x, y];
     const id = nextId();
-    if (tool === "arrow") {
+    if (activeTool === "arrow") {
       setDraftItem({
         kind: "arrow",
         id,
@@ -653,7 +673,7 @@ export function ScreenshotAnnotator({
         color,
         stroke_width: 0.005,
       });
-    } else if (tool === "rect") {
+    } else if (activeTool === "rect") {
       setDraftItem({
         kind: "rect",
         id,
@@ -664,7 +684,7 @@ export function ScreenshotAnnotator({
         color,
         stroke_width: 0.004,
       });
-    } else if (tool === "pen") {
+    } else if (activeTool === "pen") {
       setDraftItem({
         kind: "pen",
         id,
@@ -672,7 +692,7 @@ export function ScreenshotAnnotator({
         color,
         stroke_width: 0.004,
       });
-    } else if (tool === "highlight") {
+    } else if (activeTool === "highlight") {
       setDraftItem({
         kind: "highlight",
         id,
@@ -680,7 +700,7 @@ export function ScreenshotAnnotator({
         color,
         stroke_width: 0.018,
       });
-    } else if (tool === "redact_pixel" || tool === "redact_solid") {
+    } else if (activeTool === "redact_pixel" || activeTool === "redact_solid") {
       setDraftItem({
         kind: "redact",
         id,
@@ -688,7 +708,7 @@ export function ScreenshotAnnotator({
         y,
         w: 0,
         h: 0,
-        style: tool === "redact_pixel" ? "pixelate" : "solid",
+        style: activeTool === "redact_pixel" ? "pixelate" : "solid",
       });
     }
   };
@@ -798,19 +818,48 @@ export function ScreenshotAnnotator({
             )}
           </div>
           <div className="annotator-head__actions">
+            {!quickMode && (
+              <button
+                type="button"
+                className={`btn btn--compact ${
+                  markupOpen ? "btn--primary" : "btn--ghost"
+                }`}
+                aria-pressed={markupOpen}
+                onClick={() => {
+                  setMarkupOpen((open) => {
+                    const next = !open;
+                    if (next && tool === "select") {
+                      setTool("arrow");
+                    }
+                    if (!next) {
+                      setSelectedId(null);
+                      setTextDraft(null);
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <IconPen />
+                <span>{s.annotatorMarkupToggle}</span>
+              </button>
+            )}
             {onJumpToAudio && !quickMode && (
               <button
                 type="button"
-                className="btn btn--ghost btn--compact"
+                className="btn btn--ghost annotator-icon-btn"
+                aria-label={s.annotatorJumpAudio}
+                title={s.annotatorJumpAudio}
                 onClick={() => onJumpToAudio(screenshot.timestamp_ms)}
               >
-                <span>{s.annotatorJumpAudio}</span>
+                <IconPlay />
               </button>
             )}
             {onCopyImage && !quickMode && (
               <button
                 type="button"
-                className="btn btn--ghost btn--compact"
+                className="btn btn--ghost annotator-icon-btn"
+                aria-label={s.annotatorCopyImage}
+                title={s.annotatorCopyImage}
                 onClick={() => {
                   void (async () => {
                     await ensureSavedBeforeAction();
@@ -818,13 +867,15 @@ export function ScreenshotAnnotator({
                   })();
                 }}
               >
-                <span>{s.annotatorCopyImage}</span>
+                <IconCopy />
               </button>
             )}
             {aiEnabled && onDescribeAi && !quickMode && (
               <button
                 type="button"
-                className="btn btn--ghost btn--compact"
+                className="btn btn--ghost annotator-icon-btn"
+                aria-label={describing ? s.annotatorDescribingAi : s.annotatorDescribeAi}
+                title={describing ? s.annotatorDescribingAi : s.annotatorDescribeAi}
                 disabled={describing}
                 onClick={async () => {
                   setDescribing(true);
@@ -838,7 +889,6 @@ export function ScreenshotAnnotator({
                 }}
               >
                 <IconSparkles />
-                <span>{describing ? s.annotatorDescribingAi : s.annotatorDescribeAi}</span>
               </button>
             )}
             {onSetStatus && !quickMode && (
@@ -859,6 +909,43 @@ export function ScreenshotAnnotator({
                 </span>
               </button>
             )}
+            {onDelete && !quickMode && (
+              <button
+                type="button"
+                className={`btn ${
+                  armedDelete
+                    ? "btn--compact btn--danger-inline"
+                    : "btn--ghost btn--danger-subtle annotator-icon-btn"
+                }`}
+                title={s.visualsDelete}
+                aria-label={armedDelete ? s.visualsDeleteConfirm : s.visualsDelete}
+                onClick={() => {
+                  if (!armedDelete) {
+                    setArmedDelete(true);
+                    return;
+                  }
+                  setArmedDelete(false);
+                  const deletedId = screenshot.id;
+                  if (navList && onSelectScreenshot && navList.length > 1) {
+                    const nextIdx =
+                      currentIndex + 1 < navList.length
+                        ? currentIndex + 1
+                        : currentIndex - 1;
+                    if (nextIdx >= 0 && navList[nextIdx]) {
+                      onSelectScreenshot(navList[nextIdx].id);
+                    } else {
+                      onClose();
+                    }
+                  } else {
+                    onClose();
+                  }
+                  onDelete(deletedId);
+                }}
+              >
+                <IconTrash />
+                {armedDelete && <span>{s.visualsDeleteConfirm}</span>}
+              </button>
+            )}
             <button
               type="button"
               className="modal-close-btn annotator-close-btn"
@@ -871,74 +958,86 @@ export function ScreenshotAnnotator({
           </div>
         </header>
 
-        <div className="annotator-toolbar">
-          <div className="annotator-tools">
-            {tools.map((t) => (
-              <span key={t.id} style={{ display: "contents" }}>
-                {t.id === "redact_pixel" && <span className="annotator-sep" aria-hidden="true" />}
-                <button
-                  type="button"
-                  className={`btn btn--compact ${tool === t.id ? "btn--primary" : "btn--ghost"}`}
-                  onClick={() => setTool(t.id)}
-                >
-                  <span>{t.label}</span>
-                </button>
-              </span>
-            ))}
-          </div>
-
-          <div className="annotator-colors">
-            {PALETTE.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                className={`annotator-swatch${color === hex ? " is-active" : ""}`}
-                style={{ background: hex }}
-                aria-label={hex}
-                onClick={() => setColor(hex)}
-              />
-            ))}
-          </div>
-
-          <div className="annotator-history">
-            <button
-              type="button"
-              className="btn btn--ghost btn--compact"
-              disabled={history.length === 0}
-              onClick={handleUndo}
-            >
-              <span>{s.annotatorUndo}</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--compact"
-              disabled={redoStack.length === 0}
-              onClick={handleRedo}
-            >
-              <span>{s.annotatorRedo}</span>
-            </button>
-            {selectedId && (
-              <button
-                type="button"
-                className="btn btn--ghost btn--compact"
-                onClick={handleDeleteSelected}
-                aria-label={s.annotatorDelete}
-              >
-                <IconTrash />
-              </button>
-            )}
-          </div>
-        </div>
-
         <div
           ref={bodyRef}
-          className={`annotator-body${zoom > MIN_ZOOM && (tool === "select" || spacePressed) ? " is-pannable" : ""}${isPanning ? " is-panning" : ""}`}
+          className={`annotator-body${zoom > MIN_ZOOM && (activeTool === "select" || spacePressed) ? " is-pannable" : ""}${isPanning ? " is-panning" : ""}`}
           onPointerDown={handleBodyPointerDown}
           onPointerMove={handleBodyPointerMove}
           onPointerUp={handleBodyPointerUp}
           onPointerCancel={handleBodyPointerUp}
           onDoubleClick={handleBodyDoubleClick}
         >
+          {markupOpen && (
+            <div
+              className="annotator-markup-overlay"
+              role="toolbar"
+              aria-label={s.annotatorMarkupToggle}
+              onPointerDown={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              <div className="annotator-tools">
+                {tools.map((t) => (
+                  <span key={t.id} style={{ display: "contents" }}>
+                    {t.id === "redact_pixel" && <span className="annotator-sep" aria-hidden="true" />}
+                    <button
+                      type="button"
+                      className={`annotator-tool-btn${tool === t.id ? " is-active" : ""}`}
+                      onClick={() => setTool(t.id)}
+                    >
+                      <span>{t.label}</span>
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <span className="annotator-sep" aria-hidden="true" />
+              <div className="annotator-colors">
+                {PALETTE.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    className={`annotator-swatch${color === hex ? " is-active" : ""}`}
+                    style={{ background: hex }}
+                    aria-label={hex}
+                    onClick={() => setColor(hex)}
+                  />
+                ))}
+              </div>
+              <span className="annotator-sep" aria-hidden="true" />
+              <div className="annotator-history">
+                <button
+                  type="button"
+                  className="annotator-tool-icon-btn"
+                  aria-label={s.annotatorUndo}
+                  title={s.annotatorUndo}
+                  disabled={history.length === 0}
+                  onClick={handleUndo}
+                >
+                  <IconUndo />
+                </button>
+                <button
+                  type="button"
+                  className="annotator-tool-icon-btn"
+                  aria-label={s.annotatorRedo}
+                  title={s.annotatorRedo}
+                  disabled={redoStack.length === 0}
+                  onClick={handleRedo}
+                >
+                  <IconRedo />
+                </button>
+                {selectedId && (
+                  <button
+                    type="button"
+                    className="annotator-tool-icon-btn"
+                    onClick={handleDeleteSelected}
+                    aria-label={s.annotatorDelete}
+                    title={s.annotatorDelete}
+                  >
+                    <IconTrash />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           <div
             ref={stageRef}
             className="annotator-stage"
@@ -961,7 +1060,7 @@ export function ScreenshotAnnotator({
             )}
             <canvas ref={pixelCanvasRef} className="annotator-redact-canvas" />
             <svg
-              className={`annotator-svg${tool === "select" ? " is-select" : ""}${spacePressed ? " is-pan-override" : ""}`}
+              className={`annotator-svg${activeTool === "select" ? " is-select" : ""}${spacePressed ? " is-pan-override" : ""}`}
               viewBox="0 0 1000 1000"
               preserveAspectRatio="none"
               onPointerDown={handlePointerDown}
@@ -1268,13 +1367,6 @@ export function ScreenshotAnnotator({
             <span className="annotator-quick-hint">{s.annotatorQuickHint}</span>
           )}
           <div className="annotator-foot__btns">
-            <button
-              type="button"
-              className="btn btn--ghost btn--compact"
-              onClick={onClose}
-            >
-              <span>{s.annotatorClose}</span>
-            </button>
             <button
               type="button"
               className="btn btn--primary btn--compact"

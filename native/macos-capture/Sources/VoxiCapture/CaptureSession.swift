@@ -130,6 +130,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var outputDeviceObserver: AudioObjectPropertyListenerBlock?
     private var deviceChangeState = DeviceChangeState(inputEndpoint: kAudioObjectUnknown, outputEndpoint: kAudioObjectUnknown)
     private var lifecycleState: LifecycleState = .stopped
+    private var preferredMicrophoneID: String?
     private(set) var events = [CaptureSessionEvent]()
 
     init(context: UnsafeMutableRawPointer?, eventCallback: @escaping VoxiCaptureEventCallback, pcmCallback: @escaping VoxiCapturePcmCallback, streamFactory: CaptureStreamFactory = SystemCaptureStreamFactory(), listenerRegistrar: AudioPropertyListenerRegistrar = CoreAudioPropertyListenerRegistrar()) {
@@ -173,6 +174,13 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
         return session
+    }
+
+    func setPreferredMicrophoneID(_ uid: String?) {
+        lifecycleQueue.sync {
+            let trimmed = uid?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.preferredMicrophoneID = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
     }
 
     func start() -> Int32 {
@@ -235,7 +243,22 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             lifecycleState = .stopped
             return -10
         }
-        guard let microphoneID = AVCaptureDevice.default(for: .audio)?.uniqueID else {
+        let resolvedMicID: String? = {
+            if let preferred = self.preferredMicrophoneID {
+                let discovery = AVCaptureDevice.DiscoverySession(
+                    deviceTypes: [.microphone, .external],
+                    mediaType: .audio,
+                    position: .unspecified
+                )
+                if let matched = discovery.devices.first(where: {
+                    $0.uniqueID == preferred || $0.localizedName == preferred
+                }) {
+                    return matched.uniqueID
+                }
+            }
+            return AVCaptureDevice.default(for: .audio)?.uniqueID
+        }()
+        guard let microphoneID = resolvedMicID else {
             emit(.fatal, role: 0, timestamp: 0, detail: 1)
             lifecycleState = .stopped
             return -11
@@ -413,7 +436,22 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let endpointID = Self.defaultInputDeviceID()
         emit(.deviceObserved, role: CaptureOutputType.microphone.rawValue, timestamp: 0, detail: endpointID)
         guard deviceChangeState.observe(role: .microphone, endpointID: endpointID) == .rebindMicrophone else { return }
-        guard let microphoneID = AVCaptureDevice.default(for: .audio)?.uniqueID else {
+        let resolvedMicID: String? = {
+            if let preferred = self.preferredMicrophoneID {
+                let discovery = AVCaptureDevice.DiscoverySession(
+                    deviceTypes: [.microphone, .external],
+                    mediaType: .audio,
+                    position: .unspecified
+                )
+                if let matched = discovery.devices.first(where: {
+                    $0.uniqueID == preferred || $0.localizedName == preferred
+                }) {
+                    return matched.uniqueID
+                }
+            }
+            return AVCaptureDevice.default(for: .audio)?.uniqueID
+        }()
+        guard let microphoneID = resolvedMicID else {
             microphoneUnavailable()
             return
         }

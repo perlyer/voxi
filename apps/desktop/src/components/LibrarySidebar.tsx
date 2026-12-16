@@ -14,6 +14,7 @@ import {
   formatMmSs,
   formatRecordingDateTime,
   formatStorageSize,
+  isActiveEngineReady,
   type AppSettings,
   type DesktopViewState,
   type RecordingSummary,
@@ -25,6 +26,7 @@ import {
   IconCheck,
   IconChevronRight,
   IconClose,
+  IconCpu,
   IconGraph,
   IconList,
   IconOpenAi,
@@ -33,6 +35,7 @@ import {
   IconSearch,
   IconSettings,
   IconSparkles,
+  IconUpload,
 } from "./icons";
 import type { SettingsCategory } from "./SettingsModal";
 
@@ -51,6 +54,7 @@ export interface LibrarySidebarProps {
   onCopyTranscript?: (conversationId: string) => void;
   onOpenFolder?: (conversationId: string) => void;
   onNewRecording: () => void;
+  onImportAudio?: () => void;
   onOpenSettings: (category?: SettingsCategory) => void;
   onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
   availableUpdate?: UpdateCheckResult | null;
@@ -75,6 +79,7 @@ export function LibrarySidebar({
   onCopyTranscript,
   onOpenFolder,
   onNewRecording,
+  onImportAudio,
   onOpenSettings,
   onUpdateSettings,
   availableUpdate = null,
@@ -104,14 +109,14 @@ export function LibrarySidebar({
   const installedAsrModels = ASR_MODELS.filter((m) =>
     view.engine.installed_models.includes(m.id),
   );
-  const activeEngine = view.settings.asr_engine ?? "whisper";
+  const activeEngine = view.settings.asr_engine ?? "universal";
+  const showGraph = view.settings.show_graph !== false;
 
   const totalBytes = view.recordings.reduce(
     (sum, r) => sum + r.storage_bytes,
     0,
   );
-  const readyForAsr =
-    view.engine.server_found && view.engine.active_model_installed;
+  const readyForAsr = isActiveEngineReady(view);
   const normalizedSidebarQuery = sidebarQuery.trim().toLowerCase();
   const visibleRecordings = normalizedSidebarQuery
     ? view.recordings.filter((r) =>
@@ -258,7 +263,13 @@ export function LibrarySidebar({
         >
           <span className="engine-pill__label">
             <span className="engine-pill__icon" aria-hidden="true">
-              {activeEngine === "giga_am" ? <IconSber /> : <IconOpenAi />}
+              {activeEngine === "universal" ? (
+                <IconCpu />
+              ) : activeEngine === "giga_am" ? (
+                <IconSber />
+              ) : (
+                <IconOpenAi />
+              )}
             </span>
             <span>{engineBadgeLabel(view)}</span>
           </span>
@@ -317,7 +328,9 @@ export function LibrarySidebar({
                         }}
                       >
                         <span className="quick-menu__item-icon" aria-hidden="true">
-                          {model.engine === "giga_am" ? (
+                          {model.engine === "universal" ? (
+                            <IconCpu />
+                          ) : model.engine === "giga_am" ? (
                             <IconSber />
                           ) : (
                             <IconOpenAi />
@@ -356,30 +369,32 @@ export function LibrarySidebar({
             </div>,
             document.body,
           )}
-        <div className="library-mode-switch" role="tablist" aria-label={s.sidebarLabel}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === "library"}
-            className={`library-mode-btn${activeView === "library" ? " is-active" : ""}`}
-            disabled={selectionLocked}
-            onClick={() => onChangeView("library")}
-          >
-            <IconList />
-            <span>{s.viewRecordings}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === "graph"}
-            className={`library-mode-btn${activeView === "graph" ? " is-active" : ""}`}
-            disabled={selectionLocked}
-            onClick={() => onChangeView("graph")}
-          >
-            <IconGraph />
-            <span>{s.viewGraph}</span>
-          </button>
-        </div>
+        {showGraph && (
+          <div className="library-mode-switch" role="tablist" aria-label={s.sidebarLabel}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "library"}
+              className={`library-mode-btn${activeView === "library" ? " is-active" : ""}`}
+              disabled={selectionLocked}
+              onClick={() => onChangeView("library")}
+            >
+              <IconList />
+              <span>{s.viewRecordings}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "graph"}
+              className={`library-mode-btn${activeView === "graph" ? " is-active" : ""}`}
+              disabled={selectionLocked}
+              onClick={() => onChangeView("graph")}
+            >
+              <IconGraph />
+              <span>{s.viewGraph}</span>
+            </button>
+          </div>
+        )}
       </header>
 
       {view.recordings.length > 0 && (
@@ -660,22 +675,42 @@ export function LibrarySidebar({
             <span>{s.updateBadge(availableUpdate.latest_version)}</span>
           </button>
         )}
-        <button
-          type="button"
-          className="btn btn--primary btn--with-icon library-new-recording"
-          onClick={onNewRecording}
-          disabled={
-            selectionLocked ||
-            newRecordingPending ||
-            view.recording !== null ||
-            view.processing !== null
-          }
-        >
-          <span className="btn__icon btn__icon--rec" aria-hidden="true">
-            <IconRecordDot />
-          </span>
-          <span>{s.newRecording}</span>
-        </button>
+        <div className="library-primary-actions">
+          <button
+            type="button"
+            className="btn btn--primary btn--with-icon library-new-recording"
+            onClick={onNewRecording}
+            disabled={
+              selectionLocked ||
+              newRecordingPending ||
+              view.recording !== null ||
+              view.processing !== null
+            }
+          >
+            <span className="btn__icon btn__icon--rec" aria-hidden="true">
+              <IconRecordDot />
+            </span>
+            <span>{s.newRecording}</span>
+          </button>
+          {onImportAudio && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--with-icon library-import-btn"
+              title={s.importAudio}
+              aria-label={s.importAudio}
+              onClick={onImportAudio}
+              disabled={
+                selectionLocked ||
+                view.recording !== null ||
+                view.processing !== null
+              }
+            >
+              <span className="btn__icon" aria-hidden="true">
+                <IconUpload />
+              </span>
+            </button>
+          )}
+        </div>
         <div className="library-footer__row">
           <button
             type="button"

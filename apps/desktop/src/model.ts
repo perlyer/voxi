@@ -1,6 +1,21 @@
-export type AsrEngine = "whisper" | "giga_am";
+export type AsrEngine = "universal" | "whisper" | "giga_am";
 
 export type ModelId =
+  | "parakeet_tdt_v3"
+  | "parakeet_ultra"
+  | "giga_am_v4_rnnt_gguf"
+  | "giga_am_v3_rnnt_gguf"
+  | "giga_am_v3_ctc_gguf"
+  | "qwen3_asr_0_6b"
+  | "qwen3_asr_1_7b"
+  | "canary_1b_v2"
+  | "whisper_small_gguf"
+  | "whisper_medium_gguf"
+  | "whisper_large_v3_turbo_gguf"
+  | "cohere_transcribe_2_nano"
+  | "cohere_transcribe_2"
+  | "sense_voice_small"
+  | "moonshine_base"
   | "base"
   | "small"
   | "large_v3_turbo"
@@ -12,7 +27,7 @@ export type ModelId =
 export type BackendMode = "auto" | "cpu" | "cuda" | "metal";
 export type TranscriptionMode = "live" | "post_call";
 export type WindowsEngineKind = "cpu" | "cuda";
-export type AiProvider = "disabled" | "local" | "cloud";
+export type AiProvider = "disabled" | "local" | "cloud" | "apple_intelligence";
 export type AnalysisPreset = "auto" | "daily" | "one_on_one" | "client" | "interview";
 export type ScreenCaptureMode = "off" | "manual" | "auto";
 export type CaptureScope = "active_window" | "display";
@@ -133,7 +148,7 @@ export const DEFAULT_EXCLUDED_APPS: readonly string[] = [
 export const DEFAULT_SCREEN_CAPTURE_SETTINGS: ScreenCaptureSettings = {
   mode: "off",
   scope: "active_window",
-  max_dimension: 1920,
+  max_dimension: 2560,
   excluded_apps: [...DEFAULT_EXCLUDED_APPS],
   disk_budget_mb: 500,
   filmstrip_retention_days: 14,
@@ -169,6 +184,7 @@ export interface AiProviderProfile {
   model: string;
   api_key: string;
   cached_models?: string[];
+  verified?: boolean;
 }
 
 export interface LocalAiProbe {
@@ -176,6 +192,159 @@ export interface LocalAiProbe {
   base_url: string;
   available: boolean;
   models: string[];
+}
+
+export interface AiTemplate {
+  id: string;
+  name: string;
+  filename: string;
+  prompt: string;
+  run_by_default: boolean;
+}
+
+export const DEFAULT_AI_TEMPLATES_EN: readonly AiTemplate[] = [
+  {
+    id: "summary",
+    name: "Meeting Summary",
+    filename: "summary.md",
+    prompt:
+      "Write a structured Markdown meeting summary in the language of the conversation:\n" +
+      "## Overview\n2–4 sentences covering the core topic and outcome.\n\n" +
+      "## Key Decisions\n- Concise bullets with concrete agreements and [MM:SS] timestamps.\n\n" +
+      "## Important Details\n- Main topics, arguments, and constraints with [MM:SS] timestamps.\n\n" +
+      "## Open Questions\n- What remains unresolved or needs follow-up.\n\n" +
+      "Be concise and never invent facts absent from the transcript.",
+    run_by_default: true,
+  },
+  {
+    id: "tasks",
+    name: "Task List",
+    filename: "tasks.md",
+    prompt:
+      "Extract all concrete tasks, edits, and action items from the conversation as a Markdown checklist in the language of the conversation.\n" +
+      "Group by sections:\n## Next Actions\n- [ ] **[Owner, if mentioned]** Concrete task — brief context [MM:SS]\n\n" +
+      "## Backlog / Later\n- [ ] ...\n\n" +
+      "## Waiting On / Dependencies\n- Who or what is blocking progress.\n\n" +
+      "Include only tasks actually discussed, with zero fluff.",
+    run_by_default: true,
+  },
+  {
+    id: "roadmap",
+    name: "Roadmap / Plan",
+    filename: "roadmap.md",
+    prompt:
+      "Compile a product roadmap and execution plan from this meeting in Markdown in the language of the conversation:\n" +
+      "## Features & Improvements\n- Planned product or UI changes with [MM:SS] timestamps.\n\n" +
+      "## Bugs & Tech Debt\n- Broken areas or refactoring items mentioned.\n\n" +
+      "## Ideas & Hypotheses\n- Future explorations or experiments to validate.\n\n" +
+      "## Next Milestone\n- What we are aiming to reach by the next sync.",
+    run_by_default: false,
+  },
+];
+
+export function defaultAiTemplatesForLang(lang?: string): AiTemplate[] {
+  const source = lang?.toLowerCase().startsWith("en")
+    ? DEFAULT_AI_TEMPLATES_EN
+    : DEFAULT_AI_TEMPLATES;
+  return source.map((t) => ({ ...t }));
+}
+
+export interface AiProjectRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_keywords: string[];
+  template_ids: string[];
+  export_folder?: string | null;
+  auto_export: boolean;
+}
+
+export interface AiConfigProposal {
+  summary: string;
+  changes: string[];
+  actions: unknown[];
+  next_settings: AppSettings;
+}
+
+export function matchProjectRule(
+  rules: readonly AiProjectRule[] | undefined,
+  title: string | null | undefined,
+  turns: readonly TranscriptTurn[],
+): AiProjectRule | null {
+  if (!rules || rules.length === 0) return null;
+  const titleLower = (title ?? "").toLowerCase();
+  const transcriptLower = turns
+    .slice(0, 120)
+    .map((t) => t.text)
+    .join("\n")
+    .toLowerCase();
+
+  let best: { score: number; rule: AiProjectRule } | null = null;
+  for (const rule of rules) {
+    if (!rule.enabled) continue;
+    let score = 0;
+    for (const rawKw of rule.match_keywords) {
+      const kw = rawKw.trim().toLowerCase();
+      if (!kw) continue;
+      if (titleLower.includes(kw)) score += 3;
+      if (transcriptLower.includes(kw)) score += 1;
+    }
+    if (score > 0 && (!best || score > best.score)) {
+      best = { score, rule };
+    }
+  }
+  return best?.rule ?? null;
+}
+
+export const DEFAULT_AI_TEMPLATES: readonly AiTemplate[] = [
+  {
+    id: "summary",
+    name: "Саммари встречи",
+    filename: "summary.md",
+    prompt:
+      "Сделай структурированное саммари созвона в Markdown на языке разговора:\n" +
+      "## Суть встречи\n2–4 предложения о главном.\n\n" +
+      "## Ключевые решения\n- Короткие пункты с конкретными договорённостями и таймкодами [MM:SS].\n\n" +
+      "## Важные темы и детали\n- Основные обсуждённые вопросы, аргументы и ограничения с таймкодами [MM:SS].\n\n" +
+      "## Открытые вопросы\n- Что осталось решить или уточнить на следующей встрече.\n\n" +
+      "Пиши без воды и не выдумывай факты, которых не было в транскрипте.",
+    run_by_default: true,
+  },
+  {
+    id: "tasks",
+    name: "Таск-лист",
+    filename: "tasks.md",
+    prompt:
+      "Извлеки все конкретные задачи, правки и action items из разговора в формате Markdown чек-листа на языке разговора.\n" +
+      "Сгруппируй по блокам:\n## Ближайшие задачи\n- [ ] **[Ответственный, если назван]** Конкретная задача — краткий контекст [MM:SS]\n\n" +
+      "## В бэклог / Позже\n- [ ] ...\n\n" +
+      "## Ожидания / Зависимости\n- Кого или чего ждём.\n\n" +
+      "Добавляй только реально прозвучавшие задачи, без общих фраз.",
+    run_by_default: true,
+  },
+  {
+    id: "roadmap",
+    name: "Roadmap / План",
+    filename: "roadmap.md",
+    prompt:
+      "Собери продуктовый roadmap и план доработок по итогам встречи в Markdown на языке разговора:\n" +
+      "## Фичи и улучшения\n- Что решили добавить или изменить в продукте/интерфейсе с таймкодами [MM:SS].\n\n" +
+      "## Баги и техдолг\n- Что сломано или требует рефакторинга.\n\n" +
+      "## Идеи и гипотезы\n- Что обсудили на будущее / требует проверки.\n\n" +
+      "## Следующий шаг / Веха\n- К чему идём к следующему созвону.",
+    run_by_default: false,
+  },
+];
+
+export interface AnalysisNoteV1 {
+  id: string;
+  template_id?: string | null;
+  title: string;
+  filename: string;
+  model: string;
+  generated_at_ms: number;
+  prompt_used: string;
+  markdown: string;
 }
 
 export interface AiSettings {
@@ -189,6 +358,10 @@ export interface AiSettings {
   managed_gguf_path?: string | null;
   profiles?: Record<string, AiProviderProfile>;
   recent_models?: string[];
+  templates?: AiTemplate[];
+  project_rules?: AiProjectRule[];
+  export_folder?: string | null;
+  auto_export_notes?: boolean;
 }
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
@@ -202,6 +375,10 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   managed_gguf_path: null,
   profiles: {},
   recent_models: [],
+  templates: DEFAULT_AI_TEMPLATES.map((t) => ({ ...t })),
+  project_rules: [],
+  export_folder: null,
+  auto_export_notes: false,
 };
 
 export interface AiConnectionCheck {
@@ -293,6 +470,54 @@ export interface AnalysisV1 {
   entities: AnalysisEntity[];
 }
 
+export interface AudioInputDevice {
+  id: string;
+  name: string;
+  is_default: boolean;
+  is_bluetooth: boolean;
+}
+
+export interface ShortcutsSettings {
+  toggle_recording: string;
+  quick_screenshot: string;
+  quick_annotate: string;
+  toggle_screen_pause: string;
+}
+
+export const DEFAULT_SHORTCUTS_SETTINGS: ShortcutsSettings = {
+  toggle_recording: "CmdOrCtrl+Shift+0",
+  quick_screenshot: "CmdOrCtrl+Shift+9",
+  quick_annotate: "CmdOrCtrl+Shift+8",
+  toggle_screen_pause: "CmdOrCtrl+Shift+7",
+};
+
+export function formatShortcutKeys(raw: string, isMac: boolean): string[] {
+  return raw
+    .split("+")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      switch (part.toLowerCase()) {
+        case "cmdorctrl":
+        case "cmd":
+        case "command":
+        case "super":
+        case "meta":
+          return isMac ? "⌘" : "Ctrl";
+        case "ctrl":
+        case "control":
+          return isMac ? "⌃" : "Ctrl";
+        case "alt":
+        case "option":
+          return isMac ? "⌥" : "Alt";
+        case "shift":
+          return isMac ? "⇧" : "Shift";
+        default:
+          return part.length === 1 ? part.toUpperCase() : part;
+      }
+    });
+}
+
 export interface ModelInfo {
   id: ModelId;
   engine: AsrEngine;
@@ -300,15 +525,165 @@ export interface ModelInfo {
   sizeMb: number;
   summary: string;
   badge?: string;
+  supportsRu?: boolean;
+  langGroup?: "ru" | "multi" | "en";
+  recommended?: boolean;
 }
 
 export const ASR_MODELS: readonly ModelInfo[] = [
+  // Built-in Universal GGUF catalog (transcribe-cpp — zero external binaries)
+  {
+    id: "parakeet_tdt_v3",
+    engine: "universal",
+    name: "Parakeet TDT 0.6B v3",
+    sizeMb: 705,
+    summary: "Сверхбыстрая мультиязычная (25 языков, RU + EN)",
+    badge: "TOP",
+    supportsRu: true,
+    langGroup: "multi",
+    recommended: true,
+  },
+  {
+    id: "giga_am_v4_rnnt_gguf",
+    engine: "universal",
+    name: "GigaAM v4 RNN-T",
+    sizeMb: 243,
+    summary: "Новый Сбер GigaAM v4 для русского и английского",
+    badge: "RU",
+    supportsRu: true,
+    langGroup: "ru",
+    recommended: true,
+  },
+  {
+    id: "qwen3_asr_0_6b",
+    engine: "universal",
+    name: "Qwen3-ASR 0.6B",
+    sizeMb: 811,
+    summary: "Точная мультиязычная модель (30 языков, RU + EN)",
+    badge: "30L",
+    supportsRu: true,
+    langGroup: "multi",
+    recommended: true,
+  },
+  {
+    id: "whisper_large_v3_turbo_gguf",
+    engine: "universal",
+    name: "Whisper Large v3 Turbo",
+    sizeMb: 845,
+    summary: "100 языков, встроенный GGUF без внешнего сервера",
+    badge: "100L",
+    supportsRu: true,
+    langGroup: "multi",
+    recommended: true,
+  },
+  {
+    id: "parakeet_ultra",
+    engine: "universal",
+    name: "Parakeet Ultra",
+    sizeMb: 706,
+    summary: "Улучшенная точность Parakeet 0.6B (25 языков)",
+    supportsRu: true,
+    langGroup: "multi",
+  },
+  {
+    id: "giga_am_v3_rnnt_gguf",
+    engine: "universal",
+    name: "GigaAM v3 RNN-T (GGUF)",
+    sizeMb: 261,
+    summary: "Сбер GigaAM v3 с пунктуацией, встроенный GGUF",
+    badge: "RU",
+    supportsRu: true,
+    langGroup: "ru",
+  },
+  {
+    id: "giga_am_v3_ctc_gguf",
+    engine: "universal",
+    name: "GigaAM v3 CTC (GGUF)",
+    sizeMb: 260,
+    summary: "Максимально быстрый русский CTC на CPU",
+    badge: "RU",
+    supportsRu: true,
+    langGroup: "ru",
+  },
+  {
+    id: "qwen3_asr_1_7b",
+    engine: "universal",
+    name: "Qwen3-ASR 1.7B",
+    sizeMb: 2084,
+    summary: "Максимальная точность в 30 языках (лучше с GPU)",
+    badge: "PRO",
+    supportsRu: true,
+    langGroup: "multi",
+  },
+  {
+    id: "canary_1b_v2",
+    engine: "universal",
+    name: "Canary 1B v2",
+    sizeMb: 1091,
+    summary: "NVIDIA Canary: 25 европейских языков + русский",
+    supportsRu: true,
+    langGroup: "multi",
+  },
+  {
+    id: "whisper_small_gguf",
+    engine: "universal",
+    name: "Whisper Small (GGUF)",
+    sizeMb: 257,
+    summary: "Компактный Whisper для 99 языков на любом CPU",
+    supportsRu: true,
+    langGroup: "multi",
+  },
+  {
+    id: "whisper_medium_gguf",
+    engine: "universal",
+    name: "Whisper Medium (GGUF)",
+    sizeMb: 793,
+    summary: "Сбалансированный Whisper на 99 языков",
+    supportsRu: true,
+    langGroup: "multi",
+  },
+  {
+    id: "cohere_transcribe_2_nano",
+    engine: "universal",
+    name: "Cohere Transcribe 2 Nano",
+    sizeMb: 503,
+    summary: "Быстрая точность для EN и 13 европейских/азиатских языков",
+    langGroup: "en",
+  },
+  {
+    id: "cohere_transcribe_2",
+    engine: "universal",
+    name: "Cohere Transcribe 2",
+    sizeMb: 2243,
+    summary: "Флагманская точность для EN/EU/CJK (14 языков)",
+    langGroup: "en",
+  },
+  {
+    id: "sense_voice_small",
+    engine: "universal",
+    name: "SenseVoice Small",
+    sizeMb: 241,
+    summary: "Молниеносная модель для EN / ZH / JA / KO",
+    langGroup: "en",
+  },
+  {
+    id: "moonshine_base",
+    engine: "universal",
+    name: "Moonshine Base",
+    sizeMb: 74,
+    summary: "Сверхлёгкая английская модель (~74 МБ)",
+    badge: "EN",
+    langGroup: "en",
+  },
+  // Legacy whisper.cpp external server models
   {
     id: "base",
     engine: "whisper",
     name: "Base",
     sizeMb: 148,
     summary: "Быстрая, работает на любом CPU",
+    supportsRu: true,
+    langGroup: "multi",
   },
   {
     id: "small",
@@ -316,6 +691,8 @@ export const ASR_MODELS: readonly ModelInfo[] = [
     name: "Small",
     sizeMb: 488,
     summary: "Баланс скорости и точности",
+    supportsRu: true,
+    langGroup: "multi",
   },
   {
     id: "large_v3_turbo",
@@ -323,6 +700,8 @@ export const ASR_MODELS: readonly ModelInfo[] = [
     name: "Large v3 Turbo",
     sizeMb: 574,
     summary: "Быстрая мультиязычная (Metal / CUDA)",
+    supportsRu: true,
+    langGroup: "multi",
   },
   {
     id: "podlodka_turbo_ru",
@@ -331,6 +710,8 @@ export const ASR_MODELS: readonly ModelInfo[] = [
     sizeMb: 834,
     summary: "Русский файн-тюн Large v3 Turbo",
     badge: "RU",
+    supportsRu: true,
+    langGroup: "ru",
   },
   {
     id: "large_v3",
@@ -338,7 +719,10 @@ export const ASR_MODELS: readonly ModelInfo[] = [
     name: "Large v3",
     sizeMb: 1031,
     summary: "Полная Whisper Large v3",
+    supportsRu: true,
+    langGroup: "multi",
   },
+  // Legacy sherpa-onnx GigaAM models
   {
     id: "giga_am_v3_e2e_rnnt",
     engine: "giga_am",
@@ -346,6 +730,8 @@ export const ASR_MODELS: readonly ModelInfo[] = [
     sizeMb: 222,
     summary: "Сбер E2E RNN-T с пунктуацией (лучшая точность RU)",
     badge: "TOP",
+    supportsRu: true,
+    langGroup: "ru",
   },
   {
     id: "giga_am_v3_e2e_ctc",
@@ -354,6 +740,8 @@ export const ASR_MODELS: readonly ModelInfo[] = [
     sizeMb: 215,
     summary: "Сбер E2E CTC с пунктуацией (быстрая)",
     badge: "RU",
+    supportsRu: true,
+    langGroup: "ru",
   },
 ];
 
@@ -366,6 +754,7 @@ export function modelsForEngine(engine: AsrEngine): ModelInfo[] {
 }
 
 export function defaultModelForEngine(engine: AsrEngine): ModelId {
+  if (engine === "universal") return "parakeet_tdt_v3";
   return engine === "giga_am" ? "giga_am_v3_e2e_rnnt" : "large_v3_turbo";
 }
 
@@ -394,6 +783,8 @@ export interface EngineStatusView {
   server_found: boolean;
   server_path: string | null;
   can_auto_download_engine: boolean;
+  universal_found?: boolean;
+  apple_intelligence_available?: boolean;
   whisper_found: boolean;
   whisper_path: string | null;
   sherpa_found: boolean;
@@ -448,8 +839,23 @@ export interface AppSettings {
   custom_vocabulary: string[];
   custom_binary_path: string | null;
   custom_sherpa_path: string | null;
+  custom_gguf_model_path?: string | null;
+  model_unload_timeout_secs?: number;
+  remove_filler_words?: boolean;
+  preferred_microphone?: string | null;
+  clamshell_microphone?: string | null;
   ui_language: string;
   global_shortcut_enabled?: boolean;
+  shortcuts?: ShortcutsSettings;
+  autostart_enabled?: boolean;
+  start_hidden?: boolean;
+  audio_feedback_enabled?: boolean;
+  retention_days?: number | null;
+  show_graph?: boolean;
+  show_whats_new_on_update?: boolean;
+  last_seen_version?: string | null;
+  post_transcription_hook_enabled?: boolean;
+  post_transcription_hook_path?: string | null;
   auto_check_updates?: boolean;
   auto_install_updates?: boolean;
   engine_models?: Partial<Record<AsrEngine, ModelId>>;
@@ -540,6 +946,7 @@ export interface DesktopViewState {
   recording_title: string | null;
   turns: TranscriptTurn[];
   analysis: AnalysisV1 | null;
+  notes?: AnalysisNoteV1[];
   screenshots?: ScreenshotEntry[];
   audio_base_url: string | null;
   audio_tracks: AudioTracksAvailability;
@@ -628,9 +1035,11 @@ export function formatRecordingDateTime(unixMs: number, lang = "ru"): string {
 
 export function engineBadgeLabel(view: DesktopViewState): string {
   const isEn = view.settings.ui_language === "en";
-  const isGigaAm = view.settings.asr_engine === "giga_am";
+  const engine = view.settings.asr_engine ?? "universal";
+  const isGigaAm = engine === "giga_am";
+  const isUniversal = engine === "universal";
 
-  if (!view.engine.server_found) {
+  if (!isUniversal && !view.engine.server_found) {
     if (isGigaAm) {
       return isEn ? "Setup GigaAM" : "Настроить GigaAM";
     }
@@ -638,6 +1047,12 @@ export function engineBadgeLabel(view: DesktopViewState): string {
   }
   if (!view.engine.active_model_installed) {
     return isEn ? "Download Model" : "Скачать модель";
+  }
+
+  if (isUniversal && view.settings.custom_gguf_model_path) {
+    const fileName =
+      view.settings.custom_gguf_model_path.split(/[\\/]/).pop() ?? "Custom GGUF";
+    return `GGUF · ${fileName.replace(/\.gguf$/i, "")}`;
   }
 
   const model = ASR_MODELS.find((m) => m.id === view.settings.model_id);
@@ -676,6 +1091,8 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
     ...(candidate as DesktopViewState),
     engine: {
       ...candidate.engine,
+      universal_found: candidate.engine.universal_found ?? true,
+      apple_intelligence_available: candidate.engine.apple_intelligence_available ?? false,
       whisper_found: candidate.engine.whisper_found ?? candidate.engine.server_found,
       whisper_path: candidate.engine.whisper_path ?? candidate.engine.server_path,
       sherpa_found: candidate.engine.sherpa_found ?? false,
@@ -684,9 +1101,27 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
     },
     settings: {
       ...candidate.settings,
-      asr_engine: candidate.settings.asr_engine ?? "whisper",
+      asr_engine: candidate.settings.asr_engine ?? "universal",
       custom_sherpa_path: candidate.settings.custom_sherpa_path ?? null,
+      custom_gguf_model_path: candidate.settings.custom_gguf_model_path ?? null,
+      model_unload_timeout_secs: candidate.settings.model_unload_timeout_secs ?? 300,
+      remove_filler_words: candidate.settings.remove_filler_words ?? false,
+      preferred_microphone: candidate.settings.preferred_microphone ?? null,
+      clamshell_microphone: candidate.settings.clamshell_microphone ?? null,
       global_shortcut_enabled: candidate.settings.global_shortcut_enabled ?? true,
+      shortcuts: {
+        ...DEFAULT_SHORTCUTS_SETTINGS,
+        ...(candidate.settings.shortcuts ?? {}),
+      },
+      autostart_enabled: candidate.settings.autostart_enabled ?? false,
+      start_hidden: candidate.settings.start_hidden ?? false,
+      audio_feedback_enabled: candidate.settings.audio_feedback_enabled ?? true,
+      retention_days: candidate.settings.retention_days ?? null,
+      show_graph: candidate.settings.show_graph ?? true,
+      show_whats_new_on_update: candidate.settings.show_whats_new_on_update ?? true,
+      last_seen_version: candidate.settings.last_seen_version ?? null,
+      post_transcription_hook_enabled: candidate.settings.post_transcription_hook_enabled ?? false,
+      post_transcription_hook_path: candidate.settings.post_transcription_hook_path ?? null,
       auto_check_updates: candidate.settings.auto_check_updates ?? true,
       auto_install_updates: candidate.settings.auto_install_updates ?? false,
       engine_models: candidate.settings.engine_models ?? {},
@@ -695,6 +1130,16 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
         ...(candidate.settings.ai ?? {}),
         profiles: candidate.settings.ai?.profiles ?? {},
         recent_models: candidate.settings.ai?.recent_models ?? [],
+        templates:
+          Array.isArray(candidate.settings.ai?.templates) &&
+          candidate.settings.ai.templates.length > 0
+            ? candidate.settings.ai.templates
+            : DEFAULT_AI_TEMPLATES.map((t) => ({ ...t })),
+        project_rules: Array.isArray(candidate.settings.ai?.project_rules)
+          ? candidate.settings.ai.project_rules
+          : [],
+        export_folder: candidate.settings.ai?.export_folder ?? null,
+        auto_export_notes: candidate.settings.ai?.auto_export_notes ?? false,
       },
       screen_capture: {
         ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
@@ -711,6 +1156,7 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
         }
       : null,
     analysis: candidate.analysis ?? null,
+    notes: Array.isArray(candidate.notes) ? candidate.notes : [],
     screenshots: Array.isArray(candidate.screenshots) ? candidate.screenshots : [],
     audio_base_url: candidate.audio_base_url ?? null,
     audio_tracks: candidate.audio_tracks ?? { microphone: false, system: false },
@@ -719,4 +1165,19 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
     batch_progress: candidate.batch_progress ?? null,
     llama: candidate.llama,
   };
+}
+
+export function isActiveEngineFound(view: DesktopViewState): boolean {
+  const engine = view.settings.asr_engine ?? "universal";
+  if (engine === "universal") {
+    return view.engine.universal_found ?? true;
+  }
+  if (engine === "giga_am") {
+    return view.engine.sherpa_found;
+  }
+  return view.engine.server_found;
+}
+
+export function isActiveEngineReady(view: DesktopViewState): boolean {
+  return isActiveEngineFound(view) && view.engine.active_model_installed;
 }

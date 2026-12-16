@@ -41,7 +41,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libpulse-dev pkg-config libssl-dev libasound2-dev
+          sudo apt-get install -y --no-install-recommends cmake libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libpulse-dev pkg-config libssl-dev libasound2-dev
       - run: npm --prefix apps/desktop ci
       - name: Build Tauri bundle
         run: npm --prefix apps/desktop run tauri -- build --target ${{ matrix.target }}

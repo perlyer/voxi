@@ -45,7 +45,7 @@ pub fn default_excluded_apps() -> Vec<String> {
 }
 
 fn default_max_dimension() -> u32 {
-    1920
+    2560
 }
 
 fn default_disk_budget_mb() -> u32 {

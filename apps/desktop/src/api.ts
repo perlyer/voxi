@@ -8,6 +8,7 @@ import {
   getDemoPreset,
 } from "./demo";
 import type {
+  AiConfigProposal,
   AiConnectionCheck,
   AiSettings,
   AnalysisPreset,
@@ -15,6 +16,7 @@ import type {
   AppSettings,
   AskAnswer,
   AskHistoryTurn,
+  AudioInputDevice,
   DesktopViewState,
   EntityKind,
   KnowledgeGraphView,
@@ -68,6 +70,132 @@ export function analyzeRecording(
     conversationId,
     preset: preset ?? null,
   });
+}
+
+export function runAiTemplates(
+  conversationId: string,
+  templateIds: string[],
+  customPrompt?: string | null,
+  customTitle?: string | null,
+): Promise<DesktopViewState> {
+  if (getDemoPreset() !== null) {
+    return getState();
+  }
+  return invoke<DesktopViewState>("run_ai_templates", {
+    conversationId,
+    templateIds,
+    customPrompt: customPrompt ?? null,
+    customTitle: customTitle ?? null,
+  });
+}
+
+export function deleteAiNote(
+  conversationId: string,
+  noteId: string,
+): Promise<DesktopViewState> {
+  if (getDemoPreset() !== null) {
+    return getState();
+  }
+  return invoke<DesktopViewState>("delete_ai_note", {
+    conversationId,
+    noteId,
+  });
+}
+
+export function exportAiNotes(
+  conversationId: string,
+  targetDir?: string | null,
+): Promise<string> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve("/Users/demo/Projects/meetings/2026-12-16 - Demo");
+  }
+  return invoke<string>("export_ai_notes", {
+    conversationId,
+    targetDir: targetDir ?? null,
+  });
+}
+
+export function proposeAiConfig(
+  instruction: string,
+  aiOverride?: AiSettings | null,
+): Promise<AiConfigProposal> {
+  if (getDemoPreset() !== null) {
+    return getState().then((st) => ({
+      summary: "Демо-предложение настроек",
+      changes: ["Правило «Demo»: шаблоны summary, tasks"],
+      actions: [],
+      next_settings: st.settings,
+    }));
+  }
+  return invoke<AiConfigProposal>("propose_ai_config", {
+    instruction,
+    aiOverride: aiOverride ?? null,
+  });
+}
+
+export function getAiConfigPrompt(uiLanguage?: string): Promise<string> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve(
+      uiLanguage === "en"
+        ? "Configure Voxi directly via `Voxi --mcp`."
+        : "Настраивай Voxi напрямую через `Voxi --mcp`.",
+    );
+  }
+  return invoke<string>("get_ai_config_prompt", {
+    uiLanguage: uiLanguage ?? null,
+  });
+}
+
+export function previewAiConfigPatch(rawJson: string): Promise<AiConfigProposal> {
+  if (getDemoPreset() !== null) {
+    return getState().then((st) => ({
+      summary: "Демо-патч применён",
+      changes: ["Обновлены настройки из JSON"],
+      actions: [],
+      next_settings: st.settings,
+    }));
+  }
+  return invoke<AiConfigProposal>("preview_ai_config_patch", { rawJson });
+}
+
+export function getMcpConfigSnippet(): Promise<string> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve(
+      JSON.stringify(
+        {
+          mcpServers: {
+            voxi: {
+              command: "/Applications/Voxi.app/Contents/MacOS/Voxi",
+              args: ["--mcp"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+  }
+  return invoke<string>("get_mcp_config_snippet");
+}
+
+export function pickExportFolder(): Promise<string | null> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve("/Users/demo/Projects/meetings");
+  }
+  return invoke<string | null>("pick_export_folder");
+}
+
+export interface ImportedTemplateFile {
+  name: string;
+  filename: string;
+  content: string;
+}
+
+export function pickTemplateMarkdown(): Promise<ImportedTemplateFile | null> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve(null);
+  }
+  return invoke<ImportedTemplateFile | null>("pick_template_markdown");
 }
 
 export function cancelAnalysis(): Promise<DesktopViewState> {
@@ -254,6 +382,44 @@ export function getDefaultMicrophone(): Promise<string | null> {
   return invoke<string | null>("get_default_microphone");
 }
 
+export function listAudioInputs(): Promise<AudioInputDevice[]> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve([
+      { id: "builtin-mic", name: "MacBook Pro Microphone", is_default: true, is_bluetooth: false },
+      { id: "airpods-mic", name: "AirPods Pro", is_default: false, is_bluetooth: true },
+    ]);
+  }
+  return invoke<AudioInputDevice[]>("list_audio_inputs");
+}
+
+export function importAudioFiles(paths: string[]): Promise<DesktopViewState> {
+  if (getDemoPreset() !== null) {
+    return getState();
+  }
+  return invoke<DesktopViewState>("import_audio_files", { paths });
+}
+
+export function pickAndImportAudioFiles(): Promise<DesktopViewState | null> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve(null);
+  }
+  return invoke<DesktopViewState | null>("pick_and_import_audio_files");
+}
+
+export function pickCustomGgufModel(): Promise<string | null> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve(null);
+  }
+  return invoke<string | null>("pick_custom_gguf_model");
+}
+
+export function unloadAsrModel(): Promise<void> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve();
+  }
+  return invoke<void>("unload_asr_model");
+}
+
 export function selectRecording(conversationId: string): Promise<DesktopViewState> {
   if (getDemoPreset() !== null) {
     return getState();
@@ -403,8 +569,8 @@ export function openPermissionSettings(kind: "microphone" | "screen_recording"):
 export function checkUpdates(): Promise<UpdateCheckResult> {
   if (getDemoPreset() !== null) {
     return Promise.resolve({
-      current_version: "0.4.1",
-      latest_version: "0.4.1",
+      current_version: "0.5.0",
+      latest_version: "0.5.0",
       update_available: false,
       release_url: "https://github.com/perlyer/Voxi/releases",
       notes: null,
@@ -525,6 +691,16 @@ export function setScreenshotStatus(
     conversationId,
     screenshotId,
     status,
+  });
+}
+
+export function deleteScreenshot(
+  conversationId: string,
+  screenshotId: string,
+): Promise<DesktopViewState> {
+  return invoke<DesktopViewState>("delete_screenshot", {
+    conversationId,
+    screenshotId,
   });
 }
 

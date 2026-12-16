@@ -24,8 +24,8 @@ const MIN_DWELL_MS: u64 = 2_500;
 const PROMOTE_THRESHOLD: f64 = 0.45;
 const STRONG_DEICTIC_THRESHOLD: f64 = 0.55;
 const NMS_SPACING_MS: u64 = 12_000;
-const FILMSTRIP_MAX_DIM: u32 = 960;
-const FILMSTRIP_JPEG_QUALITY: u8 = 75;
+const FILMSTRIP_MAX_DIM: u32 = 1920;
+const FILMSTRIP_JPEG_QUALITY: u8 = 88;
 const OCR_CANDIDATE_CAP: usize = 30;
 
 const STRONG_RU_CUES: &[&str] = &[
@@ -287,23 +287,30 @@ pub fn finalize_visual_session(
             ScreenshotStatus::Filmstrip
         };
 
-        let (rel_path, filmstrip_path) = if is_promoted {
+        let (rel_path, filmstrip_path, final_w, final_h) = if is_promoted {
             promoted_count += 1;
             let dst = screenshots_dir.join(&cand.frame.file_name);
             if src_path.is_file() && fs::rename(&src_path, &dst).is_err() {
                 fs::copy(&src_path, &dst).map_err(|e| e.to_string())?;
             }
-            (format!("screenshots/{}", cand.frame.file_name), None)
+            (
+                format!("screenshots/{}", cand.frame.file_name),
+                None,
+                cand.frame.width,
+                cand.frame.height,
+            )
         } else {
             filmstrip_count += 1;
             let dst = filmstrip_dir.join(&cand.frame.file_name);
+            let mut dims = (cand.frame.width, cand.frame.height);
             if src_path.is_file() {
                 let bytes = fs::read(&src_path).map_err(|e| e.to_string())?;
-                let thumb = downscale_jpeg_for_filmstrip(&bytes)?;
+                let (thumb, tw, th) = downscale_jpeg_for_filmstrip(&bytes)?;
+                dims = (tw, th);
                 fs::write(&dst, thumb).map_err(|e| e.to_string())?;
             }
             let rel = format!("filmstrip/{}", cand.frame.file_name);
-            (rel.clone(), Some(rel))
+            (rel.clone(), Some(rel), dims.0, dims.1)
         };
 
         entries.push(ScreenshotEntry {
@@ -313,8 +320,8 @@ pub fn finalize_visual_session(
             intervals: cand.frame.intervals,
             relative_path: rel_path,
             filmstrip_path,
-            width: cand.frame.width,
-            height: cand.frame.height,
+            width: final_w,
+            height: final_h,
             app_name: cand.frame.app_name,
             window_title: cand.frame.window_title,
             trigger: cand.frame.trigger,
@@ -477,8 +484,11 @@ pub fn align_and_prune_recording_dir(
             };
             if !film_dst.is_file() && src_for_thumb.is_file() {
                 if let Ok(bytes) = fs::read(&src_for_thumb) {
-                    if let Ok(thumb) = downscale_jpeg_for_filmstrip(&bytes) {
-                        let _ = fs::write(&film_dst, thumb);
+                    if let Ok((thumb, tw, th)) = downscale_jpeg_for_filmstrip(&bytes) {
+                        if fs::write(&film_dst, thumb).is_ok() {
+                            entry.width = tw;
+                            entry.height = th;
+                        }
                     }
                 }
             }
@@ -725,7 +735,7 @@ fn select_promoted_indices(
     selected
 }
 
-fn downscale_jpeg_for_filmstrip(src_bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn downscale_jpeg_for_filmstrip(src_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let decoded =
         image::load_from_memory(src_bytes).map_err(|e| format!("Decode for filmstrip: {e}"))?;
     let (w, h) = (decoded.width(), decoded.height());
@@ -735,17 +745,17 @@ fn downscale_jpeg_for_filmstrip(src_bytes: &[u8]) -> Result<Vec<u8>, String> {
         let nw = ((f64::from(w) * scale).round() as u32).max(1);
         let nh = ((f64::from(h) * scale).round() as u32).max(1);
         DynamicImage::ImageRgba8(decoded.to_rgba8())
-            .resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+            .resize_exact(nw, nh, image::imageops::FilterType::Lanczos3)
             .to_rgb8()
     } else {
         decoded.to_rgb8()
     };
     let (rw, rh) = resized.dimensions();
-    let mut out = Cursor::new(Vec::with_capacity(32 * 1024));
+    let mut out = Cursor::new(Vec::with_capacity(64 * 1024));
     let mut enc = JpegEncoder::new_with_quality(&mut out, FILMSTRIP_JPEG_QUALITY);
     enc.encode(&resized, rw, rh, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("Encode filmstrip JPEG: {e}"))?;
-    Ok(out.into_inner())
+    Ok((out.into_inner(), rw, rh))
 }
 
 /// Prunes expired filmstrip caches (older than `retention_days`) and enforces global

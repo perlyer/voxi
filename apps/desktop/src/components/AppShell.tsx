@@ -26,6 +26,7 @@ export interface AppShellProps {
   onCopyTranscript?: (conversationId: string) => void;
   onOpenFolder?: (conversationId: string) => void;
   onNewRecording: () => void;
+  onImportAudio?: () => void;
   onOpenSettings: (category?: SettingsCategory) => void;
   onUpdateSettings: (settings: AppSettings) => Promise<boolean | void>;
   availableUpdate?: UpdateCheckResult | null;
@@ -49,6 +50,7 @@ export function AppShell({
   onCopyTranscript,
   onOpenFolder,
   onNewRecording,
+  onImportAudio,
   onOpenSettings,
   onUpdateSettings,
   availableUpdate = null,
@@ -84,6 +86,7 @@ export function AppShell({
           onCopyTranscript={onCopyTranscript}
           onOpenFolder={onOpenFolder}
           onNewRecording={onNewRecording}
+          onImportAudio={onImportAudio}
           onOpenSettings={onOpenSettings}
           onUpdateSettings={onUpdateSettings}
           availableUpdate={availableUpdate}

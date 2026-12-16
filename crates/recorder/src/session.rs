@@ -26,13 +26,22 @@ pub enum RecordingState {
     Recovering,
     CaptureStopped,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordRequest {
     pub conversation_id: ConversationId,
+    pub microphone_device_id: Option<String>,
 }
 impl RecordRequest {
     pub fn new(conversation_id: ConversationId) -> Self {
-        Self { conversation_id }
+        Self {
+            conversation_id,
+            microphone_device_id: None,
+        }
+    }
+
+    pub fn with_microphone(mut self, microphone_device_id: Option<String>) -> Self {
+        self.microphone_device_id = microphone_device_id;
+        self
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -213,7 +222,11 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
             return Err(RecorderError::AlreadyRecording);
         }
         self.state = RecordingState::Preparing;
-        if let Err(error) = self.adapter.prepare(CaptureConfig::default()).await {
+        let capture_config = CaptureConfig {
+            microphone_device_id: request.microphone_device_id,
+            ..CaptureConfig::default()
+        };
+        if let Err(error) = self.adapter.prepare(capture_config).await {
             self.state = RecordingState::Idle;
             return Err(error.into());
         }

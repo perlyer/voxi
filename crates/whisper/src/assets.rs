@@ -23,6 +23,7 @@ const SHERPA_ONNX_RELEASE: &str = "v2.0.3";
 #[serde(rename_all = "snake_case")]
 pub enum AsrEngine {
     #[default]
+    Universal,
     Whisper,
     GigaAm,
 }
@@ -30,11 +31,29 @@ pub enum AsrEngine {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelId {
+    // Built-in Universal GGUF engine (transcribe-cpp — zero external binaries)
+    ParakeetTdtV3,
+    ParakeetUltra,
+    GigaAmV4RnntGguf,
+    GigaAmV3RnntGguf,
+    GigaAmV3CtcGguf,
+    Qwen3Asr06B,
+    Qwen3Asr17B,
+    Canary1BV2,
+    WhisperSmallGguf,
+    WhisperMediumGguf,
+    WhisperLargeV3TurboGguf,
+    CohereTranscribe2Nano,
+    CohereTranscribe2,
+    SenseVoiceSmall,
+    MoonshineBase,
+    // Legacy Whisper.cpp external server models (kept for backwards compatibility)
     Base,
     Small,
     LargeV3Turbo,
     PodlodkaTurboRu,
     LargeV3,
+    // Legacy Sherpa-ONNX GigaAM models (kept for backwards compatibility)
     GigaAmV3E2eRnnt,
     GigaAmV3E2eCtc,
 }
@@ -57,6 +76,111 @@ pub struct ModelSpec {
     pub display_name: &'static str,
     pub description: &'static str,
 }
+
+const PARAKEET_TDT_V3_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/85ac09ea12fc4b1112fa76810059364bc6adc9de/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+    size_bytes: 739_508_576,
+    sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+}];
+
+const PARAKEET_ULTRA_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "parakeet-ultra-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/39eeb55181f0d354fd934f06e92fd8d5037fed8e/parakeet-ultra-Q8_0.gguf",
+    size_bytes: 740_363_168,
+    sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+}];
+
+const GIGA_AM_V4_RNNT_GGUF_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf",
+    size_bytes: 255_076_352,
+    sha256: "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29",
+}];
+
+const GIGA_AM_V3_RNNT_GGUF_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "gigaam-v3-e2e-rnnt-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/gigaam-v3-e2e-rnnt-gguf/resolve/f719d70812344f4d0fb8c11c0887b190501a7465/gigaam-v3-e2e-rnnt-Q8_0.gguf",
+    size_bytes: 273_724_832,
+    sha256: "78d63b47723b7f8d78c6113a6ef983b5a86e2a86f6c273e1f5cb6967b1c4467a",
+}];
+
+const GIGA_AM_V3_CTC_GGUF_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "gigaam-v3-e2e-ctc-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/gigaam-v3-e2e-ctc-gguf/resolve/075dff81f843cf23d22b4ce943ffdc4dd8650cd7/gigaam-v3-e2e-ctc-Q8_0.gguf",
+    size_bytes: 272_151_136,
+    sha256: "9ccce4750dc813a493d96ca15ee251712bedec15ac9a02fa3d2bd732f08ae5eb",
+}];
+
+const QWEN3_ASR_06B_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "Qwen3-ASR-0.6B-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/e4e16599b900eb0cb36e524514756bb92eb092b7/Qwen3-ASR-0.6B-Q8_0.gguf",
+    size_bytes: 850_423_456,
+    sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8",
+}];
+
+const QWEN3_ASR_17B_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "Qwen3-ASR-1.7B-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/92282af1610a2db19d66f2bef1e260f5deca782d/Qwen3-ASR-1.7B-Q8_0.gguf",
+    size_bytes: 2_185_030_624,
+    sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7",
+}];
+
+const CANARY_1B_V2_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "canary-1b-v2-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/canary-1b-v2-gguf/resolve/58d13c2c0102229aad45f7e19a77ddc42b41dd9a/canary-1b-v2-Q8_0.gguf",
+    size_bytes: 1_144_290_016,
+    sha256: "224f83d1bc487b3303b495a7d6874912fdece93de19d1a04b550829c30a5d289",
+}];
+
+const WHISPER_SMALL_GGUF_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "whisper-small-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/c0214bd34be9296695486f838e0142f900803159/whisper-small-Q8_0.gguf",
+    size_bytes: 269_751_136,
+    sha256: "9b9c8811bbcc82a7766f0fb0925614bdacb0923b2cc630daeac17108b655b860",
+}];
+
+const WHISPER_MEDIUM_GGUF_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "whisper-medium-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/whisper-medium-gguf/resolve/ec78f06fded51aa82cde751678b78f76f78c8b7f/whisper-medium-Q8_0.gguf",
+    size_bytes: 831_538_144,
+    sha256: "09e6a65e7de377aa5b10bae24608bc6f8ca2ed04b3993ef10d4a02bcd9a82adf",
+}];
+
+const WHISPER_LARGE_V3_TURBO_GGUF_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "whisper-large-v3-turbo-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q8_0.gguf",
+    size_bytes: 886_381_728,
+    sha256: "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220",
+}];
+
+const COHERE_TRANSCRIBE_2_NANO_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
+    size_bytes: 527_797_280,
+    sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+}];
+
+const COHERE_TRANSCRIBE_2_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "cohere-transcribe-2.0-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
+    size_bytes: 2_352_361_856,
+    sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+}];
+
+const SENSE_VOICE_SMALL_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "SenseVoiceSmall-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/SenseVoiceSmall-gguf/resolve/4a08b8e900b38a977e32eb08d5d0697d6e72ba04/SenseVoiceSmall-Q8_0.gguf",
+    size_bytes: 252_684_608,
+    sha256: "6c759ee4c9748c9b3f7a5a60ca74f0f7e685fb9d45d1378fce7cfd62f59adf29",
+}];
+
+const MOONSHINE_BASE_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
+    file_name: "moonshine-base-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/moonshine-base-gguf/resolve/3ef112378a8cf46ac8b278d9bfa2d15c846704b8/moonshine-base-Q8_0.gguf",
+    size_bytes: 77_476_480,
+    sha256: "7f0027dfd857d310b63a85ef57cadf183da712cc374f85a648f8bc18aaa2efc8",
+}];
 
 const BASE_FILES: [ModelFileSpec; 1] = [ModelFileSpec {
     file_name: "ggml-base.bin",
@@ -136,7 +260,22 @@ const GIGA_AM_CTC_FILES: [ModelFileSpec; 2] = [
 ];
 
 impl ModelId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 22] = [
+        Self::ParakeetTdtV3,
+        Self::ParakeetUltra,
+        Self::GigaAmV4RnntGguf,
+        Self::GigaAmV3RnntGguf,
+        Self::GigaAmV3CtcGguf,
+        Self::Qwen3Asr06B,
+        Self::Qwen3Asr17B,
+        Self::Canary1BV2,
+        Self::WhisperSmallGguf,
+        Self::WhisperMediumGguf,
+        Self::WhisperLargeV3TurboGguf,
+        Self::CohereTranscribe2Nano,
+        Self::CohereTranscribe2,
+        Self::SenseVoiceSmall,
+        Self::MoonshineBase,
         Self::Base,
         Self::Small,
         Self::LargeV3Turbo,
@@ -148,6 +287,21 @@ impl ModelId {
 
     pub fn id_str(self) -> &'static str {
         match self {
+            Self::ParakeetTdtV3 => "parakeet_tdt_v3",
+            Self::ParakeetUltra => "parakeet_ultra",
+            Self::GigaAmV4RnntGguf => "giga_am_v4_rnnt_gguf",
+            Self::GigaAmV3RnntGguf => "giga_am_v3_rnnt_gguf",
+            Self::GigaAmV3CtcGguf => "giga_am_v3_ctc_gguf",
+            Self::Qwen3Asr06B => "qwen3_asr_0_6b",
+            Self::Qwen3Asr17B => "qwen3_asr_1_7b",
+            Self::Canary1BV2 => "canary_1b_v2",
+            Self::WhisperSmallGguf => "whisper_small_gguf",
+            Self::WhisperMediumGguf => "whisper_medium_gguf",
+            Self::WhisperLargeV3TurboGguf => "whisper_large_v3_turbo_gguf",
+            Self::CohereTranscribe2Nano => "cohere_transcribe_2_nano",
+            Self::CohereTranscribe2 => "cohere_transcribe_2",
+            Self::SenseVoiceSmall => "sense_voice_small",
+            Self::MoonshineBase => "moonshine_base",
             Self::Base => "base",
             Self::Small => "small",
             Self::LargeV3Turbo => "large_v3_turbo",
@@ -168,6 +322,21 @@ impl ModelId {
 
     pub fn files(self) -> &'static [ModelFileSpec] {
         match self {
+            Self::ParakeetTdtV3 => &PARAKEET_TDT_V3_FILES,
+            Self::ParakeetUltra => &PARAKEET_ULTRA_FILES,
+            Self::GigaAmV4RnntGguf => &GIGA_AM_V4_RNNT_GGUF_FILES,
+            Self::GigaAmV3RnntGguf => &GIGA_AM_V3_RNNT_GGUF_FILES,
+            Self::GigaAmV3CtcGguf => &GIGA_AM_V3_CTC_GGUF_FILES,
+            Self::Qwen3Asr06B => &QWEN3_ASR_06B_FILES,
+            Self::Qwen3Asr17B => &QWEN3_ASR_17B_FILES,
+            Self::Canary1BV2 => &CANARY_1B_V2_FILES,
+            Self::WhisperSmallGguf => &WHISPER_SMALL_GGUF_FILES,
+            Self::WhisperMediumGguf => &WHISPER_MEDIUM_GGUF_FILES,
+            Self::WhisperLargeV3TurboGguf => &WHISPER_LARGE_V3_TURBO_GGUF_FILES,
+            Self::CohereTranscribe2Nano => &COHERE_TRANSCRIBE_2_NANO_FILES,
+            Self::CohereTranscribe2 => &COHERE_TRANSCRIBE_2_FILES,
+            Self::SenseVoiceSmall => &SENSE_VOICE_SMALL_FILES,
+            Self::MoonshineBase => &MOONSHINE_BASE_FILES,
             Self::Base => &BASE_FILES,
             Self::Small => &SMALL_FILES,
             Self::LargeV3Turbo => &LARGE_V3_TURBO_FILES,
@@ -180,6 +349,141 @@ impl ModelId {
 
     pub fn spec(self) -> ModelSpec {
         match self {
+            Self::ParakeetTdtV3 => ModelSpec {
+                id: Self::ParakeetTdtV3,
+                engine: AsrEngine::Universal,
+                file_name: PARAKEET_TDT_V3_FILES[0].file_name,
+                size_mb: 705,
+                sha256: PARAKEET_TDT_V3_FILES[0].sha256,
+                display_name: "Parakeet TDT 0.6B v3",
+                description: "Fast multilingual model (25 langs incl. RU/EN, ~705 MB)",
+            },
+            Self::ParakeetUltra => ModelSpec {
+                id: Self::ParakeetUltra,
+                engine: AsrEngine::Universal,
+                file_name: PARAKEET_ULTRA_FILES[0].file_name,
+                size_mb: 706,
+                sha256: PARAKEET_ULTRA_FILES[0].sha256,
+                display_name: "Parakeet Ultra",
+                description: "High-accuracy Parakeet 0.6B variant (25 langs incl. RU/EN, ~706 MB)",
+            },
+            Self::GigaAmV4RnntGguf => ModelSpec {
+                id: Self::GigaAmV4RnntGguf,
+                engine: AsrEngine::Universal,
+                file_name: GIGA_AM_V4_RNNT_GGUF_FILES[0].file_name,
+                size_mb: 243,
+                sha256: GIGA_AM_V4_RNNT_GGUF_FILES[0].sha256,
+                display_name: "GigaAM v4 RNN-T (GGUF)",
+                description: "Latest Sber GigaAM v4 Russian + English built-in GGUF (~243 MB)",
+            },
+            Self::GigaAmV3RnntGguf => ModelSpec {
+                id: Self::GigaAmV3RnntGguf,
+                engine: AsrEngine::Universal,
+                file_name: GIGA_AM_V3_RNNT_GGUF_FILES[0].file_name,
+                size_mb: 261,
+                sha256: GIGA_AM_V3_RNNT_GGUF_FILES[0].sha256,
+                display_name: "GigaAM v3 RNN-T (GGUF)",
+                description: "Sber GigaAM v3 Russian with punctuation, built-in GGUF (~261 MB)",
+            },
+            Self::GigaAmV3CtcGguf => ModelSpec {
+                id: Self::GigaAmV3CtcGguf,
+                engine: AsrEngine::Universal,
+                file_name: GIGA_AM_V3_CTC_GGUF_FILES[0].file_name,
+                size_mb: 260,
+                sha256: GIGA_AM_V3_CTC_GGUF_FILES[0].sha256,
+                display_name: "GigaAM v3 CTC (GGUF)",
+                description: "Ultra-fast Sber GigaAM v3 Russian CPU model, built-in GGUF (~260 MB)",
+            },
+            Self::Qwen3Asr06B => ModelSpec {
+                id: Self::Qwen3Asr06B,
+                engine: AsrEngine::Universal,
+                file_name: QWEN3_ASR_06B_FILES[0].file_name,
+                size_mb: 811,
+                sha256: QWEN3_ASR_06B_FILES[0].sha256,
+                display_name: "Qwen3-ASR 0.6B",
+                description: "Strong multilingual ASR (30 langs incl. RU/EN, ~811 MB)",
+            },
+            Self::Qwen3Asr17B => ModelSpec {
+                id: Self::Qwen3Asr17B,
+                engine: AsrEngine::Universal,
+                file_name: QWEN3_ASR_17B_FILES[0].file_name,
+                size_mb: 2084,
+                sha256: QWEN3_ASR_17B_FILES[0].sha256,
+                display_name: "Qwen3-ASR 1.7B",
+                description: "Maximum-accuracy multilingual ASR (30 langs incl. RU/EN, ~2.0 GB)",
+            },
+            Self::Canary1BV2 => ModelSpec {
+                id: Self::Canary1BV2,
+                engine: AsrEngine::Universal,
+                file_name: CANARY_1B_V2_FILES[0].file_name,
+                size_mb: 1091,
+                sha256: CANARY_1B_V2_FILES[0].sha256,
+                display_name: "Canary 1B v2",
+                description: "NVIDIA Canary multilingual European + RU ASR (~1.1 GB)",
+            },
+            Self::WhisperSmallGguf => ModelSpec {
+                id: Self::WhisperSmallGguf,
+                engine: AsrEngine::Universal,
+                file_name: WHISPER_SMALL_GGUF_FILES[0].file_name,
+                size_mb: 257,
+                sha256: WHISPER_SMALL_GGUF_FILES[0].sha256,
+                display_name: "Whisper Small (GGUF)",
+                description: "Compact 99-language Whisper running natively (~257 MB)",
+            },
+            Self::WhisperMediumGguf => ModelSpec {
+                id: Self::WhisperMediumGguf,
+                engine: AsrEngine::Universal,
+                file_name: WHISPER_MEDIUM_GGUF_FILES[0].file_name,
+                size_mb: 793,
+                sha256: WHISPER_MEDIUM_GGUF_FILES[0].sha256,
+                display_name: "Whisper Medium (GGUF)",
+                description: "Balanced 99-language Whisper running natively (~793 MB)",
+            },
+            Self::WhisperLargeV3TurboGguf => ModelSpec {
+                id: Self::WhisperLargeV3TurboGguf,
+                engine: AsrEngine::Universal,
+                file_name: WHISPER_LARGE_V3_TURBO_GGUF_FILES[0].file_name,
+                size_mb: 845,
+                sha256: WHISPER_LARGE_V3_TURBO_GGUF_FILES[0].sha256,
+                display_name: "Whisper Large v3 Turbo (GGUF)",
+                description: "100-language Whisper Turbo running natively (~845 MB)",
+            },
+            Self::CohereTranscribe2Nano => ModelSpec {
+                id: Self::CohereTranscribe2Nano,
+                engine: AsrEngine::Universal,
+                file_name: COHERE_TRANSCRIBE_2_NANO_FILES[0].file_name,
+                size_mb: 503,
+                sha256: COHERE_TRANSCRIBE_2_NANO_FILES[0].sha256,
+                display_name: "Cohere Transcribe 2 Nano",
+                description: "Fast 14-language English/European model (~503 MB)",
+            },
+            Self::CohereTranscribe2 => ModelSpec {
+                id: Self::CohereTranscribe2,
+                engine: AsrEngine::Universal,
+                file_name: COHERE_TRANSCRIBE_2_FILES[0].file_name,
+                size_mb: 2243,
+                sha256: COHERE_TRANSCRIBE_2_FILES[0].sha256,
+                display_name: "Cohere Transcribe 2",
+                description: "Flagship 14-language English/European accuracy (~2.2 GB)",
+            },
+            Self::SenseVoiceSmall => ModelSpec {
+                id: Self::SenseVoiceSmall,
+                engine: AsrEngine::Universal,
+                file_name: SENSE_VOICE_SMALL_FILES[0].file_name,
+                size_mb: 241,
+                sha256: SENSE_VOICE_SMALL_FILES[0].sha256,
+                display_name: "SenseVoice Small",
+                description: "Ultra-fast EN/ZH/JA/KO/YUE model (~241 MB)",
+            },
+            Self::MoonshineBase => ModelSpec {
+                id: Self::MoonshineBase,
+                engine: AsrEngine::Universal,
+                file_name: MOONSHINE_BASE_FILES[0].file_name,
+                size_mb: 74,
+                sha256: MOONSHINE_BASE_FILES[0].sha256,
+                display_name: "Moonshine Base",
+                description: "Tiny ultra-fast English-only model (~74 MB)",
+            },
             Self::Base => ModelSpec {
                 id: Self::Base,
                 engine: AsrEngine::Whisper,
@@ -425,7 +729,7 @@ impl WhisperAssets {
     pub fn has_model(&self, model: ModelId) -> bool {
         let base = self.model_path(model);
         match model.engine() {
-            AsrEngine::Whisper => {
+            AsrEngine::Whisper | AsrEngine::Universal => {
                 fs::metadata(&base).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
             }
             AsrEngine::GigaAm => model.files().iter().all(|file| {
@@ -446,7 +750,7 @@ impl WhisperAssets {
     pub fn remove_model(&self, model: ModelId) -> io::Result<()> {
         let path = self.model_path(model);
         match model.engine() {
-            AsrEngine::Whisper => {
+            AsrEngine::Whisper | AsrEngine::Universal => {
                 if path.exists() {
                     fs::remove_file(&path)?;
                 }
@@ -612,6 +916,7 @@ impl WhisperAssets {
         let can_auto_download_sherpa = sherpa_engine_asset().is_some();
 
         let active_path = match engine {
+            AsrEngine::Universal => Some(PathBuf::from("built-in:transcribe-cpp")),
             AsrEngine::Whisper => {
                 match &whisper_path {
                     None => issues.push(PreflightIssue {
@@ -658,6 +963,7 @@ impl WhisperAssets {
             platform: env::consts::OS.to_owned(),
             server_path: active_path.map(|p| p.display().to_string()),
             can_auto_download_engine: match engine {
+                AsrEngine::Universal => false,
                 AsrEngine::Whisper => cfg!(windows),
                 AsrEngine::GigaAm => can_auto_download_sherpa,
             },
@@ -684,7 +990,7 @@ impl WhisperAssets {
         let total_expected: u64 = files.iter().map(|f| f.size_bytes).sum();
 
         match model.engine() {
-            AsrEngine::Whisper => {
+            AsrEngine::Whisper | AsrEngine::Universal => {
                 let file = &files[0];
                 download_verified_file(
                     file.url,

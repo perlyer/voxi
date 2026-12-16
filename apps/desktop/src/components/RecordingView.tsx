@@ -188,9 +188,11 @@ export function RecordingView({
 
   const liveSuffix =
     transcriptionMode === "live"
-      ? asrEngine === "giga_am"
-        ? s.liveSuffixGigaAm
-        : s.liveSuffix
+      ? asrEngine === "universal"
+        ? s.liveSuffixUniversal
+        : asrEngine === "giga_am"
+          ? s.liveSuffixGigaAm
+          : s.liveSuffix
       : "";
 
   return (

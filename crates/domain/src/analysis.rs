@@ -71,3 +71,39 @@ impl AnalysisV1 {
         }
     }
 }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisNoteV1 {
+    pub id: String,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    pub title: String,
+    pub filename: String,
+    pub model: String,
+    pub generated_at_ms: i64,
+    #[serde(default)]
+    pub prompt_used: String,
+    pub markdown: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisNotesV1 {
+    #[serde(
+        deserialize_with = "crate::deserialize_v1_schema_version",
+        serialize_with = "crate::serialize_v1_schema_version"
+    )]
+    pub schema_version: u32,
+    pub conversation_id: ConversationId,
+    #[serde(default)]
+    pub items: Vec<AnalysisNoteV1>,
+}
+
+impl AnalysisNotesV1 {
+    pub fn new(conversation_id: ConversationId, items: Vec<AnalysisNoteV1>) -> Self {
+        Self {
+            schema_version: 1,
+            conversation_id,
+            items,
+        }
+    }
+}

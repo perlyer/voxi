@@ -1,14 +1,11 @@
 import {
   useEffect,
-  useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type KeyboardEvent,
 } from "react";
-import { createPortal } from "react-dom";
 
-import { askVoxi, testAiConnection } from "../api";
+import { askVoxi } from "../api";
 import { getStrings } from "../i18n";
 import {
   formatMmSs,
@@ -17,17 +14,14 @@ import {
   type AskHistoryTurn,
   type DesktopViewState,
 } from "../model";
+import { AiModelPicker } from "./AiModelPicker";
 import {
-  IconCheck,
-  IconChevronRight,
   IconClose,
   IconPlay,
   IconRefresh,
   IconSend,
-  IconSettings,
   IconSparkles,
 } from "./icons";
-import { aiProfileKey, findAiPreset, recordRecentModel } from "./SettingsModal";
 
 export interface AskChatEntry {
   id: string;
@@ -81,149 +75,9 @@ export function AskView({
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const [modelMenuCoords, setModelMenuCoords] = useState<{
-    bottom: number;
-    left: number;
-    width: number;
-  } | null>(null);
-  const [liveModels, setLiveModels] = useState<string[]>([]);
-  const [loadingModels, setLoadingModels] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const modelTriggerRef = useRef<HTMLButtonElement>(null);
-  const modelMenuRef = useRef<HTMLDivElement>(null);
-  const loadedProviderKeyRef = useRef<string | null>(null);
   const requestSeqRef = useRef(0);
-  const aiSettingsRef = useRef(view.settings.ai);
-  aiSettingsRef.current = view.settings.ai;
-
-  const activePreset = useMemo(
-    () => findAiPreset(view.settings.ai.provider, view.settings.ai.base_url),
-    [view.settings.ai.provider, view.settings.ai.base_url],
-  );
-
-  const activeProfileKey = aiProfileKey(
-    view.settings.ai.provider,
-    view.settings.ai.base_url,
-  );
-  const cachedModels =
-    view.settings.ai.profiles?.[activeProfileKey]?.cached_models ?? [];
-
-  const candidateModels = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    const pool = new Set<string>([
-      ...liveModels,
-      ...cachedModels,
-      ...(activePreset?.recommendedModels ?? []),
-    ]);
-    const push = (raw: string | undefined) => {
-      const val = raw?.trim() ?? "";
-      if (!val || seen.has(val)) return;
-      seen.add(val);
-      list.push(val);
-    };
-    for (const m of view.settings.ai.recent_models ?? []) {
-      if (pool.size === 0 || pool.has(m)) push(m);
-    }
-    for (const m of liveModels) push(m);
-    for (const m of cachedModels) push(m);
-    push(view.settings.ai.model);
-    if (activePreset) {
-      for (const m of activePreset.recommendedModels) push(m);
-    }
-    return list;
-  }, [
-    liveModels,
-    cachedModels,
-    view.settings.ai.recent_models,
-    view.settings.ai.model,
-    activePreset,
-  ]);
-
-  useEffect(() => {
-    setLiveModels([]);
-    loadedProviderKeyRef.current = null;
-  }, [view.settings.ai.provider, view.settings.ai.base_url]);
-
-  useEffect(() => {
-    if (!modelMenuOpen) return;
-    const updatePosition = () => {
-      const el = modelTriggerRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const viewportMax = Math.max(180, window.innerWidth - 16);
-      const width = Math.min(viewportMax, Math.max(rect.width, 280));
-      const left = Math.max(
-        8,
-        Math.min(rect.left, window.innerWidth - width - 8),
-      );
-      setModelMenuCoords({
-        bottom: window.innerHeight - rect.top + 8,
-        left,
-        width,
-      });
-    };
-    updatePosition();
-
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (
-        modelTriggerRef.current?.contains(target) ||
-        modelMenuRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setModelMenuOpen(false);
-    };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setModelMenuOpen(false);
-        modelTriggerRef.current?.focus();
-      }
-    };
-
-    document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", updatePosition);
-
-    let cancelled = false;
-    let finished = false;
-    const key = `${view.settings.ai.provider}:${view.settings.ai.base_url}:${view.settings.ai.api_key ? "1" : "0"}`;
-    if (aiConfigured && loadedProviderKeyRef.current !== key) {
-      loadedProviderKeyRef.current = key;
-      setLoadingModels(true);
-      void testAiConnection(aiSettingsRef.current)
-        .then((res) => {
-          if (!cancelled && res.ok && res.models.length > 0) {
-            setLiveModels(res.models);
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          finished = true;
-          setLoadingModels(false);
-        });
-    }
-
-    return () => {
-      cancelled = true;
-      if (!finished) {
-        loadedProviderKeyRef.current = null;
-        setLoadingModels(false);
-      }
-      document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", updatePosition);
-    };
-  }, [
-    modelMenuOpen,
-    aiConfigured,
-    view.settings.ai.provider,
-    view.settings.ai.base_url,
-    view.settings.ai.api_key,
-  ]);
 
   useEffect(() => {
     if (scopeMode === "current" && !selectedRec) {
@@ -461,136 +315,33 @@ export function AskView({
           onKeyDown={handleKeyDown}
         />
         <div className="ask-composer__bar">
-          <button
-            ref={modelTriggerRef}
-            type="button"
-            className={`ask-composer__model${modelMenuOpen ? " is-open" : ""}`}
-            aria-haspopup="menu"
-            aria-expanded={modelMenuOpen}
-            aria-label={s.modelMenuLabel}
-            onClick={() => setModelMenuOpen((open) => !open)}
-          >
-            <span className="ask-composer__model-icon" aria-hidden="true">
-              {activePreset?.icon ?? <IconSparkles />}
-            </span>
-            <span>
-              {aiConfigured && view.settings.ai.model
-                ? view.settings.ai.model
-                : s.setupAiBtn}
-            </span>
-            <IconChevronRight />
-          </button>
-
-          {modelMenuOpen &&
-            modelMenuCoords &&
-            createPortal(
-              <div
-                ref={modelMenuRef}
-                className="quick-menu"
-                role="menu"
-                aria-label={s.modelMenuLabel}
-                style={
-                  {
-                    "--quick-menu-bottom": `${modelMenuCoords.bottom}px`,
-                    "--quick-menu-left": `${modelMenuCoords.left}px`,
-                    "--quick-menu-width": `${modelMenuCoords.width}px`,
-                  } as CSSProperties
-                }
-              >
-                <div className="quick-menu__header">
-                  {activePreset?.icon && (
-                    <span className="quick-menu__header-icon" aria-hidden="true">
-                      {activePreset.icon}
-                    </span>
-                  )}
-                  <span>
-                    {aiConfigured
-                      ? (activePreset?.label ?? view.settings.ai.provider)
-                      : s.modelMenuLabel}
-                  </span>
-                  {loadingModels && (
-                    <span className="quick-menu__status">
-                      {s.modelMenuLoading}
-                    </span>
-                  )}
-                </div>
-
-                {!aiConfigured ? (
-                  <div className="quick-menu__empty">
-                    {s.modelMenuUnconfigured}
-                  </div>
-                ) : (
-                  <div className="quick-menu__list">
-                    {candidateModels.map((model) => {
-                      const active = model === view.settings.ai.model;
-                      return (
-                        <button
-                          key={model}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={active}
-                          className={`quick-menu__item${active ? " is-selected" : ""}`}
-                          title={model}
-                          onClick={() => {
-                            setModelMenuOpen(false);
-                            const nextProfiles = {
-                              ...(view.settings.ai.profiles ?? {}),
-                              [activeProfileKey]: {
-                                base_url: view.settings.ai.base_url,
-                                model,
-                                api_key: view.settings.ai.api_key,
-                                cached_models: Array.from(
-                                  new Set([...liveModels, ...cachedModels]),
-                                ),
-                              },
-                            };
-                            void onUpdateSettings({
-                              ...view.settings,
-                              ai: {
-                                ...view.settings.ai,
-                                model,
-                                profiles: nextProfiles,
-                                recent_models: recordRecentModel(
-                                  view.settings.ai.recent_models,
-                                  model,
-                                ),
-                              },
-                            });
-                          }}
-                        >
-                          <span className="quick-menu__item-label quick-menu__item-label--mono">
-                            {model}
-                          </span>
-                          {active && (
-                            <span
-                              className="quick-menu__check"
-                              aria-hidden="true"
-                            >
-                              <IconCheck />
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="quick-menu__divider" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="quick-menu__action"
-                  onClick={() => {
-                    setModelMenuOpen(false);
-                    onOpenSettings();
-                  }}
-                >
-                  <IconSettings />
-                  <span>{s.modelOpenSettings}</span>
-                </button>
-              </div>,
-              document.body,
-            )}
+          {aiConfigured ? (
+            <AiModelPicker
+              ai={view.settings.ai}
+              appleIntelligenceAvailable={view.engine.apple_intelligence_available}
+              uiLanguage={lang}
+              ariaLabel={s.modelMenuLabel}
+              openUpward
+              onSelectAi={(nextAi) =>
+                void onUpdateSettings({
+                  ...view.settings,
+                  ai: nextAi,
+                })
+              }
+              onManageProviders={onOpenSettings}
+            />
+          ) : (
+            <button
+              type="button"
+              className="ask-composer__model"
+              onClick={onOpenSettings}
+            >
+              <span className="ask-composer__model-icon" aria-hidden="true">
+                <IconSparkles />
+              </span>
+              <span>{s.setupAiBtn}</span>
+            </button>
+          )}
 
           <button
             type="submit"

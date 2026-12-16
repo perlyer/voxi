@@ -73,6 +73,7 @@ export interface UiStrings {
     screenshotSaved: string;
     annotationsSaved: string;
     screenshotCopied: string;
+    screenshotDeleted: string;
     autoUpdating: (v: string) => string;
   };
   sidebar: {
@@ -91,6 +92,7 @@ export interface UiStrings {
     cancelBtn: string;
     renameBtn: string;
     newRecording: string;
+    importAudio: string;
     settings: string;
     updateBadge: (v: string) => string;
     searchPlaceholder: string;
@@ -110,9 +112,11 @@ export interface UiStrings {
     setupHintPrefix: string;
     setupHintLink: string;
     startRecording: string;
+    importAudio: string;
     settings: string;
     setupWizard: string;
     activeMicLabel: (name: string) => string;
+    dropAudioHint: string;
   };
   onboarding: {
     screenLabel: string;
@@ -121,8 +125,7 @@ export interface UiStrings {
     next: string;
     finish: string;
     startFirstRecording: string;
-    steps: [string, string, string, string];
-    welcomeTag: string;
+    steps: [string, string, string, string, string];
     welcomeTitle: string;
     welcomeCopy: string;
     featureDualTrackTitle: string;
@@ -130,7 +133,6 @@ export interface UiStrings {
     featureLocalTitle: string;
     featureLocalDesc: string;
     languageLabel: string;
-    envTag: string;
     envTitle: string;
     envCopy: string;
     engineReadyLabel: (path: string | null, binaryName?: string) => string;
@@ -140,21 +142,35 @@ export interface UiStrings {
     screenPermissionBtn: string;
     recheckBtn: string;
     envAllGood: string;
-    modelTag: string;
     modelTitle: string;
     modelCopy: string;
-    doneTag: string;
+    screenTitle: string;
+    screenCopy: string;
     doneTitle: string;
     doneCopy: string;
     doneEngineLabel: string;
     doneModelLabel: string;
     doneModeLabel: string;
+    doneScreenLabel: string;
+    doneMicLabel: string;
     doneNeedsSetup: string;
+  };
+  whatsNew: {
+    title: (version: string) => string;
+    items: string[];
+    closeBtn: string;
+  };
+  audioImport: {
+    dropTitle: string;
+    dropHint: string;
+    imported: (count: number) => string;
+    failed: (err: string) => string;
   };
   recording: {
     screenLabel: string;
     status: string;
     liveSuffix: string;
+    liveSuffixUniversal: string;
     liveSuffixGigaAm: string;
     microphone: string;
     systemAudio: string;
@@ -181,6 +197,7 @@ export interface UiStrings {
   processing: {
     screenLabel: string;
     localWhisper: string;
+    localUniversal: string;
     localGigaAm: string;
     segmentProgress: (done: number, total: number) => string;
   };
@@ -188,6 +205,7 @@ export interface UiStrings {
     screenLabel: string;
     label: string;
     newRecording: string;
+    importAudio: string;
     settings: string;
   };
   transcript: {
@@ -223,6 +241,8 @@ export interface UiStrings {
     visualsConfigureBtn: string;
     visualsPromote: string;
     visualsDismiss: string;
+    visualsDelete: string;
+    visualsDeleteConfirm: string;
     visualsPinned: string;
     visualsAuto: string;
     visualsManual: string;
@@ -231,6 +251,7 @@ export interface UiStrings {
     filmstripTitle: (n: number) => string;
     filmstripEmpty: string;
     annotatorTitle: string;
+    annotatorMarkupToggle: string;
     annotatorToolSelect: string;
     annotatorToolArrow: string;
     annotatorToolRect: string;
@@ -263,6 +284,25 @@ export interface UiStrings {
     reAnalyzeBtn: string;
     analysisPresetLabel: string;
     analysisPresets: Record<AnalysisPreset, string>;
+    templatesRunBtn: (count: number) => string;
+    templatesAddBtn: string;
+    templatesManageBtn: string;
+    templatesShowPrompt: string;
+    templatesHidePrompt: string;
+    templatesCustomPlaceholder: string;
+    templatesCustomTitlePlaceholder: string;
+    templatesLegacyTab: string;
+    templatesExportBtn: string;
+    templatesExportChooseBtn: string;
+    templatesExported: (dir: string) => string;
+    templatesProjectRuleBadge: (name: string) => string;
+    templatesCopiedNote: string;
+    templatesRawToggle: string;
+    templatesRenderedToggle: string;
+    templatesDeleteNote: string;
+    templatesDeleteNoteConfirm: string;
+    templatesRegenerateNote: string;
+    templatesEmptyHint: string;
     renameSpeakerHint: string;
     renameSpeakerSave: string;
     renameSpeakerCancel: string;
@@ -353,6 +393,45 @@ export interface UiStrings {
     backendCuda: string;
     backendCpu: string;
     vocabLabel: string;
+    removeFillersLabel: string;
+    removeFillersHint: string;
+    modelFilterRecommended: string;
+    modelFilterRu: string;
+    modelFilterAll: string;
+    universalEngineHeading: string;
+    universalBuiltInBadge: string;
+    customGgufLabel: string;
+    customGgufChooseBtn: string;
+    customGgufClearBtn: string;
+    modelUnloadLabel: string;
+    modelUnloadOptions: Record<"0" | "120" | "300" | "900", string>;
+    unloadNowBtn: string;
+    micHeading: string;
+    micPreferredLabel: string;
+    micClamshellLabel: string;
+    micSystemDefault: string;
+    micBluetoothWarning: string;
+    appleAiAvailable: string;
+    appleAiUnavailable: string;
+    shortcutRecordPrompt: string;
+    shortcutResetBtn: string;
+    shortcutToggleRec: string;
+    shortcutQuickSnap: string;
+    shortcutQuickAnnotate: string;
+    shortcutPauseScreen: string;
+    showGraphLabel: string;
+    showGraphHint: string;
+    autostartLabel: string;
+    startHiddenLabel: string;
+    audioFeedbackLabel: string;
+    retentionLabel: string;
+    retentionNever: string;
+    retentionDays: (days: number) => string;
+    whatsNewToggleLabel: string;
+    hookHeading: string;
+    hookEnabledLabel: string;
+    hookPathLabel: string;
+    hookPathPlaceholder: string;
     aiHeading: string;
     aiProviderLabel: string;
     aiProviders: Record<AiProvider, string>;
@@ -373,6 +452,67 @@ export interface UiStrings {
     aiAutoAnalyzeHint: string;
     aiAutoTitleLabel: string;
     aiAutoTitleHint: string;
+    aiTemplatesHeading: string;
+    aiTemplatesDesc: string;
+    aiTemplatesAddBtn: string;
+    aiTemplatesImportBtn: string;
+    aiTemplatesResetBtn: string;
+    aiTemplatesDeleteBtn: string;
+    aiTemplateNameLabel: string;
+    aiTemplateFilenameLabel: string;
+    aiTemplateDefaultLabel: string;
+    aiTemplateDefaultHint: string;
+    aiTemplatePromptLabel: string;
+    aiTemplatePromptPlaceholder: string;
+    aiExportHeading: string;
+    aiExportFolderLabel: string;
+    aiExportFolderEmpty: string;
+    aiExportChooseBtn: string;
+    aiExportClearBtn: string;
+    aiAutoExportLabel: string;
+    aiAutoExportHint: string;
+    aiTemplatesShortcutLink: string;
+    aiRulesHeading: string;
+    aiRulesDesc: string;
+    aiRulesAddBtn: string;
+    aiRulesEmpty: string;
+    aiRuleNameLabel: string;
+    aiRuleNamePlaceholder: string;
+    aiRuleKeywordsLabel: string;
+    aiRuleKeywordsPlaceholder: string;
+    aiRuleTemplatesLabel: string;
+    aiRuleFolderLabel: string;
+    aiRuleFolderEmpty: string;
+    aiRuleAutoExportLabel: string;
+    aiRuleAutoExportHint: string;
+    aiRuleDeleteBtn: string;
+    aiConfigOpenBtn: string;
+    aiConfigTitle: string;
+    aiConfigDesc: string;
+    aiConfigPlaceholder: string;
+    aiConfigRunBtn: string;
+    aiConfigRunning: string;
+    aiConfigPreviewTitle: string;
+    aiConfigApplyBtn: string;
+    aiConfigDiscardBtn: string;
+    aiConfigApplied: string;
+    aiConfigDisabledHint: string;
+    aiConfigGoToAiBtn: string;
+    aiConfigUsingModel: (model: string) => string;
+    aiManageProvidersBtn: string;
+    aiMultiKeyHint: string;
+    aiAgentHeading: string;
+    aiAgentDesc: string;
+    aiAgentCopyBtn: string;
+    aiAgentCopied: string;
+    aiAgentShowPrompt: string;
+    aiAgentHidePrompt: string;
+    aiAgentShowMcp: string;
+    aiAgentHideMcp: string;
+    mcpHeading: string;
+    mcpDesc: string;
+    mcpCopyBtn: string;
+    mcpCopied: string;
     aiTestBtn: string;
     aiTesting: string;
     aiPresetLabel: string;
@@ -421,6 +561,8 @@ export interface UiStrings {
       speech: string;
       screen: string;
       ai: string;
+      templates: string;
+      assistant: string;
       shortcuts: string;
       general: string;
       system: string;
@@ -566,6 +708,7 @@ const RU: UiStrings = {
     screenshotSaved: "Скриншот сохранён",
     annotationsSaved: "Аннотации сохранены",
     screenshotCopied: "Скриншот скопирован в буфер обмена",
+    screenshotDeleted: "Скриншот удалён",
     autoUpdating: (v) => `Автообновление до Voxi v${v}…`,
   },
   sidebar: {
@@ -584,6 +727,7 @@ const RU: UiStrings = {
     cancelBtn: "Отмена",
     renameBtn: "Переименовать",
     newRecording: "Новая запись",
+    importAudio: "Импорт аудио",
     settings: "Настройки",
     updateBadge: (v) => `Обновление v${v}`,
     searchPlaceholder: "Поиск по записям…",
@@ -603,61 +747,85 @@ const RU: UiStrings = {
     setupHintPrefix: "Запись работает сразу, а для расшифровки речи ",
     setupHintLink: "настройте локальный Whisper",
     startRecording: "Начать запись",
+    importAudio: "Импорт аудио",
     settings: "Настройки",
     setupWizard: "Мастер установки",
     activeMicLabel: (name) => `Микрофон: ${name}`,
+    dropAudioHint: "Отпустите аудиофайл для расшифровки",
   },
   onboarding: {
-    screenLabel: "Мастер установки Voxi",
+    screenLabel: "Настройка Voxi",
     skip: "Пропустить",
-    back: "← Назад",
-    next: "Далее →",
-    finish: "Перейти в Voxi",
-    startFirstRecording: "Начать первую запись",
+    back: "Назад",
+    next: "Далее",
+    finish: "Открыть Voxi",
+    startFirstRecording: "Начать запись",
     steps: [
-      "01 · Знакомство",
-      "02 · Окружение",
-      "03 · Модель",
-      "04 · Готово",
+      "Язык",
+      "Права и микрофон",
+      "Модель речи",
+      "Экран и фото",
+      "Готово",
     ],
-    welcomeTag: "01 / ЗНАКОМСТВО",
-    welcomeTitle: "Локальный рекордер созвонов без облака",
+    welcomeTitle: "Локальный рекордер созвонов",
     welcomeCopy:
-      "Voxi раздельно записывает ваш микрофон и системный звук в две дорожки FLAC и расшифровывает речь локально через whisper.cpp.",
+      "Раздельная запись микрофона и системного звука в FLAC с расшифровкой и разбором на вашем компьютере.",
     featureDualTrackTitle: "Две дорожки (Вы / Собеседник)",
-    featureDualTrackDesc: "Чёткое разделение спикеров на уровне аудио без тяжёлой диаризации.",
-    featureLocalTitle: "100% локально и приватно",
-    featureLocalDesc: "Записи, транскрипты и модели хранятся только на вашем устройстве.",
+    featureDualTrackDesc: "Спикеры разделены на уровне аудиопотоков.",
+    featureLocalTitle: "Локально на устройстве",
+    featureLocalDesc: "Аудио, скриншоты и модели хранятся только на диске.",
     languageLabel: "Язык интерфейса",
-    envTag: "02 / ПРОВЕРКА ОКРУЖЕНИЯ",
-    envTitle: "Права доступа и движок Whisper",
+    envTitle: "Права доступа и микрофон",
     envCopy:
-      "Проверяем доступ к микрофону, системному звуку и наличие локального сервера распознавания.",
-    engineReadyLabel: (path, binaryName = "whisper-server") =>
-      `${binaryName} найден${path ? `: ${path}` : ""}`,
-    engineMissingLabel: "whisper-server пока не найден",
-    macInstallHint: "На macOS с Apple Silicon установите через Homebrew: brew install whisper-cpp",
+      "Выдайте системные разрешения и выберите основной микрофон для записей.",
+    engineReadyLabel: (path, binaryName = "transcribe-cpp") =>
+      `${binaryName} готов${path ? `: ${path}` : ""}`,
+    engineMissingLabel: "Внешний сервер не найден",
+    macInstallHint: "Для legacy Whisper: brew install whisper-cpp",
     micPermissionBtn: "Доступ к микрофону",
     screenPermissionBtn: "Запись экрана и звука",
     recheckBtn: "Проверить снова",
-    envAllGood: "Окружение готово — критических проблем не найдено.",
-    modelTag: "03 / МОДЕЛЬ WHISPER",
-    modelTitle: "Выберите и загрузите модель",
+    envAllGood: "Критичных проблем не найдено.",
+    modelTitle: "Модель распознавания речи",
     modelCopy:
-      "Модель скачивается один раз и проверяется по SHA-256. Для Apple Metal или CUDA рекомендуем Large v3 Turbo.",
-    doneTag: "04 / ГОТОВО К РАБОТЕ",
-    doneTitle: "Voxi настроен и готов к созвонам",
+      "Встроенный GGUF-движок работает сразу без внешних серверов. Выберите модель и скачайте один раз.",
+    screenTitle: "Экран и скриншоты",
+    screenCopy:
+      "Настройте захват слайдов и окон во время созвонов. Вы всегда можете изменить это позже.",
+    doneTitle: "Voxi готов к работе",
     doneCopy:
-      "Вы можете начать запись прямо сейчас или перейти на главный экран — мастер всегда доступен в настройках.",
+      "Можно сразу начать запись созвона или загрузить готовый аудиофайл.",
     doneEngineLabel: "Движок",
-    doneModelLabel: "Активная модель",
-    doneModeLabel: "Режим расшифровки",
-    doneNeedsSetup: "Требуется настройка Whisper (запись аудио уже работает)",
+    doneModelLabel: "Модель",
+    doneModeLabel: "Транскрибация",
+    doneScreenLabel: "Захват экрана",
+    doneMicLabel: "Микрофон",
+    doneNeedsSetup: "Скачайте модель речи в настройках (запись аудио уже работает)",
+  },
+  whatsNew: {
+    title: (version) => `Что нового в Voxi v${version}`,
+    items: [
+      "Встроенный универсальный GGUF-движок: 15 моделей (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo, Canary, Cohere) без установки внешних серверов.",
+      "Импорт и расшифровка готовых аудио/видеофайлов (.mp3, .m4a, .mp4, .wav, .flac, .ogg) по кнопке или перетаскиванием.",
+      "Выбор микрофона, отдельный микрофон при закрытой крышке MacBook и предупреждение для Bluetooth/AirPods.",
+      "Переназначаемые глобальные шорткаты, Apple Intelligence (macOS 26+), автовыгрузка модели из RAM, удаление слов-паразитов, скрытие графа и обновлённый онбординг.",
+    ],
+    closeBtn: "Понятно",
+  },
+  audioImport: {
+    dropTitle: "Отпустите, чтобы импортировать аудио",
+    dropHint: "MP3, M4A, MP4, WAV, FLAC, OGG, AIFF, MOV",
+    imported: (count) =>
+      count > 1
+        ? `Импортировано файлов: ${count}. Идёт расшифровка…`
+        : "Аудио импортировано. Идёт расшифровка…",
+    failed: (err) => `Не удалось импортировать файл: ${err}`,
   },
   recording: {
     screenLabel: "Идёт запись",
     status: "Запись",
     liveSuffix: "· Live Whisper",
+    liveSuffixUniversal: "· Live GGUF",
     liveSuffixGigaAm: "· Live GigaAM",
     microphone: "Микрофон",
     systemAudio: "Системный звук",
@@ -687,6 +855,7 @@ const RU: UiStrings = {
   processing: {
     screenLabel: "Обработка записи",
     localWhisper: "Локальный Whisper",
+    localUniversal: "Встроенный GGUF ASR",
     localGigaAm: "Локальный GigaAM v3",
     segmentProgress: (done, total) => `Фрагмент ${done} из ${total}`,
   },
@@ -694,6 +863,7 @@ const RU: UiStrings = {
     screenLabel: "Ошибка",
     label: "Ошибка",
     newRecording: "Новая запись",
+    importAudio: "Импорт аудио",
     settings: "Настройки",
   },
   transcript: {
@@ -738,6 +908,8 @@ const RU: UiStrings = {
     visualsConfigureBtn: "Настроить экран",
     visualsPromote: "Закрепить",
     visualsDismiss: "Скрыть",
+    visualsDelete: "Удалить",
+    visualsDeleteConfirm: "Удалить?",
     visualsPinned: "Закреплён",
     visualsAuto: "Авто",
     visualsManual: "Вручную",
@@ -746,6 +918,7 @@ const RU: UiStrings = {
     filmstripTitle: (n) => `Лента экрана (${n})`,
     filmstripEmpty: "Дополнительных кадров ленты нет.",
     annotatorTitle: "Разметка скриншота",
+    annotatorMarkupToggle: "Разметка",
     annotatorToolSelect: "Выбор",
     annotatorToolArrow: "Стрелка",
     annotatorToolRect: "Рамка",
@@ -784,6 +957,27 @@ const RU: UiStrings = {
       client: "Клиент / продажи",
       interview: "Интервью / наём",
     },
+    templatesRunBtn: (count) =>
+      count > 1 ? `Запустить (${count})` : "Запустить разбор",
+    templatesAddBtn: "+ Запрос",
+    templatesManageBtn: "Настроить шаблоны",
+    templatesShowPrompt: "Промпт",
+    templatesHidePrompt: "Скрыть промпт",
+    templatesCustomPlaceholder: "Или введите свой разовый запрос к ИИ по этому звонку…",
+    templatesCustomTitlePlaceholder: "Название файла (опционально)",
+    templatesLegacyTab: "Обзор",
+    templatesExportBtn: "Экспорт .md",
+    templatesExportChooseBtn: "Выбрать папку…",
+    templatesExported: (dir) => `Файлы сохранены: ${dir}`,
+    templatesProjectRuleBadge: (name) => `Правило: ${name}`,
+    templatesCopiedNote: "Markdown скопирован в буфер",
+    templatesRawToggle: "Markdown",
+    templatesRenderedToggle: "Просмотр",
+    templatesDeleteNote: "Удалить документ",
+    templatesDeleteNoteConfirm: "Удалить?",
+    templatesRegenerateNote: "Обновить документ",
+    templatesEmptyHint:
+      "Выберите один или несколько шаблонов (например, Саммари + Таск-лист + Roadmap) или напишите свой запрос.",
     renameSpeakerHint: "Нажмите на имя спикера, чтобы переименовать во всей записи",
     renameSpeakerSave: "Сохранить имя",
     renameSpeakerCancel: "Отмена",
@@ -849,12 +1043,14 @@ const RU: UiStrings = {
     cancelDownload: "Отменить загрузку",
     asrEngineLabel: "Движок распознавания",
     asrEngines: {
-      whisper: "Whisper (RU + EN)",
-      giga_am: "Сбер GigaAM v3 (RU)",
+      universal: "Универсальный GGUF",
+      whisper: "Whisper (сервер)",
+      giga_am: "GigaAM (ONNX)",
     },
     asrEngineHints: {
-      whisper: "Универсальный мультиязычный движок (RU, EN и 90+ языков, ускорение Metal / CUDA).",
-      giga_am: "Модель Сбера с лучшим качеством русской речи и автоматической пунктуацией.",
+      universal: "Встроенный движок без установки внешних программ. 15 моделей: Parakeet, GigaAM v4, Qwen3-ASR, Whisper, Canary.",
+      whisper: "Внешний whisper-server (для совместимости с ранее скачанными моделями).",
+      giga_am: "Внешний sherpa-onnx (для совместимости с ранее скачанными ONNX-моделями).",
     },
     engineHeading: "Движок whisper.cpp",
     gigaAmHeading: "Движок sherpa-onnx (GigaAM v3)",
@@ -875,13 +1071,28 @@ const RU: UiStrings = {
     paramsHeading: "Параметры распознавания",
     modelMb: "МБ",
     modelSummary: {
+      parakeet_tdt_v3: "Быстрая и точная мультиязычная модель (25 языков, RU + EN)",
+      parakeet_ultra: "Повышенная точность Parakeet 0.6B (25 языков, RU + EN)",
+      giga_am_v4_rnnt_gguf: "Новейший Сбер GigaAM v4 для русского и английского",
+      giga_am_v3_rnnt_gguf: "Сбер GigaAM v3 с пунктуацией, встроенный GGUF",
+      giga_am_v3_ctc_gguf: "Максимально быстрый русский CTC на CPU",
+      qwen3_asr_0_6b: "Сильная мультиязычная модель (30 языков, RU + EN)",
+      qwen3_asr_1_7b: "Максимальная точность на 30 языках (лучше с GPU)",
+      canary_1b_v2: "NVIDIA Canary: 25 европейских языков и русский",
+      whisper_small_gguf: "Компактный Whisper для 99 языков на любом CPU",
+      whisper_medium_gguf: "Сбалансированный Whisper на 99 языков",
+      whisper_large_v3_turbo_gguf: "Быстрый Whisper Large v3 Turbo на 100 языков",
+      cohere_transcribe_2_nano: "Быстрая модель для английского и 13 языков",
+      cohere_transcribe_2: "Флагманская точность для 14 языков (EN/EU/CJK)",
+      sense_voice_small: "Сверхбыстрая модель для EN, ZH, JA, KO",
+      moonshine_base: "Сверхлёгкая английская модель (74 МБ)",
       base: "Быстрая, работает на любом CPU",
       small: "Баланс скорости и точности",
       large_v3_turbo: "Быстрая мультиязычная (Metal / NVIDIA CUDA)",
-      podlodka_turbo_ru: "Русский файн-тюн Whisper Large v3 Turbo (минимум искажений)",
-      large_v3: "Полная Whisper Large v3 (максимальный запас)",
-      giga_am_v3_e2e_rnnt: "Сбер E2E RNN-T с пунктуацией (лучшая точность для RU)",
-      giga_am_v3_e2e_ctc: "Сбер E2E CTC с пунктуацией (быстрая для RU на CPU)",
+      podlodka_turbo_ru: "Русский файн-тюн Whisper Large v3 Turbo",
+      large_v3: "Полная Whisper Large v3",
+      giga_am_v3_e2e_rnnt: "Сбер E2E RNN-T с пунктуацией (ONNX)",
+      giga_am_v3_e2e_ctc: "Сбер E2E CTC с пунктуацией (ONNX)",
     },
     activeBadge: "Активна",
     selectBtn: "Выбрать",
@@ -900,12 +1111,58 @@ const RU: UiStrings = {
     backendCuda: "NVIDIA CUDA",
     backendCpu: "Только CPU",
     vocabLabel: "Словарь терминов (через запятую)",
+    removeFillersLabel: "Убирать слова-паразиты",
+    removeFillersHint: "Очищает «эм», «э-э», «типа», «um», «uh» при сохранении смысла.",
+    modelFilterRecommended: "Рекомендуемые",
+    modelFilterRu: "Русский",
+    modelFilterAll: "Все (15)",
+    universalEngineHeading: "Встроенный движок transcribe-cpp",
+    universalBuiltInBadge: "Встроен",
+    customGgufLabel: "Своя GGUF-модель (опционально)",
+    customGgufChooseBtn: "Выбрать .gguf",
+    customGgufClearBtn: "Сбросить",
+    modelUnloadLabel: "Выгрузка модели из RAM",
+    modelUnloadOptions: {
+      "0": "Не выгружать",
+      "120": "Через 2 мин",
+      "300": "Через 5 мин",
+      "900": "Через 15 мин",
+    },
+    unloadNowBtn: "Выгрузить сейчас",
+    micHeading: "Микрофоны",
+    micPreferredLabel: "Основной микрофон",
+    micClamshellLabel: "При закрытом MacBook",
+    micSystemDefault: "Системный по умолчанию",
+    micBluetoothWarning:
+      "Выбран Bluetooth-микрофон: macOS снижает качество звука в наушниках во время записи. Лучше выбрать встроенный или USB-микрофон.",
+    appleAiAvailable: "Доступен на этом Mac (macOS 26+)",
+    appleAiUnavailable: "Недоступен (нужен Apple Silicon + macOS 26+)",
+    shortcutRecordPrompt: "Нажмите клавиши…",
+    shortcutResetBtn: "Сбросить стандартные",
+    shortcutToggleRec: "Старт / Стоп записи",
+    shortcutQuickSnap: "Быстрый скриншот",
+    shortcutQuickAnnotate: "Скриншот и разметка",
+    shortcutPauseScreen: "Пауза захвата экрана",
+    showGraphLabel: "Показывать граф знаний",
+    showGraphHint: "Скрывает вкладку «Граф» в сайдбаре и блок связанных звонков.",
+    autostartLabel: "Запускать при входе в систему",
+    startHiddenLabel: "Запускать свёрнутым в трей",
+    audioFeedbackLabel: "Звуковой сигнал старта и стопа записи",
+    retentionLabel: "Автоочистка старых записей",
+    retentionNever: "Хранить бессрочно",
+    retentionDays: (days) => `Удалять старше ${days} дн.`,
+    whatsNewToggleLabel: "Показывать «Что нового» после обновления",
+    hookHeading: "Скрипт-хук после расшифровки",
+    hookEnabledLabel: "Запускать скрипт после сохранения транскрипта",
+    hookPathLabel: "Путь к исполняемому файлу",
+    hookPathPlaceholder: "По умолчанию: <app_data>/hooks/transcription",
     aiHeading: "ИИ-разбор разговора",
     aiProviderLabel: "Провайдер ИИ",
     aiProviders: {
-      disabled: "Выключен",
+      disabled: "Выкл",
       local: "Локальный сервер",
       cloud: "Облачный API",
+      apple_intelligence: "Apple AI",
     },
     aiPresetsLabel: "Быстрый выбор",
     aiBaseUrlLabel: "Base URL",
@@ -924,6 +1181,76 @@ const RU: UiStrings = {
     aiAutoAnalyzeHint: "Если сервер недоступен, транскрипт всё равно сохранится без ошибок.",
     aiAutoTitleLabel: "Авто-заголовок после расшифровки",
     aiAutoTitleHint: "Генерирует короткое название звонка по транскрипту без полного разбора ИИ.",
+    aiTemplatesHeading: "Шаблоны ИИ-разбора",
+    aiTemplatesDesc:
+      "Настройте прозрачные промпты под свои файлы (саммари, таск-лист, roadmap). Можно запускать сразу несколько шаблонов по одному созвону.",
+    aiTemplatesAddBtn: "+ Шаблон",
+    aiTemplatesImportBtn: "Импорт .md",
+    aiTemplatesResetBtn: "Сбросить",
+    aiTemplatesDeleteBtn: "Удалить шаблон",
+    aiTemplateNameLabel: "Название",
+    aiTemplateFilenameLabel: "Имя файла (.md)",
+    aiTemplateDefaultLabel: "Запускать по умолчанию",
+    aiTemplateDefaultHint: "Отмечен при открытии созвона и в авто-разборе",
+    aiTemplatePromptLabel: "Инструкция (промпт) для ИИ",
+    aiTemplatePromptPlaceholder: "Опишите структуру и формат документа, который должен вернуть ИИ…",
+    aiExportHeading: "Экспорт документов (.md)",
+    aiExportFolderLabel: "Папка для сохранения заметок (например, meetings проекта)",
+    aiExportFolderEmpty: "Не выбрана — спросит при экспорте",
+    aiExportChooseBtn: "Выбрать папку…",
+    aiExportClearBtn: "Сбросить",
+    aiAutoExportLabel: "Автоэкспорт .md после разбора",
+    aiAutoExportHint: "Сразу сохранять готовые файлы в выбранную папку",
+    aiTemplatesShortcutLink: "Настроить шаблоны, правила и экспорт →",
+    aiRulesHeading: "Правила по проектам",
+    aiRulesDesc:
+      "Автоматически определяют проект по заголовку и транскрипту созвона, запускают нужные шаблоны и сохраняют копии .md в папку проекта.",
+    aiRulesAddBtn: "+ Правило",
+    aiRulesEmpty:
+      "Правил пока нет. Создайте правило вручную или настройте через вкладку «Настройка с ИИ».",
+    aiRuleNameLabel: "Проект / правило",
+    aiRuleNamePlaceholder: "Мой проект",
+    aiRuleKeywordsLabel: "Ключевые слова (через запятую)",
+    aiRuleKeywordsPlaceholder: "релиз, спринт, бэклог, клиент",
+    aiRuleTemplatesLabel: "Шаблоны для запуска",
+    aiRuleFolderLabel: "Папка для копий .md",
+    aiRuleFolderEmpty: "Общая папка экспорта",
+    aiRuleAutoExportLabel: "Автосохранять .md в эту папку",
+    aiRuleAutoExportHint: "Сразу класть готовые заметки в папку проекта после разбора",
+    aiRuleDeleteBtn: "Удалить правило",
+    aiConfigOpenBtn: "Настроить с ИИ",
+    aiConfigTitle: "Встроенный ИИ Voxi",
+    aiConfigDesc:
+      "Использует модель, уже подключённую во вкладке «ИИ-разбор». Опишите словами, что настроить — Voxi покажет список изменений до применения.",
+    aiConfigPlaceholder:
+      "Например: для созвонов по проекту Acme (релиз, спринт) запускай Саммари, Таск-лист и Roadmap и сохраняй копии в ~/Documents/meetings",
+    aiConfigRunBtn: "Предложить изменения",
+    aiConfigRunning: "Думаю…",
+    aiConfigPreviewTitle: "Предложенные изменения",
+    aiConfigApplyBtn: "Применить",
+    aiConfigDiscardBtn: "Скрыть",
+    aiConfigApplied: "Изменения применены — нажмите «Сохранить» для записи",
+    aiConfigDisabledHint:
+      "Встроенный ИИ сейчас выключен. Подключите модель во вкладке «ИИ-разбор» или воспользуйтесь блоком ниже (через ChatGPT / Claude).",
+    aiConfigGoToAiBtn: "Открыть «ИИ-разбор» →",
+    aiConfigUsingModel: (model) => model,
+    aiManageProvidersBtn: "Управление провайдерами",
+    aiMultiKeyHint:
+      "Ключи сохраняются отдельно для каждого провайдера — переключайте провайдер и модель прямо в звонке.",
+    aiAgentHeading: "Внешний ИИ-агент (Codex, Claude Code, Cursor, Antigravity)",
+    aiAgentDesc:
+      "Скопируйте промпт с инструкцией и MCP-конфигом и отправьте своему агенту вместе с задачей. Он сам подключится к Voxi --mcp и применит настройки напрямую, без кликов по окнам.",
+    aiAgentCopyBtn: "Скопировать промпт для агента",
+    aiAgentCopied: "Промпт скопирован",
+    aiAgentShowPrompt: "Показать промпт",
+    aiAgentHidePrompt: "Скрыть промпт",
+    aiAgentShowMcp: "Показать MCP-конфиг",
+    aiAgentHideMcp: "Скрыть MCP-конфиг",
+    mcpHeading: "MCP-сервер для внешних агентов",
+    mcpDesc:
+      "Подключите локальный stdio-сервер Voxi --mcp в Cursor, Claude Desktop или Antigravity, чтобы настраивать шаблоны/правила и читать заметки созвонов. API-ключи скрыты.",
+    mcpCopyBtn: "Копировать MCP-конфиг",
+    mcpCopied: "Скопировано",
     aiTestBtn: "Проверить подключение",
     aiTesting: "Проверка…",
     aiPresetLabel: "Фокус разбора по умолчанию",
@@ -984,6 +1311,8 @@ const RU: UiStrings = {
       speech: "Распознавание",
       screen: "Экран",
       ai: "ИИ-разбор",
+      templates: "Шаблоны",
+      assistant: "Настройка с ИИ",
       shortcuts: "Клавиши",
       general: "Интерфейс",
       system: "Система",
@@ -1149,6 +1478,7 @@ const EN: UiStrings = {
     screenshotSaved: "Screenshot saved",
     annotationsSaved: "Annotations saved",
     screenshotCopied: "Screenshot copied to clipboard",
+    screenshotDeleted: "Screenshot deleted",
     autoUpdating: (v) => `Auto-updating Voxi to v${v}…`,
   },
   sidebar: {
@@ -1167,6 +1497,7 @@ const EN: UiStrings = {
     cancelBtn: "Cancel",
     renameBtn: "Rename",
     newRecording: "New Recording",
+    importAudio: "Import Audio",
     settings: "Settings",
     updateBadge: (v) => `Update v${v}`,
     searchPlaceholder: "Filter calls…",
@@ -1187,61 +1518,85 @@ const EN: UiStrings = {
     setupHintPrefix: "Recording works out of the box. For transcription, ",
     setupHintLink: "configure local Whisper",
     startRecording: "Start Recording",
+    importAudio: "Import Audio",
     settings: "Settings",
     setupWizard: "Setup Wizard",
     activeMicLabel: (name) => `Mic: ${name}`,
+    dropAudioHint: "Drop audio file to transcribe",
   },
   onboarding: {
-    screenLabel: "Voxi Setup Wizard",
+    screenLabel: "Voxi Setup",
     skip: "Skip",
-    back: "← Back",
-    next: "Next →",
+    back: "Back",
+    next: "Next",
     finish: "Open Voxi",
-    startFirstRecording: "Start First Recording",
+    startFirstRecording: "Start Recording",
     steps: [
-      "01 · Welcome",
-      "02 · Environment",
-      "03 · Model",
-      "04 · Ready",
+      "Language",
+      "Permissions & Mic",
+      "Speech Model",
+      "Screen & Photos",
+      "Ready",
     ],
-    welcomeTag: "01 / WELCOME",
-    welcomeTitle: "Private dual-track call recorder",
+    welcomeTitle: "Private call recorder",
     welcomeCopy:
-      "Voxi captures your microphone and system audio into separate FLAC tracks and transcribes speech locally via whisper.cpp.",
+      "Separate microphone and system FLAC tracks with on-device transcription and AI notes.",
     featureDualTrackTitle: "Dual tracks (You / Other)",
-    featureDualTrackDesc: "Clean speaker separation straight from audio routing without heavy diarization.",
-    featureLocalTitle: "100% local & private",
-    featureLocalDesc: "Recordings, transcripts, and models stay strictly on your machine.",
+    featureDualTrackDesc: "Speakers stay separated straight from audio routing.",
+    featureLocalTitle: "Local by default",
+    featureLocalDesc: "Audio, screenshots, and models stay on your drive.",
     languageLabel: "Interface language",
-    envTag: "02 / ENVIRONMENT CHECK",
-    envTitle: "Permissions & Whisper engine",
+    envTitle: "Permissions & microphone",
     envCopy:
-      "Verify microphone access, system audio capture, and local speech engine availability.",
-    engineReadyLabel: (path, binaryName = "whisper-server") =>
-      `${binaryName} detected${path ? `: ${path}` : ""}`,
-    engineMissingLabel: "whisper-server not detected yet",
-    macInstallHint: "On Apple Silicon macOS, install via Homebrew: brew install whisper-cpp",
+      "Grant system permissions and choose your primary recording microphone.",
+    engineReadyLabel: (path, binaryName = "transcribe-cpp") =>
+      `${binaryName} ready${path ? `: ${path}` : ""}`,
+    engineMissingLabel: "External server not found",
+    macInstallHint: "For legacy Whisper: brew install whisper-cpp",
     micPermissionBtn: "Microphone Access",
     screenPermissionBtn: "Screen & System Audio",
     recheckBtn: "Re-check",
-    envAllGood: "Environment looks good — no issues detected.",
-    modelTag: "03 / WHISPER MODEL",
-    modelTitle: "Choose & download a model",
+    envAllGood: "No blocking issues detected.",
+    modelTitle: "Speech recognition model",
     modelCopy:
-      "Downloaded once with SHA-256 verification. Large v3 Turbo is recommended for Apple Metal or CUDA.",
-    doneTag: "04 / ALL SET",
-    doneTitle: "Voxi is ready for your calls",
+      "Built-in GGUF engine runs with zero external binaries. Pick a model and download once.",
+    screenTitle: "Screen & screenshots",
+    screenCopy:
+      "Configure slide and window capture during calls. You can adjust this anytime in Settings.",
+    doneTitle: "Voxi is ready",
     doneCopy:
-      "Start a recording right away or head to the main screen — you can reopen this wizard anytime.",
+      "Start a live recording now or import an existing audio file.",
     doneEngineLabel: "Engine",
-    doneModelLabel: "Active model",
-    doneModeLabel: "Transcription mode",
-    doneNeedsSetup: "Whisper setup pending (audio recording already works)",
+    doneModelLabel: "Model",
+    doneModeLabel: "Transcription",
+    doneScreenLabel: "Screen capture",
+    doneMicLabel: "Microphone",
+    doneNeedsSetup: "Download a speech model in Settings (audio recording already works)",
+  },
+  whatsNew: {
+    title: (version) => `What's new in Voxi v${version}`,
+    items: [
+      "Built-in universal GGUF engine with 15 curated models (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo, Canary, Cohere) and zero external binaries.",
+      "Import & transcribe audio/video files (.mp3, .m4a, .mp4, .wav, .flac, .ogg) via button or drag-and-drop.",
+      "Microphone & clamshell-lid picker with Bluetooth/AirPods audio quality notice.",
+      "Customizable global shortcuts, Apple Intelligence (macOS 26+), idle RAM model unloading, filler removal, Hide Graph toggle, and upgraded Onboarding.",
+    ],
+    closeBtn: "Got it",
+  },
+  audioImport: {
+    dropTitle: "Drop to import audio",
+    dropHint: "MP3, M4A, MP4, WAV, FLAC, OGG, AIFF, MOV",
+    imported: (count) =>
+      count > 1
+        ? `Imported ${count} files. Transcribing…`
+        : "Audio imported. Transcribing…",
+    failed: (err) => `Failed to import audio: ${err}`,
   },
   recording: {
     screenLabel: "Recording in progress",
     status: "Recording",
     liveSuffix: "· Live Whisper",
+    liveSuffixUniversal: "· Live GGUF",
     liveSuffixGigaAm: "· Live GigaAM",
     microphone: "Microphone",
     systemAudio: "System Audio",
@@ -1271,6 +1626,7 @@ const EN: UiStrings = {
   processing: {
     screenLabel: "Processing recording",
     localWhisper: "Local Whisper",
+    localUniversal: "Built-in GGUF ASR",
     localGigaAm: "Local GigaAM v3",
     segmentProgress: (done, total) => `Segment ${done} of ${total}`,
   },
@@ -1278,6 +1634,7 @@ const EN: UiStrings = {
     screenLabel: "Error",
     label: "Error",
     newRecording: "New Recording",
+    importAudio: "Import Audio",
     settings: "Settings",
   },
   transcript: {
@@ -1322,6 +1679,8 @@ const EN: UiStrings = {
     visualsConfigureBtn: "Screen Settings",
     visualsPromote: "Pin",
     visualsDismiss: "Dismiss",
+    visualsDelete: "Delete",
+    visualsDeleteConfirm: "Delete?",
     visualsPinned: "Pinned",
     visualsAuto: "Auto",
     visualsManual: "Manual",
@@ -1330,6 +1689,7 @@ const EN: UiStrings = {
     filmstripTitle: (n) => `Screen Filmstrip (${n})`,
     filmstripEmpty: "No extra filmstrip frames.",
     annotatorTitle: "Screenshot Markup",
+    annotatorMarkupToggle: "Markup",
     annotatorToolSelect: "Select",
     annotatorToolArrow: "Arrow",
     annotatorToolRect: "Rect",
@@ -1368,6 +1728,27 @@ const EN: UiStrings = {
       client: "Client / Sales",
       interview: "Interview / Hiring",
     },
+    templatesRunBtn: (count) =>
+      count > 1 ? `Run (${count})` : "Run AI Analysis",
+    templatesAddBtn: "+ Prompt",
+    templatesManageBtn: "Manage templates",
+    templatesShowPrompt: "Prompt",
+    templatesHidePrompt: "Hide prompt",
+    templatesCustomPlaceholder: "Or enter a one-off custom prompt for this call…",
+    templatesCustomTitlePlaceholder: "Document title (optional)",
+    templatesLegacyTab: "Overview",
+    templatesExportBtn: "Export .md",
+    templatesExportChooseBtn: "Choose folder…",
+    templatesExported: (dir) => `Exported to ${dir}`,
+    templatesProjectRuleBadge: (name) => `Rule: ${name}`,
+    templatesCopiedNote: "Markdown copied to clipboard",
+    templatesRawToggle: "Markdown",
+    templatesRenderedToggle: "Preview",
+    templatesDeleteNote: "Delete document",
+    templatesDeleteNoteConfirm: "Delete?",
+    templatesRegenerateNote: "Regenerate document",
+    templatesEmptyHint:
+      "Pick one or more templates (e.g. Summary + Tasks + Roadmap) or write a custom prompt.",
     renameSpeakerHint: "Click a speaker name to rename across this recording",
     renameSpeakerSave: "Save name",
     renameSpeakerCancel: "Cancel",
@@ -1433,12 +1814,14 @@ const EN: UiStrings = {
     cancelDownload: "Cancel download",
     asrEngineLabel: "Speech Recognition Engine",
     asrEngines: {
-      whisper: "Whisper (RU + EN)",
-      giga_am: "Sber GigaAM v3 (RU)",
+      universal: "Universal GGUF",
+      whisper: "Whisper (Server)",
+      giga_am: "GigaAM (ONNX)",
     },
     asrEngineHints: {
-      whisper: "Multilingual engine (90+ languages, Metal / CUDA GPU acceleration).",
-      giga_am: "Sber Conformer model with top Russian accuracy and automatic punctuation.",
+      universal: "Built-in engine with zero external binaries. 15 models: Parakeet, GigaAM v4, Qwen3-ASR, Whisper, Canary.",
+      whisper: "External whisper-server (backwards compatibility with existing models).",
+      giga_am: "External sherpa-onnx (backwards compatibility with existing ONNX models).",
     },
     engineHeading: "whisper.cpp Engine",
     gigaAmHeading: "sherpa-onnx Engine (GigaAM v3)",
@@ -1459,13 +1842,28 @@ const EN: UiStrings = {
     paramsHeading: "Transcription Options",
     modelMb: "MB",
     modelSummary: {
+      parakeet_tdt_v3: "Fast multilingual model (25 languages incl. RU & EN)",
+      parakeet_ultra: "Higher-accuracy Parakeet 0.6B (25 languages)",
+      giga_am_v4_rnnt_gguf: "Latest Sber GigaAM v4 for Russian & English",
+      giga_am_v3_rnnt_gguf: "Sber GigaAM v3 Russian with punctuation (GGUF)",
+      giga_am_v3_ctc_gguf: "Fastest Russian CPU CTC model (GGUF)",
+      qwen3_asr_0_6b: "Strong multilingual ASR (30 languages incl. RU & EN)",
+      qwen3_asr_1_7b: "Highest multilingual accuracy in 30 languages (best on GPU)",
+      canary_1b_v2: "NVIDIA Canary: 25 European languages + Russian",
+      whisper_small_gguf: "Compact 99-language Whisper running natively",
+      whisper_medium_gguf: "Balanced 99-language Whisper running natively",
+      whisper_large_v3_turbo_gguf: "Fast 100-language Whisper Large v3 Turbo",
+      cohere_transcribe_2_nano: "Fast 14-language English & European model",
+      cohere_transcribe_2: "Flagship 14-language accuracy (EN/EU/CJK)",
+      sense_voice_small: "Ultra-fast EN, ZH, JA, KO model",
+      moonshine_base: "Tiny English-only model (74 MB)",
       base: "Fastest on any CPU",
       small: "Balanced speed and accuracy",
       large_v3_turbo: "Fast multilingual balance (Metal / NVIDIA CUDA)",
       podlodka_turbo_ru: "Russian fine-tune of Whisper Large v3 Turbo",
       large_v3: "Full Whisper Large v3 for maximum quality",
-      giga_am_v3_e2e_rnnt: "Sber E2E RNN-T with punctuation (best RU accuracy)",
-      giga_am_v3_e2e_ctc: "Sber E2E CTC with punctuation (fast RU on CPU)",
+      giga_am_v3_e2e_rnnt: "Sber E2E RNN-T with punctuation (ONNX)",
+      giga_am_v3_e2e_ctc: "Sber E2E CTC with punctuation (ONNX)",
     },
     activeBadge: "Active",
     selectBtn: "Select",
@@ -1484,12 +1882,58 @@ const EN: UiStrings = {
     backendCuda: "NVIDIA CUDA",
     backendCpu: "CPU only",
     vocabLabel: "Custom Vocabulary (comma-separated)",
+    removeFillersLabel: "Remove filler words",
+    removeFillersHint: "Strips hesitation fillers (um, uh, эм, э-э) while keeping meaning.",
+    modelFilterRecommended: "Recommended",
+    modelFilterRu: "Russian",
+    modelFilterAll: "All (15)",
+    universalEngineHeading: "Built-in transcribe-cpp Engine",
+    universalBuiltInBadge: "Built-in",
+    customGgufLabel: "Custom GGUF model (optional)",
+    customGgufChooseBtn: "Choose .gguf",
+    customGgufClearBtn: "Clear",
+    modelUnloadLabel: "Auto-unload model from RAM",
+    modelUnloadOptions: {
+      "0": "Never unload",
+      "120": "After 2 min",
+      "300": "After 5 min",
+      "900": "After 15 min",
+    },
+    unloadNowBtn: "Unload now",
+    micHeading: "Microphones",
+    micPreferredLabel: "Primary microphone",
+    micClamshellLabel: "Clamshell mode (lid closed)",
+    micSystemDefault: "System default",
+    micBluetoothWarning:
+      "Bluetooth headset mic selected: macOS drops headphone audio quality while recording. Use the built-in or USB mic instead.",
+    appleAiAvailable: "Available on this Mac (macOS 26+)",
+    appleAiUnavailable: "Unavailable (requires Apple Silicon + macOS 26+)",
+    shortcutRecordPrompt: "Press keys…",
+    shortcutResetBtn: "Reset defaults",
+    shortcutToggleRec: "Start / Stop recording",
+    shortcutQuickSnap: "Quick screenshot",
+    shortcutQuickAnnotate: "Snap & Quick Annotate",
+    shortcutPauseScreen: "Pause screen capture",
+    showGraphLabel: "Show Knowledge Graph",
+    showGraphHint: "Hides the Graph tab in the sidebar and Related Calls in transcripts.",
+    autostartLabel: "Launch at login",
+    startHiddenLabel: "Start minimized to tray",
+    audioFeedbackLabel: "Play sound on recording start/stop",
+    retentionLabel: "Auto-delete old recordings",
+    retentionNever: "Keep forever",
+    retentionDays: (days) => `Delete older than ${days}d`,
+    whatsNewToggleLabel: "Show What's New after updates",
+    hookHeading: "Post-transcription hook",
+    hookEnabledLabel: "Run executable script after saving transcript",
+    hookPathLabel: "Script path",
+    hookPathPlaceholder: "Default: <app_data>/hooks/transcription",
     aiHeading: "AI Conversation Summary",
     aiProviderLabel: "AI Provider",
     aiProviders: {
-      disabled: "Disabled",
+      disabled: "Off",
       local: "Local Server",
       cloud: "Cloud API",
+      apple_intelligence: "Apple AI",
     },
     aiPresetsLabel: "Quick Presets",
     aiBaseUrlLabel: "Base URL",
@@ -1508,6 +1952,76 @@ const EN: UiStrings = {
     aiAutoAnalyzeHint: "Transcript still saves cleanly if the AI server is offline.",
     aiAutoTitleLabel: "Auto-title after transcription",
     aiAutoTitleHint: "Generates a concise call title from the transcript without running full AI analysis.",
+    aiTemplatesHeading: "AI Analysis Templates",
+    aiTemplatesDesc:
+      "Configure transparent prompts for your output files (summary, task list, roadmap). Run multiple templates on the same call.",
+    aiTemplatesAddBtn: "+ Template",
+    aiTemplatesImportBtn: "Import .md",
+    aiTemplatesResetBtn: "Reset",
+    aiTemplatesDeleteBtn: "Delete template",
+    aiTemplateNameLabel: "Name",
+    aiTemplateFilenameLabel: "Filename (.md)",
+    aiTemplateDefaultLabel: "Run by default",
+    aiTemplateDefaultHint: "Pre-selected on calls and used for auto-analysis",
+    aiTemplatePromptLabel: "Prompt instructions for AI",
+    aiTemplatePromptPlaceholder: "Describe the structure and format you want the AI to output…",
+    aiExportHeading: "Markdown Export (.md)",
+    aiExportFolderLabel: "Export folder (e.g. your project meetings/ directory)",
+    aiExportFolderEmpty: "Not set — asks when exporting",
+    aiExportChooseBtn: "Choose folder…",
+    aiExportClearBtn: "Clear",
+    aiAutoExportLabel: "Auto-export .md after analysis",
+    aiAutoExportHint: "Automatically write generated files to the selected folder",
+    aiTemplatesShortcutLink: "Configure templates, project rules & export →",
+    aiRulesHeading: "Project Routing Rules",
+    aiRulesDesc:
+      "Automatically match calls by title or transcript keywords, run project-specific templates, and export .md copies into the project folder.",
+    aiRulesAddBtn: "+ Rule",
+    aiRulesEmpty:
+      "No rules yet. Create one manually or use the AI Setup tab.",
+    aiRuleNameLabel: "Project / rule name",
+    aiRuleNamePlaceholder: "My Project",
+    aiRuleKeywordsLabel: "Match keywords (comma-separated)",
+    aiRuleKeywordsPlaceholder: "release, sprint, backlog, client",
+    aiRuleTemplatesLabel: "Templates to run",
+    aiRuleFolderLabel: "Export folder for .md copies",
+    aiRuleFolderEmpty: "Use global export folder",
+    aiRuleAutoExportLabel: "Auto-export .md into this folder",
+    aiRuleAutoExportHint: "Automatically write generated notes after analysis",
+    aiRuleDeleteBtn: "Delete rule",
+    aiConfigOpenBtn: "Configure with AI",
+    aiConfigTitle: "Built-in Voxi AI",
+    aiConfigDesc:
+      "Uses the model already connected in AI Summary. Describe what you want in plain language — Voxi previews changes before applying.",
+    aiConfigPlaceholder:
+      "Example: for Acme project calls (release, sprint), run Summary, Task List and Roadmap and export copies to ~/Documents/meetings",
+    aiConfigRunBtn: "Preview changes",
+    aiConfigRunning: "Thinking…",
+    aiConfigPreviewTitle: "Proposed changes",
+    aiConfigApplyBtn: "Apply",
+    aiConfigDiscardBtn: "Dismiss",
+    aiConfigApplied: "Applied to draft — click Save Changes to persist",
+    aiConfigDisabledHint:
+      "Built-in AI is currently off. Connect a model in AI Summary or use the ChatGPT / Claude prompt block below.",
+    aiConfigGoToAiBtn: "Open AI Summary →",
+    aiConfigUsingModel: (model) => model,
+    aiManageProvidersBtn: "Manage providers",
+    aiMultiKeyHint:
+      "API keys are saved separately per provider — switch providers and models directly inside any call.",
+    aiAgentHeading: "External AI Agent (Codex, Claude Code, Cursor, Antigravity)",
+    aiAgentDesc:
+      "Copy a ready-made handoff prompt with MCP setup and tool instructions. Send it to your coding agent with what you want to configure — it connects to Voxi --mcp and updates settings directly without GUI clicking.",
+    aiAgentCopyBtn: "Copy agent prompt",
+    aiAgentCopied: "Prompt copied",
+    aiAgentShowPrompt: "Show prompt",
+    aiAgentHidePrompt: "Hide prompt",
+    aiAgentShowMcp: "Show MCP config",
+    aiAgentHideMcp: "Hide MCP config",
+    mcpHeading: "MCP Server for External Agents",
+    mcpDesc:
+      "Connect the local stdio server Voxi --mcp in Cursor, Claude Desktop, or Antigravity to manage templates, project rules, and meeting notes. API keys are redacted.",
+    mcpCopyBtn: "Copy MCP Config",
+    mcpCopied: "Copied",
     aiTestBtn: "Test AI Connection",
     aiTesting: "Testing…",
     aiPresetLabel: "Default analysis preset",
@@ -1568,6 +2082,8 @@ const EN: UiStrings = {
       speech: "Speech & Whisper",
       screen: "Screen",
       ai: "AI Summary",
+      templates: "Templates",
+      assistant: "AI Setup",
       shortcuts: "Shortcuts",
       general: "General",
       system: "System",

@@ -24,7 +24,7 @@ use crate::{
 const AUTO_POLL_MS: u64 = 2_000;
 const SETTLE_POLL_MS: u64 = 1_000;
 const MAX_FRAMES_PER_HOUR: usize = 300;
-const JPEG_QUALITY: u8 = 84;
+const JPEG_QUALITY: u8 = 92;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpoolVisualFrame {

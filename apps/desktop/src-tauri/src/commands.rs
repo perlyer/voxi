@@ -7,11 +7,11 @@ use voxi_whisper::{ModelId, WindowsEngineKind};
 
 use crate::{
     ai::{
-        probe_local_servers, test_connection as run_ai_connection_test, AiConnectionCheck,
-        AiSettings, AnalysisPreset, AskAnswer, AskHistoryTurn, LocalAiProbe,
+        probe_local_servers, test_connection as run_ai_connection_test, AiConfigProposal,
+        AiConnectionCheck, AiSettings, AnalysisPreset, AskAnswer, AskHistoryTurn, LocalAiProbe,
     },
     graph::{KnowledgeGraphView, ObsidianExportResult},
-    platform::{self, UpdateCheckResult},
+    platform::{self, AudioInputDevice, UpdateCheckResult},
     state::{AppBackend, AppSettings, DesktopViewState, StorageItem},
 };
 
@@ -47,6 +47,129 @@ pub async fn analyze_recording(
     preset: Option<AnalysisPreset>,
 ) -> Result<DesktopViewState, String> {
     backend.analyze_recording(conversation_id, preset)
+}
+
+#[tauri::command]
+pub async fn run_ai_templates(
+    backend: Backend<'_>,
+    conversation_id: String,
+    template_ids: Vec<String>,
+    custom_prompt: Option<String>,
+    custom_title: Option<String>,
+) -> Result<DesktopViewState, String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || {
+        backend.run_ai_templates(conversation_id, template_ids, custom_prompt, custom_title)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn delete_ai_note(
+    backend: Backend<'_>,
+    conversation_id: String,
+    note_id: String,
+) -> Result<DesktopViewState, String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.delete_ai_note(conversation_id, note_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn export_ai_notes(
+    backend: Backend<'_>,
+    conversation_id: String,
+    target_dir: Option<String>,
+) -> Result<String, String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.export_ai_notes(conversation_id, target_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn propose_ai_config(
+    backend: Backend<'_>,
+    instruction: String,
+    ai_override: Option<AiSettings>,
+) -> Result<AiConfigProposal, String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.propose_ai_config(instruction, ai_override))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_ai_config_prompt(
+    backend: Backend<'_>,
+    ui_language: Option<String>,
+) -> Result<String, String> {
+    Ok(backend.build_ai_config_prompt(ui_language))
+}
+
+#[tauri::command]
+pub async fn preview_ai_config_patch(
+    backend: Backend<'_>,
+    raw_json: String,
+) -> Result<AiConfigProposal, String> {
+    backend.preview_ai_config_patch(raw_json)
+}
+
+#[tauri::command]
+pub async fn get_mcp_config_snippet() -> Result<String, String> {
+    Ok(crate::mcp::build_mcp_client_config_json())
+}
+
+#[tauri::command]
+pub async fn pick_export_folder(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let path = folder
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let _ = tx.send(path);
+    });
+    rx.await.map_err(|_| "Folder picker canceled".to_owned())
+}
+
+#[derive(serde::Serialize)]
+pub struct ImportedTemplateFile {
+    pub name: String,
+    pub filename: String,
+    pub content: String,
+}
+
+#[tauri::command]
+pub async fn pick_template_markdown(
+    app: AppHandle,
+) -> Result<Option<ImportedTemplateFile>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Markdown / Text", &["md", "txt"])
+        .pick_file(move |file| {
+            let path = file.and_then(|f| f.into_path().ok());
+            let _ = tx.send(path);
+        });
+    let Some(path) = rx.await.map_err(|_| "File picker canceled".to_owned())? else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&path).map_err(|e| format!("Read template file: {e}"))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("template")
+        .to_owned();
+    let filename = crate::ai::sanitize_template_filename(&stem, "template");
+    Ok(Some(ImportedTemplateFile {
+        name: stem,
+        filename,
+        content,
+    }))
 }
 
 #[tauri::command]
@@ -131,6 +254,90 @@ pub async fn get_default_microphone() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+pub async fn list_audio_inputs() -> Result<Vec<AudioInputDevice>, String> {
+    tokio::task::spawn_blocking(platform::list_audio_inputs)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn import_audio_files(
+    backend: Backend<'_>,
+    paths: Vec<String>,
+) -> Result<DesktopViewState, String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.import_audio_files(paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_and_import_audio_files(
+    app: AppHandle,
+    backend: Backend<'_>,
+) -> Result<Option<DesktopViewState>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter(
+            "Audio & Video",
+            &[
+                "mp3", "m4a", "mp4", "wav", "flac", "ogg", "aiff", "aac", "mov",
+            ],
+        )
+        .pick_files(move |files| {
+            let paths: Vec<String> = files
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|fp| fp.into_path().ok().map(|p| p.display().to_string()))
+                .collect();
+            let _ = tx.send(paths);
+        });
+
+    let paths = rx.await.map_err(|e| e.to_string())?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let backend = Arc::clone(backend.inner());
+    let view = tokio::task::spawn_blocking(move || backend.import_audio_files(paths))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(Some(view))
+}
+
+#[tauri::command]
+pub async fn pick_custom_gguf_model(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("GGUF Model", &["gguf", "bin"])
+        .pick_file(move |file| {
+            let path = file.and_then(|fp| fp.into_path().ok());
+            let _ = tx.send(path);
+        });
+
+    let Some(path) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if !voxi_whisper::is_valid_gguf_file(&path) {
+        return Err("Selected file is not a valid GGUF model (missing GGUF header)".to_owned());
+    }
+    Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
+pub async fn unload_asr_model(backend: Backend<'_>) -> Result<(), String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.unload_asr_model())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn select_recording(
     backend: Backend<'_>,
     conversation_id: String,
@@ -208,7 +415,9 @@ pub async fn update_settings(
         &app,
         view.settings.global_shortcut_enabled,
         view.settings.screen_capture.mode != ScreenCaptureMode::Off,
+        &view.settings.shortcuts,
     );
+    crate::sync_autostart(&app, view.settings.autostart_enabled);
     Ok(view)
 }
 
@@ -257,6 +466,18 @@ pub async fn set_screenshot_status(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn delete_screenshot(
+    backend: Backend<'_>,
+    conversation_id: String,
+    screenshot_id: String,
+) -> Result<DesktopViewState, String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.delete_screenshot(conversation_id, screenshot_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

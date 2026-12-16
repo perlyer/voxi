@@ -6,6 +6,7 @@ import ScreenCaptureKit
 import Vision
 
 private let voxiScreenCaptureQueue = DispatchQueue(label: "io.github.perlyer.voxi.screen-capture", qos: .utility)
+private let voxiCaptureBlackColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
 
 private actor ShareableContentCache {
     private var cached: SCShareableContent?
@@ -52,6 +53,81 @@ private func parseExcludedApps(_ raw: UnsafePointer<CChar>?) -> [String] {
         }
     }
     return result
+}
+
+private let systemOverlayApps: Set<String> = [
+    "usernotificationcenter",
+    "notificationcenter",
+    "controlcenter",
+    "spotlight",
+    "dock",
+    "windowmanager",
+    "screensaverengine",
+    "systemuiserver",
+    "loginwindow",
+]
+
+private func isSystemOverlayApp(appName: String?, bundleId: String?) -> Bool {
+    if let appName {
+        let lower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if systemOverlayApps.contains(lower) {
+            return true
+        }
+    }
+    if let bundleId {
+        let lower = bundleId.lowercased()
+        if lower.hasPrefix("com.apple.notificationcenter")
+            || lower.hasPrefix("com.apple.controlcenter")
+            || lower.hasPrefix("com.apple.spotlight")
+            || lower.hasPrefix("com.apple.usernotificationcenter")
+            || lower == "com.apple.dock"
+            || lower == "com.apple.systemuiserver"
+        {
+            return true
+        }
+    }
+    return false
+}
+
+private func backingScaleForRect(_ rect: CGRect) -> Double? {
+    guard rect.width > 1.0, rect.height > 1.0 else {
+        return nil
+    }
+    var bestScale: Double?
+    var bestArea: CGFloat = 0
+    for screen in NSScreen.screens {
+        guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            continue
+        }
+        let cgBounds = CGDisplayBounds(CGDirectDisplayID(num.uint32Value))
+        let inter = cgBounds.intersection(rect)
+        if !inter.isNull {
+            let area = inter.width * inter.height
+            if area > bestArea {
+                bestArea = area
+                bestScale = Double(screen.backingScaleFactor)
+            }
+        }
+    }
+    return bestScale
+}
+
+private func bestDisplayForRect(_ rect: CGRect, displays: [SCDisplay]) -> SCDisplay? {
+    guard !displays.isEmpty else { return nil }
+    guard rect.width > 1.0, rect.height > 1.0 else { return displays.first }
+    var bestDisplay = displays.first
+    var bestArea: CGFloat = -1
+    for display in displays {
+        let inter = display.frame.intersection(rect)
+        if !inter.isNull {
+            let area = inter.width * inter.height
+            if area > bestArea {
+                bestArea = area
+                bestDisplay = display
+            }
+        }
+    }
+    return bestDisplay
 }
 
 private func isVoxiApp(appName: String?, bundleId: String?) -> Bool {
@@ -104,7 +180,7 @@ private func frontmostWindowMetadata() -> FrontmostWindowMeta? {
     let frontPid = frontApp?.processIdentifier
     let frontName = frontApp?.localizedName
     let frontBundle = frontApp?.bundleIdentifier
-    let frontIsVoxi = isVoxiApp(appName: frontName, bundleId: frontBundle)
+    let frontIsVoxi = isVoxiApp(appName: frontName, bundleId: frontBundle) || isSystemOverlayApp(appName: frontName, bundleId: frontBundle)
 
     guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return nil
@@ -127,7 +203,7 @@ private func frontmostWindowMetadata() -> FrontmostWindowMeta? {
             let running = NSRunningApplication(processIdentifier: ownerPid)
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? running?.localizedName
             let bundleId = running?.bundleIdentifier
-            if isVoxiApp(appName: ownerName, bundleId: bundleId) { continue }
+            if isVoxiApp(appName: ownerName, bundleId: bundleId) || isSystemOverlayApp(appName: ownerName, bundleId: bundleId) { continue }
             let title = entry[kCGWindowName as String] as? String
             return FrontmostWindowMeta(
                 windowID: wid,
@@ -209,7 +285,7 @@ private func renderRgba8(_ cgImage: CGImage, maxDimension: UInt32) -> (width: UI
     let drawRect = CGRect(x: 0, y: 0, width: dstW, height: dstH)
     ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
     ctx.fill(drawRect)
-    ctx.interpolationQuality = .high
+    ctx.interpolationQuality = (dstW == srcW && dstH == srcH) ? .none : .high
     ctx.draw(cgImage, in: drawRect)
     return (UInt32(dstW), UInt32(dstH), rawPtr, byteCount)
 }
@@ -273,6 +349,7 @@ public func voxiScreenCaptureFrameImpl(
                 var targetH = 1080
 
                 var isSingleWindow = false
+                var targetBounds = frontMeta?.bounds ?? .zero
                 if scopeActiveWindow, let meta = frontMeta, meta.windowID != kCGNullWindowID {
                     var scWindow = content.windows.first(where: { $0.windowID == meta.windowID })
                     if scWindow == nil {
@@ -291,13 +368,14 @@ public func voxiScreenCaptureFrameImpl(
                         outcome.windowTitle = winTitle
                         filter = SCContentFilter(desktopIndependentWindow: scWindow)
                         isSingleWindow = true
+                        targetBounds = scWindow.frame
                         targetW = max(1, Int(scWindow.frame.width.rounded()))
                         targetH = max(1, Int(scWindow.frame.height.rounded()))
                     }
                 }
 
                 if filter == nil {
-                    guard let display = content.displays.first else {
+                    guard let display = bestDisplayForRect(targetBounds, displays: content.displays) else {
                         outcome.code = -3
                         return
                     }
@@ -310,6 +388,7 @@ public func voxiScreenCaptureFrameImpl(
                         )
                     }
                     filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+                    targetBounds = display.frame
                     targetW = max(1, display.width)
                     targetH = max(1, display.height)
                 }
@@ -318,17 +397,27 @@ public func voxiScreenCaptureFrameImpl(
                     outcome.code = -3
                     return
                 }
-                let pixelScale = max(1.0, Double(activeFilter.pointPixelScale))
+                let filterScale = Double(activeFilter.pointPixelScale)
+                // Always trust the exact backingScaleFactor of the display holding the window/display:
+                // SCContentFilter.pointPixelScale can mistakenly report 2.0 from a built-in Retina display
+                // for a window on a 1x external monitor, causing oversized IOSurface buffers with VRAM garbage.
+                let pixelScale = max(1.0, backingScaleForRect(targetBounds) ?? filterScale)
                 let contentRect = activeFilter.contentRect
                 let srcW = contentRect.width > 1.0 ? Double(contentRect.width) * pixelScale : Double(targetW) * pixelScale
                 let srcH = contentRect.height > 1.0 ? Double(contentRect.height) * pixelScale : Double(targetH) * pixelScale
                 let cap = max(64.0, Double(maxDimension))
                 let scale = max(srcW, srcH) > cap ? cap / max(srcW, srcH) : 1.0
 
+                let rawW = max(2, Int((srcW * scale).rounded()))
+                let rawH = max(2, Int((srcH * scale).rounded()))
+                let evenW = max(2, rawW & ~1)
+                let evenH = max(2, rawH & ~1)
+
                 let config = SCStreamConfiguration()
-                config.width = max(1, Int((srcW * scale).rounded()))
-                config.height = max(1, Int((srcH * scale).rounded()))
+                config.width = evenW
+                config.height = evenH
                 config.scalesToFit = true
+                config.backgroundColor = voxiCaptureBlackColor
                 config.showsCursor = false
                 config.captureResolution = .best
                 if isSingleWindow {

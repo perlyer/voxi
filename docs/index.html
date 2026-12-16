@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Voxi — Privacy-First Local Call &amp; Screen Meeting Recorder with Whisper, GigaAM v3 &amp; Obsidian</title>
-  <meta name="description" content="Record Zoom, Google Meet, Microsoft Teams &amp; Discord calls locally without bots. Smart low-memory screen capture, screenshot markup &amp; redaction, 100% offline Whisper.cpp &amp; GigaAM v3 transcription, local LLM notes, and Obsidian export." />
+  <title>Voxi — Privacy-First Local Call &amp; Screen Meeting Recorder with Built-in GGUF ASR &amp; Obsidian</title>
+  <meta name="description" content="Record Zoom, Google Meet, Microsoft Teams &amp; Discord calls locally without bots. Built-in 15-model GGUF transcription (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), audio/video import, smart screen capture &amp; markup, local LLM / Apple Intelligence notes, and Obsidian export." />
   <link rel="canonical" href="https://perlyer.github.io/voxi/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://perlyer.github.io/voxi/" />
@@ -24,7 +24,7 @@
     "name": "Voxi",
     "operatingSystem": "macOS, Windows, Linux",
     "applicationCategory": "ProductivityApplication",
-    "softwareVersion": "0.4.1",
+    "softwareVersion": "0.5.0",
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://perlyer.github.io/voxi/",
     "downloadUrl": "https://github.com/perlyer/voxi/releases/latest",
@@ -65,9 +65,9 @@
   <main class="wrap">
     <span class="badge">macOS · Windows · Linux · 100% Offline · MIT</span>
     <h1>Voxi</h1>
-    <p class="lead">Privacy-first local call &amp; meeting recorder with smart low-memory screenshot alignment, offline Whisper.cpp &amp; GigaAM v3 transcription, screenshot annotations, and Obsidian visual memory.</p>
+    <p class="lead">Privacy-first local call &amp; meeting recorder with a built-in 15-model GGUF speech engine (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), audio/video file import, smart low-memory screenshot alignment, and Obsidian visual memory.</p>
     <div class="cta">
-      <a class="btn btn-primary" href="https://github.com/perlyer/voxi/releases/latest">Download Latest Release (v0.4.1)</a>
+      <a class="btn btn-primary" href="https://github.com/perlyer/voxi/releases/latest">Download Latest Release (v0.5.0)</a>
       <a class="btn btn-secondary" href="https://github.com/perlyer/voxi">View on GitHub</a>
       <a class="btn btn-secondary" href="https://github.com/perlyer/voxi/blob/main/README.ru.md">Русская версия</a>
     </div>
@@ -83,12 +83,12 @@
         <p>Capture lightweight key frames (&lt; 20 MB RAM), align them after post-call transcription via speech cues &amp; OCR, and annotate or redact sensitive areas.</p>
       </div>
       <div class="card">
-        <h2>Whisper.cpp + Sber GigaAM v3</h2>
-        <p>Run whisper.cpp (Apple Metal / CUDA / CPU) for 90+ languages or download GigaAM v3 via sherpa-onnx in 1 click for top-tier Russian accuracy.</p>
+        <h2>Built-in 15-Model GGUF Engine</h2>
+        <p>Run Parakeet v3, GigaAM v4, Qwen3-ASR, Canary, Cohere, or Whisper Turbo locally with Apple Metal — zero external servers, plus audio/video file import.</p>
       </div>
       <div class="card">
-        <h2>Local LLM, FTS5 &amp; Obsidian</h2>
-        <p>Search transcripts and on-screen OCR in SQLite FTS5, ask questions across your archive, explore your Knowledge Graph, and export notes with screenshots to Obsidian.</p>
+        <h2>Local LLM, Apple Intelligence &amp; Obsidian</h2>
+        <p>Search transcripts and on-screen OCR in SQLite FTS5, summarize with Apple Intelligence or local LLMs, explore your optional Knowledge Graph, and export to Obsidian.</p>
       </div>
     </section>
 
@@ -107,7 +107,7 @@
     </details>
     <details>
       <summary>Do I need Homebrew or a terminal to start transcribing?</summary>
-      <p>Not if you use GigaAM v3 (sherpa-onnx) — it downloads directly inside Settings in 1 click on macOS, Windows, and Linux.</p>
+      <p>No. Voxi ships with a built-in Universal GGUF speech engine on macOS, Windows, and Linux — just pick one of 15 curated models inside Onboarding or Settings.</p>
     </details>
 
     <footer>

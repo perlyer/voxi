@@ -8,13 +8,23 @@ import {
   type RefObject,
 } from "react";
 
-import { exportObsidian } from "../api";
+import {
+  exportAiNotes,
+  exportObsidian,
+  pickExportFolder,
+} from "../api";
 import type { PendingAction } from "../hooks/useDesktopState";
 import { getStrings } from "../i18n";
 import {
+  DEFAULT_AI_TEMPLATES,
   formatMmSs,
   formatRecordingDateTime,
+  matchProjectRule,
   screenshotImageUrl,
+  type AiProjectRule,
+  type AiSettings,
+  type AiTemplate,
+  type AnalysisNoteV1,
   type AnalysisPreset,
   type AnalysisV1,
   type AnnotationsV1,
@@ -25,18 +35,21 @@ import {
   type ScreenshotStatus,
   type TranscriptTurn,
 } from "../model";
+import { AiModelPicker } from "./AiModelPicker";
 import { AudioPlayer, type SeekRequest } from "./AudioPlayer";
 import { CopyPathMenu } from "./CopyPathMenu";
+import { MarkdownView } from "./MarkdownView";
 import { ScreenshotAnnotator } from "./ScreenshotAnnotator";
-import { SelectMenu } from "./SelectMenu";
 import {
   IconCamera,
   IconCheck,
   IconClose,
   IconExport,
   IconPlay,
+  IconRefresh,
   IconSearch,
   IconSparkles,
+  IconTrash,
 } from "./icons";
 
 export interface TranscriptViewProps {
@@ -44,14 +57,21 @@ export interface TranscriptViewProps {
   audioBaseUrl: string | null;
   turns: readonly TranscriptTurn[];
   analysis: AnalysisV1 | null;
+  notes?: readonly AnalysisNoteV1[];
+  aiTemplates?: readonly AiTemplate[];
+  aiProjectRules?: readonly AiProjectRule[];
+  aiExportFolder?: string | null;
   screenshots?: readonly ScreenshotEntry[];
   audioTracks: AudioTracksAvailability;
   durationMs: number;
   relatedRecordings: readonly RelatedRecordingSummary[];
+  showGraph?: boolean;
   recordingTitle: string | null;
   recordingStatus: string | null;
   canTranscribe: boolean;
   aiConfigured: boolean;
+  aiSettings?: AiSettings;
+  appleIntelligenceAvailable?: boolean;
   aiModel?: string;
   aiModelChoices?: readonly string[];
   defaultAnalysisPreset?: AnalysisPreset;
@@ -68,6 +88,13 @@ export interface TranscriptViewProps {
   onRenameSpeaker?: (oldName: string, newName: string) => void;
   onReTranscribe: () => void;
   onAnalyze: (preset?: AnalysisPreset) => void;
+  onRunTemplates?: (
+    templateIds: string[],
+    customPrompt?: string | null,
+    customTitle?: string | null,
+  ) => void;
+  onDeleteAiNote?: (noteId: string) => void;
+  onSelectAi?: (nextAi: AiSettings) => void;
   onChangeAiModel?: (model: string) => void;
   onChangeDefaultPreset?: (preset: AnalysisPreset) => void;
   onCancelAnalyze?: () => void;
@@ -75,7 +102,7 @@ export interface TranscriptViewProps {
   onCopyAnalysis: () => void;
   onCopyFullNote?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
-  onOpenSettings: (category?: "speech" | "screen" | "ai") => void;
+  onOpenSettings: (category?: "speech" | "screen" | "ai" | "templates") => void;
   onOpenRecording: (conversationId: string) => void;
   onCopy: () => void;
   onCopyPath: (kind: ResultPathKind) => void;
@@ -90,17 +117,10 @@ export interface TranscriptViewProps {
     screenshotId: string,
     status: ScreenshotStatus,
   ) => void;
+  onDeleteScreenshot?: (screenshotId: string) => void;
   onCopyScreenshotImage?: (screenshotId: string) => void;
   onDescribeScreenshotAi?: (screenshotId: string) => Promise<void>;
 }
-
-const ANALYSIS_PRESET_ORDER: readonly AnalysisPreset[] = [
-  "auto",
-  "daily",
-  "one_on_one",
-  "client",
-  "interview",
-];
 
 function findTurnIndexForTimestamp(
   turns: readonly TranscriptTurn[],
@@ -211,21 +231,50 @@ function IconFinder() {
   );
 }
 
+function IconFollow() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <circle
+        cx="8"
+        cy="8"
+        r="4.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+      />
+      <circle cx="8" cy="8" r="1.4" fill="currentColor" />
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        d="M8 1.7 V3.3 M8 12.7 V14.3 M1.7 8 H3.3 M12.7 8 H14.3"
+      />
+    </svg>
+  );
+}
+
 export function TranscriptView({
   conversationId,
   audioBaseUrl,
   turns,
   analysis,
+  notes = [],
+  aiTemplates = DEFAULT_AI_TEMPLATES,
+  aiProjectRules = [],
+  aiExportFolder = null,
   screenshots = [],
   audioTracks,
   durationMs,
   relatedRecordings,
+  showGraph = true,
   recordingTitle,
   recordingStatus,
   canTranscribe,
   aiConfigured,
+  aiSettings,
+  appleIntelligenceAvailable = false,
   aiModel,
-  aiModelChoices,
   defaultAnalysisPreset = "auto",
   initialTab = "transcript",
   analyzing,
@@ -240,8 +289,9 @@ export function TranscriptView({
   onRenameSpeaker,
   onReTranscribe,
   onAnalyze,
-  onChangeAiModel,
-  onChangeDefaultPreset,
+  onRunTemplates,
+  onDeleteAiNote,
+  onSelectAi,
   onCancelAnalyze,
   onSeekConsumed,
   onCopyAnalysis,
@@ -255,6 +305,7 @@ export function TranscriptView({
   onAskAboutCall,
   onSaveScreenshotAnnotations,
   onSetScreenshotStatus,
+  onDeleteScreenshot,
   onCopyScreenshotImage,
   onDescribeScreenshotAi,
 }: TranscriptViewProps) {
@@ -268,6 +319,7 @@ export function TranscriptView({
     initialTab,
   );
   const [activeScreenshotId, setActiveScreenshotId] = useState<string | null>(null);
+  const [armedDeleteShotId, setArmedDeleteShotId] = useState<string | null>(null);
   const [showInlineScreenshots, setShowInlineScreenshots] = useState(true);
   const [filmstripExpanded, setFilmstripExpanded] = useState(false);
   const [pendingJumpTs, setPendingJumpTs] = useState<number | null>(
@@ -287,6 +339,34 @@ export function TranscriptView({
   const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
   const [actionsCopied, setActionsCopied] = useState(false);
   const [exportingObsidian, setExportingObsidian] = useState(false);
+  const [exportingNotes, setExportingNotes] = useState(false);
+  const [activeDocId, setActiveDocId] = useState<string>(() =>
+    notes.length > 0 ? notes[0].id : "legacy",
+  );
+  const matchedRule = useMemo(
+    () => matchProjectRule(aiProjectRules, recordingTitle, turns),
+    [aiProjectRules, recordingTitle, turns],
+  );
+  const effectiveExportFolder =
+    matchedRule?.export_folder?.trim() || aiExportFolder?.trim() || null;
+
+  const [runnerOpen, setRunnerOpen] = useState(false);
+  const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>(() => {
+    const validIds = new Set(aiTemplates.map((t) => t.id));
+    const fromRule = (matchedRule?.template_ids ?? []).filter((id) =>
+      validIds.has(id),
+    );
+    if (fromRule.length > 0) return fromRule;
+    const defaults = aiTemplates.filter((t) => t.run_by_default).map((t) => t.id);
+    if (defaults.length > 0) return defaults;
+    return aiTemplates[0] ? [aiTemplates[0].id] : [];
+  });
+  const [expandedPromptId, setExpandedPromptId] = useState<string | null>(null);
+  const [customPrompt, setCustomPrompt] = useState("");
+  const [customTitle, setCustomTitle] = useState("");
+  const [showRawMarkdown, setShowRawMarkdown] = useState(false);
+  const [showUsedPrompt, setShowUsedPrompt] = useState(false);
+  const [armedDeleteNoteId, setArmedDeleteNoteId] = useState<string | null>(null);
   const [analysisPreset, setAnalysisPreset] = useState<AnalysisPreset>(
     defaultAnalysisPreset,
   );
@@ -300,6 +380,100 @@ export function TranscriptView({
   useEffect(() => {
     setAnalysisPreset(defaultAnalysisPreset);
   }, [defaultAnalysisPreset]);
+
+  useEffect(() => {
+    if (!armedDeleteShotId) return;
+    const timer = window.setTimeout(() => {
+      setArmedDeleteShotId(null);
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [armedDeleteShotId]);
+
+  useEffect(() => {
+    if (!armedDeleteNoteId) return;
+    const timer = window.setTimeout(() => setArmedDeleteNoteId(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [armedDeleteNoteId]);
+
+  useEffect(() => {
+    if (notes.length === 0) {
+      setActiveDocId("legacy");
+    } else if (
+      activeDocId !== "legacy" &&
+      !notes.some((n) => n.id === activeDocId)
+    ) {
+      setActiveDocId(notes[notes.length - 1].id);
+    } else if (activeDocId === "legacy" && analysis === null && notes.length > 0) {
+      setActiveDocId(notes[0].id);
+    }
+  }, [notes, analysis, activeDocId]);
+
+  useEffect(() => {
+    const validIds = new Set(aiTemplates.map((t) => t.id));
+    setSelectedTemplateIds((prev) => {
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      const defaults = aiTemplates.filter((t) => t.run_by_default).map((t) => t.id);
+      if (defaults.length > 0) return defaults;
+      return aiTemplates[0] ? [aiTemplates[0].id] : [];
+    });
+  }, [aiTemplates]);
+
+  const toggleTemplateSelection = (id: string) => {
+    setSelectedTemplateIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleRunSelectedTemplates = () => {
+    if (!aiConfigured) {
+      onOpenSettings("ai");
+      return;
+    }
+    const cleanPrompt = customPrompt.trim();
+    const cleanTitle = customTitle.trim();
+    if (selectedTemplateIds.length === 0 && !cleanPrompt) return;
+    if (onRunTemplates) {
+      onRunTemplates(
+        selectedTemplateIds,
+        cleanPrompt || null,
+        cleanTitle || null,
+      );
+    } else {
+      onAnalyze(analysisPreset);
+    }
+    setCustomPrompt("");
+    setCustomTitle("");
+    setRunnerOpen(false);
+  };
+
+  const handleExportNotes = async () => {
+    if (!conversationId) return;
+    setExportingNotes(true);
+    try {
+      let folder = effectiveExportFolder;
+      if (!folder) {
+        folder = await pickExportFolder();
+        if (!folder) return;
+      }
+      const outDir = await exportAiNotes(conversationId, folder);
+      onNotify?.(s.templatesExported(outDir), false);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setExportingNotes(false);
+    }
+  };
+
+  const handleDeleteScreenshotClick = (shotId: string) => {
+    if (!onDeleteScreenshot) return;
+    if (armedDeleteShotId !== shotId) {
+      setArmedDeleteShotId(shotId);
+      return;
+    }
+    setArmedDeleteShotId(null);
+    onDeleteScreenshot(shotId);
+  };
 
   const speakerIndexMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -695,138 +869,148 @@ export function TranscriptView({
         </div>
       </header>
 
-      {hasAudio && (
-        <AudioPlayer
-          conversationId={conversationId}
-          audioBaseUrl={audioBaseUrl}
-          audioTracks={audioTracks}
-          durationMs={durationMs}
-          turns={turns}
-          screenshots={screenshots}
-          seekRequest={seekRequest}
-          uiLanguage={uiLanguage}
-          onTimeChange={handlePlayerTimeChange}
-          onSelectScreenshot={(shot) => {
-            triggerAudioSeek(shot.timestamp_ms, false);
-            setActiveScreenshotId(shot.id);
-          }}
-        />
-      )}
+      <div className="transcript-scroll-body">
+        {hasAudio && (
+          <AudioPlayer
+            conversationId={conversationId}
+            audioBaseUrl={audioBaseUrl}
+            audioTracks={audioTracks}
+            durationMs={durationMs}
+            turns={turns}
+            screenshots={screenshots}
+            seekRequest={seekRequest}
+            uiLanguage={uiLanguage}
+            onTimeChange={handlePlayerTimeChange}
+            onSelectScreenshot={(shot) => {
+              triggerAudioSeek(shot.timestamp_ms, false);
+              setActiveScreenshotId(shot.id);
+            }}
+          />
+        )}
 
-      {showTabs && (
-        <div className="transcript-tabs-bar">
-          <div className="transcript-tabs" role="tablist" aria-label={s.screenLabel}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "transcript"}
-              className={`transcript-tab${activeTab === "transcript" ? " is-active" : ""}`}
-              onClick={() => setActiveTab("transcript")}
-            >
-              <span>
-                {s.tabTranscript} ({turns.length})
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "analysis"}
-              className={`transcript-tab${activeTab === "analysis" ? " is-active" : ""}`}
-              onClick={() => setActiveTab("analysis")}
-            >
-              <span className="transcript-tab__inner">
-                <IconSparkles />
-                <span>{s.tabAnalysis}</span>
-                {analysis !== null && (
-                  <span className="transcript-tab__dot" aria-hidden="true" />
-                )}
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "visuals"}
-              className={`transcript-tab${activeTab === "visuals" ? " is-active" : ""}`}
-              onClick={() => setActiveTab("visuals")}
-            >
-              <span className="transcript-tab__inner">
-                <IconCamera />
+        {showTabs && (
+          <div className="transcript-tabs-bar">
+            <div className="transcript-tabs" role="tablist" aria-label={s.screenLabel}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "transcript"}
+                className={`transcript-tab${activeTab === "transcript" ? " is-active" : ""}`}
+                onClick={() => setActiveTab("transcript")}
+              >
                 <span>
-                  {s.tabVisuals} ({promotedScreenshots.length})
+                  {s.tabTranscript} ({turns.length})
                 </span>
-              </span>
-            </button>
-          </div>
-          <div className="transcript-tabs-actions">
-            {promotedScreenshots.length > 0 && activeTab === "transcript" && (
+              </button>
               <button
                 type="button"
-                aria-pressed={showInlineScreenshots}
-                className={`pill-btn pill-btn--sm transcript-follow-btn${
-                  showInlineScreenshots ? " is-active" : ""
-                }`}
-                onClick={() => setShowInlineScreenshots((prev) => !prev)}
+                role="tab"
+                aria-selected={activeTab === "analysis"}
+                className={`transcript-tab${activeTab === "analysis" ? " is-active" : ""}`}
+                onClick={() => setActiveTab("analysis")}
               >
-                <IconCamera />
-                <span>{s.visualsInlineToggle}</span>
+                <span className="transcript-tab__inner">
+                  <IconSparkles />
+                  <span>
+                    {notes.length > 0
+                      ? `${s.tabAnalysis} (${notes.length})`
+                      : s.tabAnalysis}
+                  </span>
+                  {(analysis !== null || notes.length > 0) && (
+                    <span className="transcript-tab__dot" aria-hidden="true" />
+                  )}
+                </span>
               </button>
-            )}
-            {hasAudio && turns.length > 0 && activeTab === "transcript" && (
               <button
                 type="button"
-                aria-pressed={followPlayback}
-                className={`pill-btn pill-btn--sm transcript-follow-btn${
-                  followPlayback ? " is-active" : ""
-                }`}
-                onClick={() => setFollowPlayback((prev) => !prev)}
+                role="tab"
+                aria-selected={activeTab === "visuals"}
+                className={`transcript-tab${activeTab === "visuals" ? " is-active" : ""}`}
+                onClick={() => setActiveTab("visuals")}
               >
-                <span>{s.followPlayback}</span>
+                <span className="transcript-tab__inner">
+                  <IconCamera />
+                  <span>
+                    {s.tabVisuals} ({promotedScreenshots.length})
+                  </span>
+                </span>
               </button>
-            )}
+            </div>
             {turns.length > 0 && onAskAboutCall && (
-              <button
-                type="button"
-                className="pill-btn pill-btn--sm transcript-ask-btn"
-                onClick={onAskAboutCall}
-              >
-                <IconSparkles />
-                <span>{s.askAboutCall}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {activeTab === "transcript" && turns.length > 0 && (
-        <div className="transcript-search">
-          <div className="transcript-search__wrap">
-            <span className="transcript-search__icon" aria-hidden="true">
-              <IconSearch />
-            </span>
-            <input
-              ref={searchInputRef}
-              type="search"
-              className="transcript-search__input"
-              placeholder={s.searchPlaceholder}
-              value={query}
-              onChange={(e) => setQuery(e.currentTarget.value)}
-            />
-            {normalizedQuery.length > 0 && (
-              <div className="transcript-search__end">
-                <span className="transcript-search__count">
-                  {s.searchCount(indexedFilteredTurns.length, turns.length)}
-                </span>
+              <div className="transcript-tabs-actions">
                 <button
                   type="button"
-                  className="transcript-search__clear"
-                  aria-label={s.clearSearch}
-                  onClick={() => setQuery("")}
+                  className="pill-btn pill-btn--sm transcript-ask-btn"
+                  onClick={onAskAboutCall}
                 >
-                  <IconClose />
+                  <IconSparkles />
+                  <span>{s.askAboutCall}</span>
                 </button>
               </div>
             )}
           </div>
+        )}
+
+        {activeTab === "transcript" && turns.length > 0 && (
+          <div className="transcript-search">
+            <div className="transcript-search-row">
+              <div className="transcript-search__wrap">
+                <span className="transcript-search__icon" aria-hidden="true">
+                  <IconSearch />
+                </span>
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  className="transcript-search__input"
+                  placeholder={s.searchPlaceholder}
+                  value={query}
+                  onChange={(e) => setQuery(e.currentTarget.value)}
+                />
+                {normalizedQuery.length > 0 && (
+                  <div className="transcript-search__end">
+                    <span className="transcript-search__count">
+                      {s.searchCount(indexedFilteredTurns.length, turns.length)}
+                    </span>
+                    <button
+                      type="button"
+                      className="transcript-search__clear"
+                      aria-label={s.clearSearch}
+                      onClick={() => setQuery("")}
+                    >
+                      <IconClose />
+                    </button>
+                  </div>
+                )}
+              </div>
+              {promotedScreenshots.length > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={showInlineScreenshots}
+                  aria-label={s.visualsInlineToggle}
+                  data-tooltip={s.visualsInlineToggle}
+                  className={`transcript-icon-btn transcript-toggle-icon${
+                    showInlineScreenshots ? " is-active" : ""
+                  }`}
+                  onClick={() => setShowInlineScreenshots((prev) => !prev)}
+                >
+                  <IconCamera />
+                </button>
+              )}
+              {hasAudio && (
+                <button
+                  type="button"
+                  aria-pressed={followPlayback}
+                  aria-label={s.followPlayback}
+                  data-tooltip={s.followPlayback}
+                  className={`transcript-icon-btn transcript-toggle-icon${
+                    followPlayback ? " is-active" : ""
+                  }`}
+                  onClick={() => setFollowPlayback((prev) => !prev)}
+                >
+                  <IconFollow />
+                </button>
+              )}
+            </div>
           {distinctSpeakers.length >= 2 && (
             <div
               className="transcript-speaker-filters"
@@ -876,13 +1060,21 @@ export function TranscriptView({
 
       <div className="transcript-panel">
         {activeTab === "analysis" ? (
-          analyzing ? (
-            (() => {
+          (() => {
+            const hasAnyDocs = notes.length > 0 || analysis !== null;
+            const activeNote =
+              activeDocId !== "legacy"
+                ? notes.find((n) => n.id === activeDocId) ?? notes[0] ?? null
+                : null;
+            const totalSelectedCount =
+              selectedTemplateIds.length + (customPrompt.trim() ? 1 : 0);
+
+            if (analyzing && !hasAnyDocs) {
               let progressPercent: number | null = null;
               if (analysisStage === "merge") {
                 progressPercent = 94;
               } else if (analysisStage) {
-                const match = /^(\d+)\s*\/\s*(\d+)$/.exec(analysisStage.trim());
+                const match = /^(\d+)\s*\/\s*(\d+)/.exec(analysisStage.trim());
                 if (match) {
                   const done = Number(match[1]);
                   const total = Math.max(1, Number(match[2]));
@@ -909,7 +1101,7 @@ export function TranscriptView({
                           className="analysis-loader__pill is-stage"
                           role="status"
                         >
-                          {s.analysisStagePart(analysisStage)}
+                          {analysisStage}
                         </span>
                       )}
                     </div>
@@ -952,327 +1144,581 @@ export function TranscriptView({
                   )}
                 </div>
               );
-            })()
-          ) : analysis === null ? (
-            <div className="analysis-empty">
-              <p className="analysis-empty__copy">{s.analysisEmptyCopy}</p>
-              <div className="analysis-empty__controls">
-                {aiConfigured && (
-                  <div className="analysis-empty__selects">
-                    {aiModel && aiModelChoices && aiModelChoices.length > 0 && onChangeAiModel && (
-                      <div className="analysis-model-select">
-                        <SelectMenu
-                          ariaLabel={s.aiModelLabel}
-                          searchable={aiModelChoices.length > 6}
-                          value={aiModel}
-                          options={aiModelChoices.map((id) => ({
-                            value: id,
-                            label: id,
-                          }))}
-                          onChange={onChangeAiModel}
-                        />
-                      </div>
-                    )}
-                    <div className="analysis-preset-select">
-                      <SelectMenu
-                        ariaLabel={s.analysisPresetLabel}
-                        value={analysisPreset}
-                        options={ANALYSIS_PRESET_ORDER.map((preset) => ({
-                          value: preset,
-                          label: s.analysisPresets[preset],
-                        }))}
-                        onChange={(val) => {
-                          const next = val as AnalysisPreset;
-                          setAnalysisPreset(next);
-                          onChangeDefaultPreset?.(next);
-                        }}
-                      />
-                    </div>
-                  </div>
-                )}
-                <div className="analysis-empty__cta">
+            }
+
+            if (!aiConfigured && !hasAnyDocs) {
+              return (
+                <div className="analysis-empty">
+                  <p className="analysis-empty__copy">{s.analysisEmptyCopy}</p>
                   <button
                     type="button"
                     className="btn btn--primary"
-                    disabled={turns.length === 0}
-                    onClick={
-                      aiConfigured
-                        ? () => onAnalyze(analysisPreset)
-                        : () => onOpenSettings("ai")
-                    }
+                    onClick={() => onOpenSettings("ai")}
                   >
-                    {aiConfigured ? s.analysisEmptyAction : s.analysisSetupAction}
+                    {s.analysisSetupAction}
+                  </button>
+                </div>
+              );
+            }
+
+            const renderRunnerPanel = (standalone = false) => (
+              <div
+                className={`analysis-runner${
+                  standalone ? " analysis-runner--standalone" : ""
+                }`}
+              >
+                <p className="analysis-runner__hint">{s.templatesEmptyHint}</p>
+                <div className="analysis-runner__list">
+                  {aiTemplates.map((tpl) => {
+                    const checked = selectedTemplateIds.includes(tpl.id);
+                    const expanded = expandedPromptId === tpl.id;
+                    return (
+                      <div
+                        key={tpl.id}
+                        className={`analysis-runner__item${checked ? " is-checked" : ""}`}
+                      >
+                        <div className="analysis-runner__row">
+                          <label className="analysis-runner__check">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleTemplateSelection(tpl.id)}
+                            />
+                            <span className="analysis-runner__name">{tpl.name}</span>
+                            <code className="analysis-runner__file">{tpl.filename}</code>
+                          </label>
+                          <button
+                            type="button"
+                            className="btn-link analysis-runner__peek"
+                            onClick={() =>
+                              setExpandedPromptId(expanded ? null : tpl.id)
+                            }
+                          >
+                            {expanded
+                              ? s.templatesHidePrompt
+                              : s.templatesShowPrompt}
+                          </button>
+                        </div>
+                        {expanded && (
+                          <pre className="analysis-runner__prompt-preview">
+                            {tpl.prompt}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="analysis-runner__custom">
+                  <input
+                    type="text"
+                    className="analysis-runner__custom-title"
+                    placeholder={s.templatesCustomTitlePlaceholder}
+                    value={customTitle}
+                    onChange={(e) => setCustomTitle(e.target.value)}
+                  />
+                  <textarea
+                    className="analysis-runner__custom-prompt"
+                    rows={2}
+                    placeholder={s.templatesCustomPlaceholder}
+                    value={customPrompt}
+                    onChange={(e) => setCustomPrompt(e.target.value)}
+                  />
+                </div>
+
+                <div className="analysis-runner__foot">
+                  <div className="analysis-runner__left">
+                    {aiSettings && onSelectAi && !hasAnyDocs && (
+                      <AiModelPicker
+                        ai={aiSettings}
+                        appleIntelligenceAvailable={appleIntelligenceAvailable}
+                        uiLanguage={uiLanguage}
+                        onSelectAi={onSelectAi}
+                        onManageProviders={() => onOpenSettings("ai")}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={() => onOpenSettings("templates")}
+                    >
+                      {s.templatesManageBtn}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--compact"
+                    disabled={
+                      analyzing ||
+                      turns.length === 0 ||
+                      totalSelectedCount === 0
+                    }
+                    onClick={handleRunSelectedTemplates}
+                  >
+                    <IconSparkles />
+                    <span>{s.templatesRunBtn(totalSelectedCount)}</span>
                   </button>
                 </div>
               </div>
-            </div>
-          ) : (
-            <div className="analysis-view">
-              <div className="analysis-toolbar">
-                <span className="analysis-model-badge">
-                  {s.analysisModelLabel}: {analysis.model}
-                </span>
-                <div className="analysis-toolbar__actions">
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--compact"
-                    disabled={pending === "copy_analysis"}
-                    onClick={onCopyAnalysis}
-                  >
-                    {s.analysisCopyBtn}
-                  </button>
-                  {onCopyFullNote && turns.length > 0 && (
+            );
+
+            if (!hasAnyDocs) {
+              return <div className="analysis-view">{renderRunnerPanel(true)}</div>;
+            }
+
+            return (
+              <div className="analysis-view">
+                <div className="analysis-bar">
+                  <div className="analysis-doc-tabs" role="tablist">
+                    {notes.map((note) => (
+                      <button
+                        key={note.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeNote?.id === note.id}
+                        className={`analysis-doc-tab${
+                          activeNote?.id === note.id ? " is-active" : ""
+                        }`}
+                        onClick={() => {
+                          setActiveDocId(note.id);
+                          setShowUsedPrompt(false);
+                        }}
+                      >
+                        <span>{note.title}</span>
+                      </button>
+                    ))}
+                    {analysis !== null && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeDocId === "legacy"}
+                        className={`analysis-doc-tab${
+                          activeDocId === "legacy" ? " is-active" : ""
+                        }`}
+                        onClick={() => {
+                          setActiveDocId("legacy");
+                          setShowUsedPrompt(false);
+                        }}
+                      >
+                        <span>{s.templatesLegacyTab}</span>
+                      </button>
+                    )}
+                    {aiConfigured && (
+                      <button
+                        type="button"
+                        className={`analysis-doc-tab analysis-doc-tab--add${
+                          runnerOpen ? " is-active" : ""
+                        }`}
+                        aria-expanded={runnerOpen}
+                        onClick={() => setRunnerOpen((v) => !v)}
+                      >
+                        <span>{s.templatesAddBtn}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="analysis-bar__actions">
+                    {aiConfigured && aiSettings && onSelectAi && (
+                      <AiModelPicker
+                        ai={aiSettings}
+                        appleIntelligenceAvailable={appleIntelligenceAvailable}
+                        uiLanguage={uiLanguage}
+                        align="right"
+                        onSelectAi={onSelectAi}
+                        onManageProviders={() => onOpenSettings("ai")}
+                      />
+                    )}
+                    {aiConfigured && (
+                      <button
+                        type="button"
+                        className="btn btn--ghost annotator-icon-btn"
+                        aria-label={s.templatesRegenerateNote}
+                        title={s.templatesRegenerateNote}
+                        disabled={analyzing || turns.length === 0}
+                        onClick={() => {
+                          if (activeNote) {
+                            if (activeNote.template_id && onRunTemplates) {
+                              onRunTemplates([activeNote.template_id], null, null);
+                            } else if (onRunTemplates) {
+                              onRunTemplates([], activeNote.prompt_used, activeNote.title);
+                            }
+                          } else {
+                            onAnalyze(analysisPreset);
+                          }
+                        }}
+                      >
+                        <IconRefresh />
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn btn--ghost btn--compact"
+                      className="btn btn--ghost annotator-icon-btn"
+                      aria-label={s.analysisCopyBtn}
+                      title={s.analysisCopyBtn}
                       disabled={pending === "copy_analysis"}
-                      onClick={onCopyFullNote}
-                    >
-                      {s.copyAllBtn}
-                    </button>
-                  )}
-                  {conversationId && (
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--compact"
-                      disabled={exportingObsidian}
-                      onClick={async () => {
-                        setExportingObsidian(true);
-                        try {
-                          const res = await exportObsidian(null, conversationId);
-                          onNotify?.(s.obsidianExported(res.output_dir), false);
-                        } catch (err) {
-                          onNotify?.(
-                            err instanceof Error ? err.message : String(err),
-                            true,
-                          );
-                        } finally {
-                          setExportingObsidian(false);
+                      onClick={() => {
+                        if (activeNote) {
+                          void navigator.clipboard
+                            ?.writeText(activeNote.markdown)
+                            .catch(() => {});
+                          onNotify?.(s.templatesCopiedNote, false);
+                        } else {
+                          onCopyAnalysis();
                         }
                       }}
                     >
-                      <IconExport />
-                      <span>{s.exportObsidian}</span>
+                      <IconCopy />
                     </button>
-                  )}
-                  {aiConfigured && aiModel && aiModelChoices && aiModelChoices.length > 0 && onChangeAiModel && (
-                    <div className="analysis-model-select">
-                      <SelectMenu
-                        ariaLabel={s.aiModelLabel}
-                        searchable={aiModelChoices.length > 6}
-                        value={aiModel}
-                        options={aiModelChoices.map((id) => ({
-                          value: id,
-                          label: id,
-                        }))}
-                        onChange={onChangeAiModel}
-                      />
-                    </div>
-                  )}
-                  {aiConfigured && (
-                    <div className="analysis-preset-select">
-                      <SelectMenu
-                        ariaLabel={s.analysisPresetLabel}
-                        value={analysisPreset}
-                        options={ANALYSIS_PRESET_ORDER.map((preset) => ({
-                          value: preset,
-                          label: s.analysisPresets[preset],
-                        }))}
-                        onChange={(val) => {
-                          const next = val as AnalysisPreset;
-                          setAnalysisPreset(next);
-                          onChangeDefaultPreset?.(next);
-                        }}
-                      />
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--compact"
-                    disabled={analyzing || turns.length === 0}
-                    onClick={
-                      aiConfigured
-                        ? () => onAnalyze(analysisPreset)
-                        : () => onOpenSettings("ai")
-                    }
-                  >
-                    {s.reAnalyzeBtn}
-                  </button>
+                    {conversationId && (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--compact"
+                        disabled={exportingNotes}
+                        title={
+                          effectiveExportFolder
+                            ? `${s.templatesExportBtn} → ${effectiveExportFolder}`
+                            : s.templatesExportChooseBtn
+                        }
+                        onClick={() => void handleExportNotes()}
+                      >
+                        <IconExport />
+                        <span>{s.templatesExportBtn}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              {analysis.summary.trim() !== "" && (
-                <section className="analysis-card">
-                  <h3 className="analysis-card__heading">
-                    {s.analysisSummaryHeading}
-                  </h3>
-                  {analysis.title.trim() !== "" &&
-                    analysis.title.trim() !== (recordingTitle ?? "").trim() && (
-                      <div className="analysis-title-suggestion">
-                        <span className="analysis-title-suggestion__text">
-                          {analysis.title}
-                        </span>
+                {matchedRule && (
+                  <div className="analysis-rule-badge">
+                    <span className="analysis-rule-badge__dot" aria-hidden="true" />
+                    <span>{s.templatesProjectRuleBadge(matchedRule.name)}</span>
+                    {matchedRule.export_folder && (
+                      <code className="analysis-rule-badge__path">
+                        {matchedRule.export_folder}
+                      </code>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={() => onOpenSettings("templates")}
+                    >
+                      {s.templatesManageBtn}
+                    </button>
+                  </div>
+                )}
+
+                {analyzing && (
+                  <div className="analysis-inline-progress" role="status">
+                    <span className="analysis-inline-progress__dot" aria-hidden="true" />
+                    <span>{analysisStage ?? s.analyzingTitle}</span>
+                    {onCancelAnalyze && (
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={onCancelAnalyze}
+                      >
+                        {s.cancelAnalyzeBtn}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {runnerOpen && renderRunnerPanel()}
+
+                {analysis !== null &&
+                  analysis.title.trim() !== "" &&
+                  analysis.title.trim() !== (recordingTitle ?? "").trim() && (
+                    <div className="analysis-title-suggestion">
+                      <span className="analysis-title-suggestion__text">
+                        {analysis.title}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--compact"
+                        onClick={() => {
+                          setDraftTitle(analysis.title);
+                          onRenameRecording(analysis.title);
+                        }}
+                      >
+                        {s.analysisApplyTitle}
+                      </button>
+                    </div>
+                  )}
+
+                {activeNote ? (
+                  <article className="analysis-doc">
+                    <header className="analysis-doc__head">
+                      <span className="analysis-doc__meta">
+                        <code>{activeNote.filename}</code> · {activeNote.model}
+                      </span>
+                      <div className="analysis-doc__tools">
                         <button
                           type="button"
-                          className="btn btn--ghost btn--compact"
-                          onClick={() => {
-                            setDraftTitle(analysis.title);
-                            onRenameRecording(analysis.title);
-                          }}
+                          className="btn-link"
+                          onClick={() => setShowRawMarkdown((v) => !v)}
                         >
-                          {s.analysisApplyTitle}
+                          {showRawMarkdown
+                            ? s.templatesRenderedToggle
+                            : s.templatesRawToggle}
                         </button>
-                      </div>
-                    )}
-                  <p className="analysis-summary">{analysis.summary}</p>
-                </section>
-              )}
-
-              {analysis.key_points.length > 0 && (
-                <section className="analysis-card">
-                  <div className="analysis-card__head">
-                    <h3 className="analysis-card__heading">
-                      {s.analysisKeyPointsHeading}
-                    </h3>
-                    <span className="analysis-card__hint">
-                      {s.analysisJumpHint}
-                    </span>
-                  </div>
-                  <div className="analysis-keypoints">
-                    {analysis.key_points.map((kp, idx) => (
-                      <button
-                        key={`${kp.timestamp_ms}-${idx}`}
-                        type="button"
-                        className="analysis-keypoint"
-                        onClick={() => jumpToTimestamp(kp.timestamp_ms)}
-                      >
-                        <span className="analysis-keypoint__ts">
-                          [{formatMmSs(kp.timestamp_ms)}]
-                        </span>
-                        <span className="analysis-keypoint__body">
-                          <strong>{kp.label}</strong>
-                          {kp.detail && <span>{kp.detail}</span>}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              <section className="analysis-card">
-                <div className="analysis-card__head">
-                  <h3 className="analysis-card__heading">
-                    {s.analysisActionsHeading}
-                  </h3>
-                  {analysis.action_items.length > 0 && (
-                    <button
-                      type="button"
-                      className={`btn btn--ghost btn--compact${
-                        actionsCopied ? " is-copied" : ""
-                      }`}
-                      onClick={() => {
-                        const md = analysis.action_items
-                          .map((item) =>
-                            item.owner
-                              ? `- [ ] ${item.owner}: ${item.task}`
-                              : `- [ ] ${item.task}`,
-                          )
-                          .join("\n");
-                        void navigator.clipboard?.writeText(md).catch(() => {});
-                        setActionsCopied(true);
-                        if (actionsCopiedTimerRef.current !== null) {
-                          window.clearTimeout(actionsCopiedTimerRef.current);
-                        }
-                        actionsCopiedTimerRef.current = window.setTimeout(
-                          () => setActionsCopied(false),
-                          1_600,
-                        );
-                        onNotify?.(s.actionsCopied);
-                      }}
-                    >
-                      <span>{actionsCopied ? s.copied : s.copyActionsBtn}</span>
-                    </button>
-                  )}
-                </div>
-                {analysis.action_items.length === 0 ? (
-                  <p className="analysis-muted">{s.analysisNoActions}</p>
-                ) : (
-                  <ul className="analysis-actions-list">
-                    {analysis.action_items.map((item, idx) => (
-                      <li key={idx} className="analysis-action">
-                        {item.owner && (
-                          <span className="analysis-action__owner">
-                            {item.owner}
-                          </span>
+                        {activeNote.prompt_used && (
+                          <button
+                            type="button"
+                            className="btn-link"
+                            onClick={() => setShowUsedPrompt((v) => !v)}
+                          >
+                            {showUsedPrompt
+                              ? s.templatesHidePrompt
+                              : s.templatesShowPrompt}
+                          </button>
                         )}
-                        <span>{item.task}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              {analysis.entities.length > 0 && (
-                <section className="analysis-card">
-                  <h3 className="analysis-card__heading">
-                    {s.analysisEntitiesHeading}
-                  </h3>
-                  <div className="analysis-entities">
-                    {analysis.entities.map((entity, idx) => (
-                      <span
-                        key={`${entity.kind}-${entity.name}-${idx}`}
-                        className={`analysis-entity analysis-entity--${entity.kind}`}
-                      >
-                        <span className="analysis-entity__kind">
-                          {entityKindLabel(entity.kind)}
-                        </span>
-                        <span>{entity.name}</span>
-                      </span>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {relatedRecordings.length > 0 && (
-                <section className="analysis-card">
-                  <h3 className="analysis-card__heading">
-                    {s.relatedCallsHeading}
-                  </h3>
-                  <div className="related-calls-list">
-                    {relatedRecordings.map((rel) => (
-                      <button
-                        key={rel.conversation_id}
-                        type="button"
-                        className="related-call-item"
-                        onClick={() => onOpenRecording(rel.conversation_id)}
-                      >
-                        <div className="related-call-item__main">
-                          <strong>{rel.title}</strong>
-                          <span>
-                            {rel.reason ||
-                              (rel.relation === "ai_related"
-                                ? gStrings.reasonSemantic
-                                : gStrings.reasonSharedEntities)}
-                          </span>
-                        </div>
-                        <div className="related-call-item__meta">
-                          <span>
-                            {formatRecordingDateTime(
-                              rel.created_at_ms,
-                              uiLanguage ?? "ru",
+                        {onDeleteAiNote && (
+                          <button
+                            type="button"
+                            className={`btn btn--compact ${
+                              armedDeleteNoteId === activeNote.id
+                                ? "btn--danger-inline"
+                                : "btn--ghost btn--danger-subtle"
+                            }`}
+                            aria-label={
+                              armedDeleteNoteId === activeNote.id
+                                ? s.templatesDeleteNoteConfirm
+                                : s.templatesDeleteNote
+                            }
+                            title={s.templatesDeleteNote}
+                            onClick={() => {
+                              if (armedDeleteNoteId !== activeNote.id) {
+                                setArmedDeleteNoteId(activeNote.id);
+                                return;
+                              }
+                              setArmedDeleteNoteId(null);
+                              onDeleteAiNote(activeNote.id);
+                            }}
+                          >
+                            <IconTrash />
+                            {armedDeleteNoteId === activeNote.id && (
+                              <span>{s.templatesDeleteNoteConfirm}</span>
                             )}
-                          </span>
-                          <span className="related-call-item__action">
-                            {s.openRelatedCall} →
-                          </span>
+                          </button>
+                        )}
+                      </div>
+                    </header>
+
+                    {showUsedPrompt && activeNote.prompt_used && (
+                      <pre className="analysis-runner__prompt-preview">
+                        {activeNote.prompt_used}
+                      </pre>
+                    )}
+
+                    {showRawMarkdown ? (
+                      <pre className="analysis-raw-md">{activeNote.markdown}</pre>
+                    ) : (
+                      <MarkdownView
+                        markdown={activeNote.markdown}
+                        onJumpTimestamp={(ms) => triggerAudioSeek(ms, true)}
+                      />
+                    )}
+                  </article>
+                ) : (
+                  analysis !== null && (
+                    <>
+                      {analysis.summary.trim() !== "" && (
+                        <section className="analysis-card">
+                          <h3 className="analysis-card__heading">
+                            {s.analysisSummaryHeading}
+                          </h3>
+                          <p className="analysis-summary">{analysis.summary}</p>
+                        </section>
+                      )}
+
+                      {analysis.key_points.length > 0 && (
+                        <section className="analysis-card">
+                          <div className="analysis-card__head">
+                            <h3 className="analysis-card__heading">
+                              {s.analysisKeyPointsHeading}
+                            </h3>
+                            <span className="analysis-card__hint">
+                              {s.analysisJumpHint}
+                            </span>
+                          </div>
+                          <div className="analysis-keypoints">
+                            {analysis.key_points.map((kp, idx) => (
+                              <button
+                                key={`${kp.timestamp_ms}-${idx}`}
+                                type="button"
+                                className="analysis-keypoint"
+                                onClick={() => jumpToTimestamp(kp.timestamp_ms)}
+                              >
+                                <span className="analysis-keypoint__ts">
+                                  [{formatMmSs(kp.timestamp_ms)}]
+                                </span>
+                                <span className="analysis-keypoint__body">
+                                  <strong>{kp.label}</strong>
+                                  {kp.detail && <span>{kp.detail}</span>}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      <section className="analysis-card">
+                        <div className="analysis-card__head">
+                          <h3 className="analysis-card__heading">
+                            {s.analysisActionsHeading}
+                          </h3>
+                          {analysis.action_items.length > 0 && (
+                            <button
+                              type="button"
+                              className={`btn btn--ghost btn--compact${
+                                actionsCopied ? " is-copied" : ""
+                              }`}
+                              onClick={() => {
+                                const md = analysis.action_items
+                                  .map((item) =>
+                                    item.owner
+                                      ? `- [ ] ${item.owner}: ${item.task}`
+                                      : `- [ ] ${item.task}`,
+                                  )
+                                  .join("\n");
+                                void navigator.clipboard
+                                  ?.writeText(md)
+                                  .catch(() => {});
+                                setActionsCopied(true);
+                                if (actionsCopiedTimerRef.current !== null) {
+                                  window.clearTimeout(actionsCopiedTimerRef.current);
+                                }
+                                actionsCopiedTimerRef.current = window.setTimeout(
+                                  () => setActionsCopied(false),
+                                  1_600,
+                                );
+                                onNotify?.(s.actionsCopied);
+                              }}
+                            >
+                              <span>{actionsCopied ? s.copied : s.copyActionsBtn}</span>
+                            </button>
+                          )}
                         </div>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-            </div>
-          )
+                        {analysis.action_items.length === 0 ? (
+                          <p className="analysis-muted">{s.analysisNoActions}</p>
+                        ) : (
+                          <ul className="analysis-actions-list">
+                            {analysis.action_items.map((item, idx) => (
+                              <li key={idx} className="analysis-action">
+                                {item.owner && (
+                                  <span className="analysis-action__owner">
+                                    {item.owner}
+                                  </span>
+                                )}
+                                <span>{item.task}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </section>
+
+                      {analysis.entities.length > 0 && (
+                        <section className="analysis-card">
+                          <h3 className="analysis-card__heading">
+                            {s.analysisEntitiesHeading}
+                          </h3>
+                          <div className="analysis-entities">
+                            {analysis.entities.map((entity, idx) => (
+                              <span
+                                key={`${entity.kind}-${entity.name}-${idx}`}
+                                className={`analysis-entity analysis-entity--${entity.kind}`}
+                              >
+                                <span className="analysis-entity__kind">
+                                  {entityKindLabel(entity.kind)}
+                                </span>
+                                <span>{entity.name}</span>
+                              </span>
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      {showGraph && relatedRecordings.length > 0 && (
+                        <section className="analysis-card">
+                          <h3 className="analysis-card__heading">
+                            {s.relatedCallsHeading}
+                          </h3>
+                          <div className="related-calls-list">
+                            {relatedRecordings.map((rel) => (
+                              <button
+                                key={rel.conversation_id}
+                                type="button"
+                                className="related-call-item"
+                                onClick={() => onOpenRecording(rel.conversation_id)}
+                              >
+                                <div className="related-call-item__main">
+                                  <strong>{rel.title}</strong>
+                                  <span>
+                                    {rel.reason ||
+                                      (rel.relation === "ai_related"
+                                        ? gStrings.reasonSemantic
+                                        : gStrings.reasonSharedEntities)}
+                                  </span>
+                                </div>
+                                <div className="related-call-item__meta">
+                                  <span>
+                                    {formatRecordingDateTime(
+                                      rel.created_at_ms,
+                                      uiLanguage ?? "ru",
+                                    )}
+                                  </span>
+                                  <span className="related-call-item__action">
+                                    {s.openRelatedCall} →
+                                  </span>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      {conversationId && (
+                        <div className="analysis-legacy-export">
+                          {onCopyFullNote && turns.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--compact"
+                              disabled={pending === "copy_analysis"}
+                              onClick={onCopyFullNote}
+                            >
+                              {s.copyAllBtn}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--compact"
+                            disabled={exportingObsidian}
+                            onClick={async () => {
+                              setExportingObsidian(true);
+                              try {
+                                const res = await exportObsidian(null, conversationId);
+                                onNotify?.(s.obsidianExported(res.output_dir), false);
+                              } catch (err) {
+                                onNotify?.(
+                                  err instanceof Error ? err.message : String(err),
+                                  true,
+                                );
+                              } finally {
+                                setExportingObsidian(false);
+                              }
+                            }}
+                          >
+                            <IconExport />
+                            <span>{s.exportObsidian}</span>
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )
+                )}
+              </div>
+            );
+          })()
         ) : activeTab === "visuals" ? (
           <div className="visuals-panel">
             {promotedScreenshots.length === 0 ? (
@@ -1353,9 +1799,11 @@ export function TranscriptView({
                             <button
                               type="button"
                               className="btn btn--ghost btn--compact"
+                              title={s.annotatorCopyImage}
+                              aria-label={s.annotatorCopyImage}
                               onClick={() => onCopyScreenshotImage(shot.id)}
                             >
-                              <span>{s.annotatorCopyImage}</span>
+                              <IconCopy />
                             </button>
                           )}
                           {onSetScreenshotStatus && (
@@ -1367,6 +1815,28 @@ export function TranscriptView({
                               }
                             >
                               <span>{s.visualsDismiss}</span>
+                            </button>
+                          )}
+                          {onDeleteScreenshot && (
+                            <button
+                              type="button"
+                              className={`btn btn--compact ${
+                                armedDeleteShotId === shot.id
+                                  ? "btn--danger-inline"
+                                  : "btn--ghost btn--danger-subtle"
+                              }`}
+                              title={s.visualsDelete}
+                              aria-label={
+                                armedDeleteShotId === shot.id
+                                  ? s.visualsDeleteConfirm
+                                  : s.visualsDelete
+                              }
+                              onClick={() => handleDeleteScreenshotClick(shot.id)}
+                            >
+                              <IconTrash />
+                              {armedDeleteShotId === shot.id && (
+                                <span>{s.visualsDeleteConfirm}</span>
+                              )}
                             </button>
                           )}
                         </div>
@@ -1435,6 +1905,28 @@ export function TranscriptView({
                                   <span>{s.visualsDismiss}</span>
                                 </button>
                               </>
+                            )}
+                            {onDeleteScreenshot && (
+                              <button
+                                type="button"
+                                className={`btn btn--compact ${
+                                  armedDeleteShotId === shot.id
+                                    ? "btn--danger-inline"
+                                    : "btn--ghost btn--danger-subtle"
+                                }`}
+                                title={s.visualsDelete}
+                                aria-label={
+                                  armedDeleteShotId === shot.id
+                                    ? s.visualsDeleteConfirm
+                                    : s.visualsDelete
+                                }
+                                onClick={() => handleDeleteScreenshotClick(shot.id)}
+                              >
+                                <IconTrash />
+                                {armedDeleteShotId === shot.id && (
+                                  <span>{s.visualsDeleteConfirm}</span>
+                                )}
+                              </button>
                             )}
                           </div>
                         </div>
@@ -1654,7 +2146,7 @@ export function TranscriptView({
               })}
             </ol>
 
-            {relatedRecordings.length > 0 && analysis === null && (
+            {showGraph && relatedRecordings.length > 0 && analysis === null && (
               <section className="analysis-card transcript-related-card">
                 <h3 className="analysis-card__heading">
                   {s.relatedCallsHeading}
@@ -1695,6 +2187,7 @@ export function TranscriptView({
           </>
         )}
       </div>
+      </div>
 
       {activeScreenshot && conversationId && (
         <ScreenshotAnnotator
@@ -1718,6 +2211,7 @@ export function TranscriptView({
           }
           onCopyImage={onCopyScreenshotImage}
           onSetStatus={onSetScreenshotStatus}
+          onDelete={onDeleteScreenshot}
           onDescribeAi={onDescribeScreenshotAi}
         />
       )}

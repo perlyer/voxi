@@ -652,3 +652,123 @@ export function IconKeyboard() {
     </svg>
   );
 }
+
+export function IconUpload() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M8 10.5V2.75M4.75 5.75L8 2.5L11.25 5.75M2.75 11.25v1.25a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1v-1.25"
+      />
+    </svg>
+  );
+}
+
+export function IconCpu() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <rect
+        x="4.25"
+        y="4.25"
+        width="7.5"
+        height="7.5"
+        rx="1.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        d="M6.25 2v2M9.75 2v2M6.25 12v2M9.75 12v2M2 6.25h2M2 9.75h2M12 6.25h2M12 9.75h2"
+      />
+    </svg>
+  );
+}
+
+export function IconApple() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M11.6 8.4c0-1.6 1.3-2.4 1.4-2.4-.8-1.1-2-1.3-2.4-1.3-1-.1-2 .6-2.5.6-.5 0-1.3-.6-2.2-.6-1.1 0-2.1.6-2.7 1.6-1.2 2-.3 5 .8 6.6.6.8 1.2 1.6 2.1 1.6.8 0 1.2-.5 2.2-.5 1 0 1.3.5 2.2.5.9 0 1.5-.8 2-1.6.6-.9.9-1.8.9-1.9 0 0-1.8-.7-1.8-2.6zM9.9 3.6c.4-.5.7-1.3.6-2-.7 0-1.4.4-1.9 1-.4.5-.8 1.2-.7 2 .8.1 1.5-.4 2-1z"
+      />
+    </svg>
+  );
+}
+
+export function IconPen() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M11.4 2.4a1.55 1.55 0 0 1 2.2 2.2L5.6 12.6l-3.1.9.9-3.1 8-8z"
+      />
+    </svg>
+  );
+}
+
+export function IconCopy() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <rect
+        x="5.5"
+        y="5.5"
+        width="7.75"
+        height="7.75"
+        rx="1.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M10.5 5.5V4a1.25 1.25 0 0 0-1.25-1.25H4A1.25 1.25 0 0 0 2.75 4v5.25A1.25 1.25 0 0 0 4 10.5h1.5"
+      />
+    </svg>
+  );
+}
+
+export function IconUndo() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M5.5 4.25L2.75 7l2.75 2.75M3.25 7h6.25a3.5 3.5 0 1 1 0 7H7.5"
+      />
+    </svg>
+  );
+}
+
+export function IconRedo() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M10.5 4.25L13.25 7l-2.75 2.75M12.75 7H6.5a3.5 3.5 0 1 0 0 7h2"
+      />
+    </svg>
+  );
+}

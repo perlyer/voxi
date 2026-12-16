@@ -7,6 +7,7 @@ use voxi_domain::{TimestampNs, TrackRole};
 pub struct CaptureConfig {
     pub system_sample_rate: u32,
     pub excludes_current_process_audio: bool,
+    pub microphone_device_id: Option<String>,
 }
 
 impl Default for CaptureConfig {
@@ -14,6 +15,7 @@ impl Default for CaptureConfig {
         Self {
             system_sample_rate: 48_000,
             excludes_current_process_audio: true,
+            microphone_device_id: None,
         }
     }
 }

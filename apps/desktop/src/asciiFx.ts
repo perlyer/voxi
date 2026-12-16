@@ -1,4 +1,4 @@
-const SCRAMBLE_GLYPHS = "#/%+*:=?01";
+const SCRAMBLE_GLYPHS = "/-+:=*01";
 const BURST_GLYPHS = ["#", "%", "+", "*", "/", "=", "0", "1", ":"];
 const MATRIX_GLYPHS = "#/%+*:=?▓▒░";
 const INTERACTIVE_SELECTOR =
@@ -76,6 +76,12 @@ export function installScrambleHover(root: Document): () => void {
       original: string;
       lastWritten: string;
       prevMinWidth: string;
+      prevWidth: string;
+      prevMaxWidth: string;
+      prevHeight: string;
+      prevMaxHeight: string;
+      prevOverflow: string;
+      prevWhiteSpace: string;
     }
   >();
 
@@ -92,6 +98,12 @@ export function installScrambleHover(root: Document): () => void {
       entry.textNode.nodeValue = entry.original;
     }
     el.style.minWidth = entry.prevMinWidth;
+    el.style.width = entry.prevWidth;
+    el.style.maxWidth = entry.prevMaxWidth;
+    el.style.height = entry.prevHeight;
+    el.style.maxHeight = entry.prevMaxHeight;
+    el.style.overflow = entry.prevOverflow;
+    el.style.whiteSpace = entry.prevWhiteSpace;
     active.delete(el);
   };
 
@@ -112,9 +124,23 @@ export function installScrambleHover(root: Document): () => void {
     if (original.trim().length < 2) return;
 
     const prevMinWidth = control.style.minWidth;
+    const prevWidth = control.style.width;
+    const prevMaxWidth = control.style.maxWidth;
+    const prevHeight = control.style.height;
+    const prevMaxHeight = control.style.maxHeight;
+    const prevOverflow = control.style.overflow;
+    const prevWhiteSpace = control.style.whiteSpace;
     const rect = control.getBoundingClientRect();
-    if (rect.width > 0) {
-      control.style.minWidth = `${Math.ceil(rect.width)}px`;
+    if (rect.width > 0 && rect.height > 0) {
+      const lockedW = `${Math.ceil(rect.width)}px`;
+      const lockedH = `${Math.ceil(rect.height)}px`;
+      control.style.minWidth = lockedW;
+      control.style.width = lockedW;
+      control.style.maxWidth = lockedW;
+      control.style.height = lockedH;
+      control.style.maxHeight = lockedH;
+      control.style.overflow = "hidden";
+      control.style.whiteSpace = "nowrap";
     }
     control.classList.add("is-ax-hovered");
 
@@ -126,6 +152,12 @@ export function installScrambleHover(root: Document): () => void {
       original,
       lastWritten: original,
       prevMinWidth,
+      prevWidth,
+      prevMaxWidth,
+      prevHeight,
+      prevMaxHeight,
+      prevOverflow,
+      prevWhiteSpace,
     };
 
     entry.timer = window.setInterval(() => {

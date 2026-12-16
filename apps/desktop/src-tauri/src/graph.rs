@@ -2060,7 +2060,7 @@ mod tests {
         let conn = setup_db();
         let id1 = ConversationId::new();
         let s1 = id1.to_string();
-        insert_recording(&conn, &s1, "QTrader [Refferal]", 1_000);
+        insert_recording(&conn, &s1, "Acme [Release]", 1_000);
 
         let long_turns: Vec<TranscriptTurn> = (0..120)
             .map(|i| TranscriptTurn {
@@ -2076,14 +2076,14 @@ mod tests {
             })
             .collect();
 
-        index_conversation_transcript(&conn, &s1, "QTrader [Refferal]", &long_turns).unwrap();
+        index_conversation_transcript(&conn, &s1, "Acme [Release]", &long_turns).unwrap();
 
         let prefix_hit = build_knowledge_graph(&conn, Some("реферал"), None);
         assert_eq!(prefix_hit.conversations.len(), 1);
         assert_eq!(prefix_hit.conversations[0].conversation_id, s1);
 
-        let sampled = sample_evenly_strided_text(Some("QTrader [Refferal]"), &long_turns);
-        assert!(sampled.contains("QTrader"));
+        let sampled = sample_evenly_strided_text(Some("Acme [Release]"), &long_turns);
+        assert!(sampled.contains("Acme"));
         assert!(sampled.contains("блок номер 0"));
         assert!(sampled.contains("реферальную") || long_turns.len() > 90);
     }

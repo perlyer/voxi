@@ -46,6 +46,10 @@ extern "C" {
         event_callback: EventCallback,
         pcm_callback: PcmCallback,
     ) -> *mut NativeSession;
+    fn voxi_capture_set_microphone(
+        session: *mut NativeSession,
+        microphone_uid: *const std::ffi::c_char,
+    );
     fn voxi_capture_start(session: *mut NativeSession) -> i32;
     fn voxi_capture_stop(session: *mut NativeSession) -> i32;
     fn voxi_capture_destroy(session: *mut NativeSession);
@@ -71,6 +75,14 @@ extern "C" {
         out_text: *mut *mut std::ffi::c_char,
     ) -> i32;
     fn voxi_screen_free_text(text: *mut std::ffi::c_char);
+    fn voxi_apple_intelligence_available() -> i32;
+    fn voxi_apple_intelligence_generate(
+        system_prompt: *const std::ffi::c_char,
+        user_prompt: *const std::ffi::c_char,
+        out_text: *mut *mut std::ffi::c_char,
+        out_error: *mut *mut std::ffi::c_char,
+    ) -> i32;
+    fn voxi_apple_intelligence_free(ptr: *mut std::ffi::c_char);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -205,6 +217,73 @@ pub fn recognize_text_jpeg(_image_bytes: &[u8]) -> Result<String, String> {
     Err("Apple Vision OCR is only available on Apple Silicon macOS".to_owned())
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn apple_intelligence_available() -> bool {
+    unsafe { voxi_apple_intelligence_available() == 1 }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub fn apple_intelligence_available() -> bool {
+    false
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn apple_intelligence_generate(
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, String> {
+    use std::ffi::{CStr, CString};
+
+    let c_sys = CString::new(system_prompt)
+        .map_err(|e| format!("Invalid system prompt for Apple Intelligence: {e}"))?;
+    let c_user = CString::new(user_prompt)
+        .map_err(|e| format!("Invalid user prompt for Apple Intelligence: {e}"))?;
+    let mut out_text: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut out_error: *mut std::ffi::c_char = std::ptr::null_mut();
+
+    let rc = unsafe {
+        voxi_apple_intelligence_generate(
+            c_sys.as_ptr(),
+            c_user.as_ptr(),
+            &mut out_text,
+            &mut out_error,
+        )
+    };
+
+    let text = if out_text.is_null() {
+        None
+    } else {
+        let s = unsafe { CStr::from_ptr(out_text) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { voxi_apple_intelligence_free(out_text) };
+        Some(s)
+    };
+    let err_msg = if out_error.is_null() {
+        None
+    } else {
+        let s = unsafe { CStr::from_ptr(out_error) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { voxi_apple_intelligence_free(out_error) };
+        Some(s)
+    };
+
+    if rc == 0 {
+        text.ok_or_else(|| "Apple Intelligence returned empty text".to_owned())
+    } else {
+        Err(err_msg.unwrap_or_else(|| format!("Apple Intelligence failed with status {rc}")))
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub fn apple_intelligence_generate(
+    _system_prompt: &str,
+    _user_prompt: &str,
+) -> Result<String, String> {
+    Err("Apple Intelligence is only available on Apple Silicon macOS 26+".to_owned())
+}
+
 #[doc(hidden)]
 pub trait NativeCaptureBridge: Send {
     fn create(
@@ -213,6 +292,7 @@ pub trait NativeCaptureBridge: Send {
         event_callback: EventCallback,
         pcm_callback: PcmCallback,
     ) -> *mut c_void;
+    fn set_microphone(&mut self, _session: *mut c_void, _uid: Option<&str>) {}
     fn start(&mut self, session: *mut c_void) -> i32;
     fn stop(&mut self, session: *mut c_void) -> i32;
     fn destroy(&mut self, session: *mut c_void);
@@ -229,6 +309,16 @@ impl NativeCaptureBridge for SystemNativeCaptureBridge {
         pcm_callback: PcmCallback,
     ) -> *mut c_void {
         unsafe { voxi_capture_create(context, event_callback, pcm_callback).cast() }
+    }
+
+    fn set_microphone(&mut self, session: *mut c_void, uid: Option<&str>) {
+        if let Some(id) = uid.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(c_id) = std::ffi::CString::new(id) {
+                unsafe { voxi_capture_set_microphone(session.cast(), c_id.as_ptr()) };
+            }
+        } else {
+            unsafe { voxi_capture_set_microphone(session.cast(), std::ptr::null()) };
+        }
     }
 
     fn start(&mut self, session: *mut c_void) -> i32 {
@@ -858,6 +948,7 @@ pub struct MacOsCaptureAdapter {
     levels: CaptureLevels,
     metrics: CaptureMetrics,
     lifecycle: Lifecycle,
+    preferred_microphone: Option<String>,
 }
 
 unsafe impl Send for MacOsCaptureAdapter {}
@@ -871,6 +962,7 @@ impl Default for MacOsCaptureAdapter {
             levels: CaptureLevels::default(),
             metrics: CaptureMetrics::default(),
             lifecycle: Lifecycle::new(),
+            preferred_microphone: None,
         }
     }
 }
@@ -904,6 +996,7 @@ impl MacOsCaptureAdapter {
             levels: CaptureLevels::default(),
             metrics: CaptureMetrics::default(),
             lifecycle: Lifecycle::new(),
+            preferred_microphone: None,
         }
     }
 
@@ -1072,7 +1165,8 @@ impl CallbackTestState {
 
 #[async_trait]
 impl CaptureAdapter for MacOsCaptureAdapter {
-    async fn prepare(&mut self, _config: CaptureConfig) -> Result<PreparedCapture, CaptureError> {
+    async fn prepare(&mut self, config: CaptureConfig) -> Result<PreparedCapture, CaptureError> {
+        self.preferred_microphone = config.microphone_device_id;
         Ok(PreparedCapture)
     }
 
@@ -1093,6 +1187,8 @@ impl CaptureAdapter for MacOsCaptureAdapter {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             return Err(CaptureError::NativeFailure(1));
         }
+        self.native_bridge
+            .set_microphone(native, self.preferred_microphone.as_deref());
         let start_status = self.native_bridge.start(native);
         if start_status != 0 {
             let start_error = CaptureError::NativeFailure(start_status.unsigned_abs());

@@ -1,13 +1,19 @@
 import { getStrings } from "../i18n";
-import { engineBadgeLabel, type DesktopViewState } from "../model";
+import {
+  engineBadgeLabel,
+  isActiveEngineReady,
+  type DesktopViewState,
+} from "../model";
 import { BrandMark } from "./BrandMark";
 import {
   IconChevronRight,
+  IconCpu,
   IconMic,
   IconOpenAi,
   IconRecordDot,
   IconSber,
   IconSettings,
+  IconUpload,
 } from "./icons";
 
 export interface ReadyViewProps {
@@ -15,6 +21,7 @@ export interface ReadyViewProps {
   pending: boolean;
   defaultMicrophone?: string | null;
   onStart: () => void;
+  onImportAudio?: () => void;
   onOpenSettings: () => void;
   onOpenOnboarding?: () => void;
 }
@@ -24,11 +31,11 @@ export function ReadyView({
   pending,
   defaultMicrophone = null,
   onStart,
+  onImportAudio,
   onOpenSettings,
   onOpenOnboarding,
 }: ReadyViewProps) {
-  const readyForAsr =
-    view.engine.server_found && view.engine.active_model_installed;
+  const readyForAsr = isActiveEngineReady(view);
   const s = getStrings(view.settings.ui_language).ready;
 
   return (
@@ -49,7 +56,9 @@ export function ReadyView({
         title={getStrings(view.settings.ui_language).sidebar.settingsTooltip}
       >
         <span className="engine-pill__icon" aria-hidden="true">
-          {(view.settings.asr_engine ?? "whisper") === "giga_am" ? (
+          {(view.settings.asr_engine ?? "universal") === "universal" ? (
+            <IconCpu />
+          ) : view.settings.asr_engine === "giga_am" ? (
             <IconSber />
           ) : (
             <IconOpenAi />
@@ -65,7 +74,9 @@ export function ReadyView({
 
       {defaultMicrophone && (
         <p className="ready-mic-pill" title={defaultMicrophone}>
-          <IconMic />
+          <span aria-hidden="true">
+            <IconMic />
+          </span>
           <span>{s.activeMicLabel(defaultMicrophone)}</span>
         </p>
       )}
@@ -96,6 +107,19 @@ export function ReadyView({
           </span>
           <span>{s.startRecording}</span>
         </button>
+        {onImportAudio && (
+          <button
+            type="button"
+            className="btn btn--ghost btn--with-icon"
+            onClick={onImportAudio}
+            disabled={pending}
+          >
+            <span className="btn__icon" aria-hidden="true">
+              <IconUpload />
+            </span>
+            <span>{s.importAudio}</span>
+          </button>
+        )}
         <button
           type="button"
           className="btn btn--ghost btn--with-icon"

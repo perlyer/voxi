@@ -7,6 +7,15 @@ const mocks = vi.hoisted(() => ({
   stopRecording: vi.fn(),
   reTranscribe: vi.fn(),
   analyzeRecording: vi.fn(),
+  runAiTemplates: vi.fn(),
+  deleteAiNote: vi.fn(),
+  exportAiNotes: vi.fn(),
+  proposeAiConfig: vi.fn(),
+  getAiConfigPrompt: vi.fn(),
+  previewAiConfigPatch: vi.fn(),
+  getMcpConfigSnippet: vi.fn(),
+  pickExportFolder: vi.fn(),
+  pickTemplateMarkdown: vi.fn(),
   cancelAnalysis: vi.fn(),
   batchAnalyzeUnanalyzed: vi.fn(),
   cancelBatch: vi.fn(),
@@ -47,11 +56,17 @@ const mocks = vi.hoisted(() => ({
   toggleScreenCapturePause: vi.fn(),
   updateScreenshotAnnotations: vi.fn(),
   setScreenshotStatus: vi.fn(),
+  deleteScreenshot: vi.fn(),
   copyScreenshotImage: vi.fn(),
   openQuickAnnotateHud: vi.fn(),
   getLiveScreenshotContext: vi.fn(),
   saveLiveScreenshotAnnotations: vi.fn(),
   analyzeScreenshotVisual: vi.fn(),
+  listAudioInputs: vi.fn(),
+  importAudioFiles: vi.fn(),
+  pickAndImportAudioFiles: vi.fn(),
+  pickCustomGgufModel: vi.fn(),
+  unloadAsrModel: vi.fn(),
 }));
 
 vi.mock("./api", () => mocks);
@@ -77,6 +92,8 @@ function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
       sherpa_found: false,
       sherpa_path: null,
       can_auto_download_sherpa: true,
+      universal_found: true,
+      apple_intelligence_available: false,
       installed_models: ["base"],
       active_model_installed: true,
       download_progress: null,
@@ -103,6 +120,9 @@ function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
         managed_gguf_path: null,
       },
       global_shortcut_enabled: true,
+      show_graph: true,
+      last_seen_version: "0.5.0",
+      show_whats_new_on_update: true,
     },
     recording: null,
     processing: null,
@@ -142,6 +162,37 @@ describe("App", () => {
     mocks.getStorageUsage.mockResolvedValue([]);
     mocks.probeLocalAiServers.mockResolvedValue([]);
     mocks.getDefaultMicrophone.mockResolvedValue(null);
+    mocks.listAudioInputs.mockResolvedValue([]);
+    mocks.importAudioFiles.mockResolvedValue(makeView());
+    mocks.pickAndImportAudioFiles.mockResolvedValue(null);
+    mocks.pickCustomGgufModel.mockResolvedValue(null);
+    mocks.unloadAsrModel.mockResolvedValue(makeView());
+    mocks.deleteScreenshot.mockResolvedValue(makeView());
+    mocks.runAiTemplates.mockResolvedValue(makeView());
+    mocks.proposeAiConfig.mockResolvedValue({
+      summary: "Обновлены настройки",
+      changes: ["Правило «Acme»"],
+      actions: [],
+      next_settings: makeView().settings,
+    });
+    mocks.getAiConfigPrompt.mockResolvedValue("You are Voxi's configuration assistant.");
+    mocks.previewAiConfigPatch.mockResolvedValue({
+      summary: "Обновлены настройки из JSON",
+      changes: ["Граф знаний: скрыт"],
+      actions: [],
+      next_settings: makeView().settings,
+    });
+    mocks.getMcpConfigSnippet.mockResolvedValue(
+      JSON.stringify({
+        mcpServers: {
+          voxi: { command: "/Applications/Voxi.app/Contents/MacOS/Voxi", args: ["--mcp"] },
+        },
+      }),
+    );
+    mocks.deleteAiNote.mockResolvedValue(makeView());
+    mocks.exportAiNotes.mockResolvedValue("/tmp/meetings/2026-12-16 - Call");
+    mocks.pickExportFolder.mockResolvedValue("/tmp/meetings");
+    mocks.pickTemplateMarkdown.mockResolvedValue(null);
     mocks.copyFullNote.mockResolvedValue(undefined);
     window.localStorage.clear();
   });
@@ -280,13 +331,13 @@ describe("App", () => {
     render(<App />);
     await waitFor(() => {
       expect(
-        screen.getByText("Локальный рекордер созвонов без облака"),
+        screen.getByText("Локальный рекордер созвонов"),
       ).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Далее →" }));
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
     expect(
-      screen.getByText("Права доступа и движок Whisper"),
+      screen.getByText("Права доступа и микрофон"),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Пропустить" }));
@@ -308,7 +359,7 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Мастер установки" }));
     expect(
-      screen.getByText("Локальный рекордер созвонов без облака"),
+      screen.getByText("Локальный рекордер созвонов"),
     ).toBeInTheDocument();
   });
 
@@ -665,7 +716,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
 
     expect(screen.getByText(/Podlodka Turbo RU/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Сбер GigaAM v3 (RU)" }));
+    fireEvent.click(screen.getByRole("button", { name: "GigaAM (ONNX)" }));
 
     expect(screen.getByText(/GigaAM v3 RNN-T/)).toBeInTheDocument();
     expect(screen.getByText(/GigaAM v3 CTC/)).toBeInTheDocument();
@@ -1248,16 +1299,12 @@ describe("App", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Спроси Voxi" }));
 
-    const modelTrigger = await screen.findByRole("button", {
+    const modelTrigger = await screen.findByRole("combobox", {
       name: "Выбор модели ИИ",
     });
     fireEvent.click(modelTrigger);
 
-    await waitFor(() => {
-      expect(mocks.testAiConnection).toHaveBeenCalledTimes(1);
-    });
-
-    const gemmaItem = await screen.findByRole("menuitemradio", {
+    const gemmaItem = await screen.findByRole("option", {
       name: "gemma3:12b",
     });
     fireEvent.click(gemmaItem);
@@ -1274,7 +1321,7 @@ describe("App", () => {
 
     fireEvent.click(modelTrigger);
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Настройки ИИ…" }),
+      await screen.findByRole("button", { name: "Управление провайдерами" }),
     );
 
     expect(
@@ -1386,7 +1433,7 @@ describe("App", () => {
     });
   });
 
-  it("passes selected AI analysis preset when launching analysis", async () => {
+  it("selects multiple AI templates, peeks prompts, and launches template runner", async () => {
     mocks.getState.mockResolvedValue(
       makeView({
         stage: "result_ready",
@@ -1426,22 +1473,31 @@ describe("App", () => {
         ],
       }),
     );
-    mocks.analyzeRecording.mockResolvedValue(makeView({ stage: "result_ready" }));
+    mocks.runAiTemplates.mockResolvedValue(makeView({ stage: "result_ready" }));
 
     render(<App />);
     fireEvent.click(await screen.findByRole("tab", { name: "Разбор ИИ" }));
 
-    const presetSelect = await screen.findByRole("combobox", {
-      name: "Фокус разбора",
+    // By default Summary + Tasks are checked (2), plus let's also check Roadmap (3)
+    const roadmapCheckbox = await screen.findByRole("checkbox", {
+      name: /Roadmap/i,
     });
-    fireEvent.click(presetSelect);
-    fireEvent.click(
-      await screen.findByRole("option", { name: "Дейли / стендап" }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Разобрать сейчас" }));
+    fireEvent.click(roadmapCheckbox);
+
+    // Peek transparent prompt for the first template
+    const peekBtns = screen.getAllByRole("button", { name: "Промпт" });
+    fireEvent.click(peekBtns[0]);
+    expect(document.querySelector(".analysis-runner__prompt-preview")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Запустить (3)" }));
 
     await waitFor(() => {
-      expect(mocks.analyzeRecording).toHaveBeenCalledWith("c1", "daily");
+      expect(mocks.runAiTemplates).toHaveBeenCalledWith(
+        "c1",
+        ["summary", "tasks", "roadmap"],
+        null,
+        null,
+      );
     });
   });
 
@@ -1622,7 +1678,7 @@ describe("App", () => {
             created_at_ms: 1_710_000_000_000,
             duration_ms: 60_000,
             status: "completed",
-            title: "Архитектура QTrader",
+            title: "Архитектура Acme",
             storage_bytes: 120_000,
             has_transcript: true,
             has_analysis: true,
@@ -1650,11 +1706,11 @@ describe("App", () => {
       name: "Поиск по записям…",
     });
     fireEvent.change(filterInput, { target: { value: "дейли" } });
-    expect(screen.queryByText("Архитектура QTrader")).not.toBeInTheDocument();
+    expect(screen.queryByText("Архитектура Acme")).not.toBeInTheDocument();
     expect(screen.getByText("Ежедневный дейли")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Очистить поиск" }));
-    expect(screen.getByText("Архитектура QTrader")).toBeInTheDocument();
+    expect(screen.getByText("Архитектура Acme")).toBeInTheDocument();
   });
 
   it("filters transcript turns with speaker chips and resets on All", async () => {
@@ -2415,7 +2471,7 @@ describe("App", () => {
     });
   });
 
-  it("renders stacked AI empty controls and analysis loader progress for analyzing calls", async () => {
+  it("renders template runner, multi-note tabs, export button, and analysis loader progress", async () => {
     const emptyState = makeView({
       stage: "result_ready",
       selected_conversation_id: "c-load",
@@ -2451,6 +2507,7 @@ describe("App", () => {
           auto_analyze: false,
           analysis_preset: "auto",
           managed_gguf_path: null,
+          export_folder: "/tmp/acme/meetings",
         },
       },
     });
@@ -2459,36 +2516,71 @@ describe("App", () => {
     const first = render(<App />);
     fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/i }));
 
-    const analyzeBtn = await screen.findByRole("button", { name: "Разобрать сейчас" });
-    const selectsGroup = document.querySelector(".analysis-empty__selects");
-    const ctaGroup = document.querySelector(".analysis-empty__cta");
-    expect(selectsGroup).toBeInTheDocument();
-    expect(ctaGroup).toBeInTheDocument();
-    expect(ctaGroup).toContainElement(analyzeBtn);
-    expect(
-      selectsGroup!.compareDocumentPosition(ctaGroup!) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Запустить (2)" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Настроить шаблоны" })).toBeInTheDocument();
 
     first.unmount();
 
     mocks.getState.mockResolvedValue({
       ...emptyState,
       analyzing_conversation_id: "c-load",
-      analysis_stage: "2/5",
+      analysis_stage: "2/5 · Таск-лист…",
     });
 
-    render(<App />);
+    const second = render(<App />);
     fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/i }));
 
     expect(document.querySelector(".analysis-loader")).toBeInTheDocument();
-    expect(await screen.findByText("Обработка фрагмента 2/5…")).toBeInTheDocument();
+    expect(await screen.findByText("2/5 · Таск-лист…")).toBeInTheDocument();
     expect(screen.getByText("deepseek-flash")).toBeInTheDocument();
     const progress = screen.getByRole("progressbar");
     expect(progress).toHaveAttribute("aria-valuenow", "44");
     expect(
       screen.getByRole("button", { name: "Остановить разбор" }),
     ).toBeInTheDocument();
+
+    second.unmount();
+
+    mocks.getState.mockResolvedValue({
+      ...emptyState,
+      notes: [
+        {
+          id: "summary",
+          template_id: "summary",
+          title: "Саммари встречи",
+          filename: "summary.md",
+          model: "deepseek-flash",
+          generated_at_ms: 1_710_000_050_000,
+          prompt_used: "Summary prompt",
+          markdown: "## Суть\nОбсудили релиз [00:01]",
+        },
+        {
+          id: "roadmap",
+          template_id: "roadmap",
+          title: "Roadmap / План",
+          filename: "roadmap.md",
+          model: "deepseek-flash",
+          generated_at_ms: 1_710_000_060_000,
+          prompt_used: "Roadmap prompt",
+          markdown: "## Фичи\n- [ ] Новые шаблоны ИИ",
+        },
+      ],
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ \(2\)/i }));
+    expect(await screen.findByText(/Обсудили релиз/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Roadmap / План" }));
+    expect(await screen.findByText(/Новые шаблоны ИИ/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Экспорт .md" }));
+    await waitFor(() => {
+      expect(mocks.exportAiNotes).toHaveBeenCalledWith(
+        "c-load",
+        "/tmp/acme/meetings",
+      );
+    });
   });
 
   it("saves independent auto_title switch without enabling auto_analyze", async () => {
@@ -2976,10 +3068,391 @@ describe("App", () => {
       expect(dialog.querySelector(".annotator-counter")?.textContent).toBe("2 / 2");
     });
 
+    // Markup overlay is hidden by default to maximize photo space, and toggles open on click
+    expect(screen.queryByRole("toolbar", { name: "Разметка" })).not.toBeInTheDocument();
+    const markupBtn = screen.getByRole("button", { name: "Разметка" });
+    fireEvent.click(markupBtn);
+    expect(screen.getByRole("toolbar", { name: "Разметка" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Стрелка" })).toBeInTheDocument();
+    fireEvent.click(markupBtn);
+    expect(screen.queryByRole("toolbar", { name: "Разметка" })).not.toBeInTheDocument();
+
     // Close modal with the top-right close cross button
     fireEvent.click(closeBtn!);
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "Разметка скриншота" })).not.toBeInTheDocument();
     });
+  });
+
+  it("supports Universal GGUF model catalog and filter pills in Settings", async () => {
+    mocks.getState.mockResolvedValue(
+      makeView({
+        settings: {
+          ...makeView().settings,
+          asr_engine: "universal",
+          model_id: "parakeet_tdt_v3",
+        },
+        engine: {
+          ...makeView().engine,
+          installed_models: ["parakeet_tdt_v3"],
+          active_model_installed: true,
+        },
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Настройки" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
+
+    expect(screen.getAllByText(/Parakeet TDT 0\.6B v3/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("tab", { name: /Все \(15\)/ }));
+    expect(screen.getByText(/Moonshine Base/)).toBeInTheDocument();
+    expect(screen.getByText(/Qwen3-ASR 1\.7B/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Русский" }));
+    expect(screen.getAllByText(/GigaAM v4/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Moonshine Base/)).not.toBeInTheDocument();
+  });
+
+  it("hides Knowledge Graph tab when show_graph is false", async () => {
+    mocks.getState.mockResolvedValue(
+      makeView({
+        settings: {
+          ...makeView().settings,
+          show_graph: false,
+        },
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Начать запись" })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("tab", { name: /Граф/ })).not.toBeInTheDocument();
+  });
+
+  it("walks through 5-step onboarding including Screen & Photos step", async () => {
+    const base = makeView();
+    mocks.getState.mockResolvedValue(base);
+    mocks.updateSettings.mockImplementation(async (next) => ({
+      ...base,
+      settings: next,
+    }));
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Мастер установки" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Мастер установки" }));
+
+    // Step 0 -> 1 -> 2 -> 3 (Экран и фото)
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    expect(screen.getByText("Права доступа и микрофон")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    expect(screen.getByText("Модель распознавания речи")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    expect(screen.getByText("Экран и скриншоты")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Вручную" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    expect(screen.getByText("Voxi готов к работе")).toBeInTheDocument();
+  });
+
+  it("captures custom global shortcuts and resets defaults in Settings", async () => {
+    const base = makeView();
+    mocks.getState.mockResolvedValue(base);
+    mocks.updateSettings.mockImplementation(async (next) => ({
+      ...base,
+      settings: next,
+    }));
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Настройки" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Клавиши" }));
+
+    const captureBtns = document.querySelectorAll(".shortcut-capture-btn");
+    expect(captureBtns.length).toBeGreaterThanOrEqual(4);
+    fireEvent.click(captureBtns[0]);
+    expect(screen.getByText("Нажмите клавиши…")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true, shiftKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          shortcuts: expect.objectContaining({
+            toggle_recording: "CmdOrCtrl+Shift+K",
+          }),
+        }),
+      );
+    });
+  });
+
+  it("triggers audio import picker from ReadyView and sidebar", async () => {
+    mocks.getState.mockResolvedValue(makeView());
+    mocks.pickAndImportAudioFiles.mockResolvedValue(makeView());
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Импорт аудио" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Импорт аудио" }));
+    await waitFor(() => {
+      expect(mocks.pickAndImportAudioFiles).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("shows What's New modal after version upgrade and persists last_seen_version", async () => {
+    const base = makeView({
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Созвон",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 15_000,
+          status: "ready",
+          storage_bytes: 120_000,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      settings: {
+        ...makeView().settings,
+        last_seen_version: "0.4.1",
+        show_whats_new_on_update: true,
+      },
+    });
+    mocks.getState.mockResolvedValue(base);
+    mocks.updateSettings.mockResolvedValue(base);
+
+    render(<App />);
+    const modal = await screen.findByRole("dialog", { name: /Что нового в Voxi v0\.5\.0/ });
+    expect(modal).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Понятно" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          last_seen_version: "0.5.0",
+        }),
+      );
+    });
+  });
+
+  it("deletes a screenshot with two-click confirmation from Screen tab", async () => {
+    const withShot = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c1",
+      recording_title: "Созвон",
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Созвон",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 60_000,
+          status: "ready",
+          storage_bytes: 200_000,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      screenshots: [
+        {
+          id: "shot-del-1",
+          timestamp_ms: 10_000,
+          end_timestamp_ms: 15_000,
+          intervals: [{ start_ms: 10_000, end_ms: 15_000 }],
+          relative_path: "screenshots/shot-del-1.jpg",
+          width: 2560,
+          height: 1440,
+          app_name: "Chrome",
+          window_title: "Slide",
+          trigger: "auto",
+          status: "promoted",
+          score_bps: 7500,
+          pinned: false,
+          caption: null,
+          ocr_text: null,
+          linked_turn_index: null,
+          annotations: { schema_version: 1, items: [] },
+        },
+      ],
+    });
+    const afterDelete = { ...withShot, screenshots: [] };
+    mocks.getState.mockResolvedValue(withShot);
+    mocks.deleteScreenshot.mockResolvedValue(afterDelete);
+
+    render(<App />);
+    const screenTab = await screen.findByRole("tab", { name: /Экран/ });
+    fireEvent.click(screenTab);
+
+    const deleteBtn = await screen.findByRole("button", { name: "Удалить" });
+    fireEvent.click(deleteBtn);
+    expect(mocks.deleteScreenshot).not.toHaveBeenCalled();
+
+    const confirmBtn = screen.getByRole("button", { name: "Удалить?" });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(mocks.deleteScreenshot).toHaveBeenCalledWith("c1", "shot-del-1");
+    });
+  });
+
+  it("moves Templates to its own Settings tab and applies AI Configurator proposal", async () => {
+    const initial = makeView();
+    initial.settings.ai = {
+      ...initial.settings.ai,
+      provider: "cloud",
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      api_key: "sk-test",
+    };
+    const proposedSettings = structuredClone(initial.settings);
+    proposedSettings.ai.project_rules = [
+      {
+        id: "acme",
+        name: "Acme",
+        enabled: true,
+        match_keywords: ["acme", "релиз"],
+        template_ids: ["summary", "tasks", "roadmap"],
+        export_folder: "/Users/me/acme/meetings",
+        auto_export: true,
+      },
+    ];
+    mocks.getState.mockResolvedValue(initial);
+    mocks.proposeAiConfig.mockResolvedValue({
+      summary: "Добавлено правило для проекта Acme",
+      changes: ["Правило «Acme»: шаблоны summary, tasks, roadmap"],
+      actions: [],
+      next_settings: proposedSettings,
+    });
+    mocks.updateSettings.mockResolvedValue({
+      ...initial,
+      settings: proposedSettings,
+    });
+
+    render(<App />);
+    const settingsBtn = await screen.findByRole("button", { name: "Настройки" });
+    fireEvent.click(settingsBtn);
+
+    const templatesTab = await screen.findByRole("tab", { name: "Шаблоны" });
+    fireEvent.click(templatesTab);
+    expect(await screen.findByText("Правила по проектам")).toBeTruthy();
+
+    const assistantTab = screen.getByRole("tab", { name: "Настройка с ИИ" });
+    fireEvent.click(assistantTab);
+    expect(await screen.findByText("Скопировать промпт для агента")).toBeTruthy();
+
+    const promptInput = await screen.findByPlaceholderText(/Acme/);
+    fireEvent.change(promptInput, {
+      target: { value: "Для созвонов по Acme сохраняй summary, tasks, roadmap в /Users/me/acme/meetings" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Предложить изменения" }));
+
+    expect(
+      await screen.findByText("Добавлено правило для проекта Acme"),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Применить" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledTimes(1);
+    });
+    const savedArg = mocks.updateSettings.mock.calls[0][0];
+    expect(savedArg.ai.project_rules).toHaveLength(1);
+    expect(savedArg.ai.project_rules[0].name).toBe("Acme");
+    expect(savedArg.ai.project_rules[0].export_folder).toBe(
+      "/Users/me/acme/meetings",
+    );
+  });
+
+  it("switches between multiple configured AI providers and models via AiModelPicker", async () => {
+    const viewWithTwoProviders = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c1",
+      recording_title: "Product Sync",
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Product Sync",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 60_000,
+          status: "ready",
+          storage_bytes: 120_000,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      turns: [
+        {
+          start_ms: 0,
+          end_ms: 4_000,
+          speaker: "You",
+          track: "microphone",
+          text: "Let's discuss the release timeline.",
+        },
+      ],
+    });
+    viewWithTwoProviders.settings.ai = {
+      ...viewWithTwoProviders.settings.ai,
+      provider: "cloud",
+      base_url: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      api_key: "sk-deepseek",
+      profiles: {
+        "cloud:deepseek": {
+          base_url: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+          api_key: "sk-deepseek",
+          cached_models: ["deepseek-chat", "deepseek-reasoner"],
+        },
+        "cloud:gemini": {
+          base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+          model: "gemini-2.5-flash",
+          api_key: "sk-gemini",
+          cached_models: ["gemini-2.5-flash", "gemini-2.5-pro"],
+        },
+      },
+    };
+    mocks.getState.mockResolvedValue(viewWithTwoProviders);
+    mocks.updateSettings.mockImplementation(async (nextSettings) => ({
+      ...viewWithTwoProviders,
+      settings: nextSettings,
+    }));
+
+    render(<App />);
+    const analysisTab = await screen.findByRole("tab", { name: /Разбор ИИ/ });
+    fireEvent.click(analysisTab);
+
+    const pickerBtn = await screen.findByRole("combobox", { name: "Модель ИИ" });
+    fireEvent.click(pickerBtn);
+
+    const geminiTab = await screen.findByRole("tab", { name: "Gemini" });
+    fireEvent.click(geminiTab);
+
+    const proOption = await screen.findByRole("option", { name: "gemini-2.5-pro" });
+    fireEvent.click(proOption);
+
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledTimes(1);
+    });
+    const updatedAi = mocks.updateSettings.mock.calls[0][0].ai;
+    expect(updatedAi.model).toBe("gemini-2.5-pro");
+    expect(updatedAi.api_key).toBe("sk-gemini");
+    expect(updatedAi.profiles["cloud:deepseek"].api_key).toBe("sk-deepseek");
   });
 });

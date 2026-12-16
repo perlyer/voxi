@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
@@ -24,6 +24,42 @@ const CHUNK_MAX_CHARS: usize = 10_000;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(180);
 const AI_LOG_MAX_BYTES: u64 = 256 * 1024;
+const APPLE_INTELLIGENCE_SENTINEL: &str = "apple-intelligence://local";
+
+pub fn is_apple_intelligence_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        voxi_capture_macos::apple_intelligence_available()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn call_apple_intelligence(system_prompt: &str, messages: &[Value]) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut user_parts = Vec::new();
+        for msg in messages {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+            if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                if role == "user" {
+                    user_parts.push(content.to_owned());
+                } else {
+                    user_parts.push(format!("[{role}]\n{content}"));
+                }
+            }
+        }
+        let prompt = user_parts.join("\n\n");
+        voxi_capture_macos::apple_intelligence_generate(system_prompt, &prompt)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (system_prompt, messages);
+        Err("Apple Intelligence is only available on Apple Silicon macOS 26+".to_owned())
+    }
+}
 
 pub(crate) fn append_ai_log(log_path: Option<&Path>, entry: &str) {
     let Some(path) = log_path else {
@@ -58,6 +94,7 @@ pub enum AiProvider {
     Disabled,
     Local,
     Cloud,
+    AppleIntelligence,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -80,6 +117,183 @@ pub struct AiProviderProfile {
     pub api_key: String,
     #[serde(default)]
     pub cached_models: Vec<String>,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiTemplate {
+    pub id: String,
+    pub name: String,
+    pub filename: String,
+    pub prompt: String,
+    pub run_by_default: bool,
+}
+
+impl Default for AiTemplate {
+    fn default() -> Self {
+        Self {
+            id: "custom".to_owned(),
+            name: "Custom note".to_owned(),
+            filename: "note.md".to_owned(),
+            prompt: String::new(),
+            run_by_default: false,
+        }
+    }
+}
+
+pub fn default_ai_templates() -> Vec<AiTemplate> {
+    vec![
+        AiTemplate {
+            id: "summary".to_owned(),
+            name: "Саммари встречи".to_owned(),
+            filename: "summary.md".to_owned(),
+            prompt: "Сделай структурированное саммари созвона в Markdown на языке разговора:\n\
+## Суть встречи\n\
+2–4 предложения о главном.\n\n\
+## Ключевые решения\n\
+- Короткие пункты с конкретными договорённостями и таймкодами [MM:SS].\n\n\
+## Важные темы и детали\n\
+- Основные обсуждённые вопросы, аргументы и ограничения с таймкодами [MM:SS].\n\n\
+## Открытые вопросы\n\
+- Что осталось решить или уточнить на следующей встрече.\n\n\
+Пиши без воды и не выдумывай факты, которых не было в транскрипте."
+                .to_owned(),
+            run_by_default: true,
+        },
+        AiTemplate {
+            id: "tasks".to_owned(),
+            name: "Таск-лист".to_owned(),
+            filename: "tasks.md".to_owned(),
+            prompt: "Извлеки все конкретные задачи, правки и action items из разговора в формате Markdown чек-листа на языке разговора.\n\
+Сгруппируй по блокам:\n\
+## Ближайшие задачи\n\
+- [ ] **[Ответственный, если назван]** Конкретная задача — краткий контекст [MM:SS]\n\n\
+## В бэклог / Позже\n\
+- [ ] ...\n\n\
+## Ожидания / Зависимости\n\
+- Кого или чего ждём.\n\n\
+Добавляй только реально прозвучавшие задачи, без общих фраз."
+                .to_owned(),
+            run_by_default: true,
+        },
+        AiTemplate {
+            id: "roadmap".to_owned(),
+            name: "Roadmap / План".to_owned(),
+            filename: "roadmap.md".to_owned(),
+            prompt: "Собери продуктовый roadmap и план доработок по итогам встречи в Markdown на языке разговора:\n\
+## Фичи и улучшения\n\
+- Что решили добавить или изменить в продукте/интерфейсе с таймкодами [MM:SS].\n\n\
+## Баги и техдолг\n\
+- Что сломано или требует рефакторинга.\n\n\
+## Идеи и гипотезы\n\
+- Что обсудили на будущее / требует проверки.\n\n\
+## Следующий шаг / Веха\n\
+- К чему идём к следующему созвону."
+                .to_owned(),
+            run_by_default: false,
+        },
+    ]
+}
+
+pub fn sanitize_template_filename(raw: &str, fallback_id: &str) -> String {
+    let trimmed = raw.trim();
+    let stem = trimmed
+        .strip_suffix(".md")
+        .or_else(|| trimmed.strip_suffix(".MD"))
+        .unwrap_or(trimmed);
+    let mut clean = String::with_capacity(stem.len().min(64));
+    for ch in stem.chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            clean.push(ch);
+        } else if ch.is_whitespace() && !clean.ends_with('-') && !clean.is_empty() {
+            clean.push('-');
+        }
+        if clean.len() >= 60 {
+            break;
+        }
+    }
+    let clean = clean.trim_matches('-').to_owned();
+    let base = if clean.is_empty() {
+        let fb: String = fallback_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(40)
+            .collect();
+        if fb.is_empty() {
+            "note".to_owned()
+        } else {
+            fb
+        }
+    } else {
+        clean
+    };
+    format!("{base}.md")
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiProjectRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub match_keywords: Vec<String>,
+    pub template_ids: Vec<String>,
+    pub export_folder: Option<String>,
+    pub auto_export: bool,
+}
+
+impl Default for AiProjectRule {
+    fn default() -> Self {
+        Self {
+            id: "project".to_owned(),
+            name: "Project".to_owned(),
+            enabled: true,
+            match_keywords: Vec::new(),
+            template_ids: Vec::new(),
+            export_folder: None,
+            auto_export: true,
+        }
+    }
+}
+
+pub fn match_project_rule<'a>(
+    rules: &'a [AiProjectRule],
+    title: &str,
+    turns: &[TranscriptTurn],
+) -> Option<&'a AiProjectRule> {
+    let title_lower = title.to_lowercase();
+    let transcript_lower = turns
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+
+    let mut best: Option<(usize, &'a AiProjectRule)> = None;
+    for rule in rules {
+        if !rule.enabled || rule.match_keywords.is_empty() {
+            continue;
+        }
+        let mut score = 0usize;
+        for kw in &rule.match_keywords {
+            let clean = kw.trim().to_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if title_lower.contains(&clean) {
+                score += 3;
+            }
+            if transcript_lower.contains(&clean) {
+                score += 1;
+            }
+        }
+        if score > 0 && best.map_or(true, |(best_score, _)| score > best_score) {
+            best = Some((score, rule));
+        }
+    }
+    best.map(|(_, r)| r)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -100,6 +314,14 @@ pub struct AiSettings {
     pub profiles: BTreeMap<String, AiProviderProfile>,
     #[serde(default)]
     pub recent_models: Vec<String>,
+    #[serde(default = "default_ai_templates")]
+    pub templates: Vec<AiTemplate>,
+    #[serde(default)]
+    pub project_rules: Vec<AiProjectRule>,
+    #[serde(default)]
+    pub export_folder: Option<String>,
+    #[serde(default)]
+    pub auto_export_notes: bool,
 }
 
 impl Default for AiSettings {
@@ -115,6 +337,10 @@ impl Default for AiSettings {
             managed_gguf_path: None,
             profiles: BTreeMap::new(),
             recent_models: Vec::new(),
+            templates: default_ai_templates(),
+            project_rules: Vec::new(),
+            export_folder: None,
+            auto_export_notes: false,
         }
     }
 }
@@ -341,6 +567,22 @@ fn normalize_listed_model_id(raw: &str) -> Option<String> {
 }
 
 pub fn test_connection(settings: &AiSettings) -> AiConnectionCheck {
+    if settings.provider == AiProvider::AppleIntelligence {
+        return if is_apple_intelligence_available() {
+            AiConnectionCheck {
+                ok: true,
+                message: "Apple Intelligence (on-device Foundation Models) is ready.".to_owned(),
+                models: vec!["apple-intelligence".to_owned()],
+            }
+        } else {
+            AiConnectionCheck {
+                ok: false,
+                message: "Apple Intelligence requires Apple Silicon macOS 26+ with Apple Intelligence enabled in System Settings.".to_owned(),
+                models: Vec::new(),
+            }
+        };
+    }
+
     let base_url = match normalize_base_url(&settings.base_url) {
         Ok(url) => url,
         Err(err) => {
@@ -571,6 +813,9 @@ pub fn analyze_screenshot_image(
     if settings.provider == AiProvider::Disabled {
         return Err("AI provider is disabled in Settings".to_owned());
     }
+    if settings.provider == AiProvider::AppleIntelligence {
+        return Err("Apple Intelligence on-device model is text-only; use a vision-capable local or cloud model to describe screenshots.".to_owned());
+    }
     let base_url = normalize_base_url(&settings.base_url)?;
     let model = settings.model.trim();
     if model.is_empty() {
@@ -689,15 +934,27 @@ pub fn analyze_transcript_with_controls(
     if settings.provider == AiProvider::Disabled {
         return Err("AI analysis is disabled in Settings".to_owned());
     }
-    let base_url = normalize_base_url(&settings.base_url)?;
-    let model = settings.model.trim();
-    if model.is_empty() {
-        return Err("AI model name is required".to_owned());
-    }
-    let api_key = settings.api_key.trim();
-    if settings.provider == AiProvider::Cloud && api_key.is_empty() {
-        return Err("API key is required for Cloud AI provider".to_owned());
-    }
+    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
+        if !is_apple_intelligence_available() {
+            return Err("Apple Intelligence is not available on this device".to_owned());
+        }
+        (
+            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
+            "apple-intelligence",
+            "",
+        )
+    } else {
+        let base_url = normalize_base_url(&settings.base_url)?;
+        let model = settings.model.trim();
+        if model.is_empty() {
+            return Err("AI model name is required".to_owned());
+        }
+        let api_key = settings.api_key.trim();
+        if settings.provider == AiProvider::Cloud && api_key.is_empty() {
+            return Err("API key is required for Cloud AI provider".to_owned());
+        }
+        (base_url, model, api_key)
+    };
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("AI_ANALYSIS_CANCELED".to_owned());
     }
@@ -905,17 +1162,25 @@ pub fn generate_call_title(
     if settings.provider == AiProvider::Disabled {
         return Err("AI analysis is disabled in Settings".to_owned());
     }
-    let model = settings.model.trim();
-    if model.is_empty() {
-        return Err("AI model name is empty".to_owned());
-    }
-    let base_url = normalize_base_url(&settings.base_url)?;
-    if settings.provider == AiProvider::Cloud
-        && settings.api_key.trim().is_empty()
-        && !is_local_url(&base_url)
-    {
-        return Err("API key is required for cloud AI provider".to_owned());
-    }
+    let (base_url, model) = if settings.provider == AiProvider::AppleIntelligence {
+        if !is_apple_intelligence_available() {
+            return Err("Apple Intelligence is not available on this device".to_owned());
+        }
+        (APPLE_INTELLIGENCE_SENTINEL.to_owned(), "apple-intelligence")
+    } else {
+        let model = settings.model.trim();
+        if model.is_empty() {
+            return Err("AI model name is empty".to_owned());
+        }
+        let base_url = normalize_base_url(&settings.base_url)?;
+        if settings.provider == AiProvider::Cloud
+            && settings.api_key.trim().is_empty()
+            && !is_local_url(&base_url)
+        {
+            return Err("API key is required for cloud AI provider".to_owned());
+        }
+        (base_url, model)
+    };
 
     let full_text = format_transcript_lines(turns).join("\n");
     if full_text.trim().is_empty() {
@@ -1082,6 +1347,14 @@ fn chat_completion_messages_with_budget(
     cancel: Option<&AtomicBool>,
     log_path: Option<&Path>,
 ) -> Result<String, String> {
+    if base_url == APPLE_INTELLIGENCE_SENTINEL {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("AI_ANALYSIS_CANCELED".to_owned());
+        }
+        append_ai_log(log_path, "request provider=apple_intelligence");
+        return call_apple_intelligence(system_prompt, messages);
+    }
+
     let local_endpoint = is_local_url(base_url);
 
     if is_anthropic_url(base_url) {
@@ -1979,15 +2252,27 @@ pub fn answer_question(
         return Err("No recordings available to search yet.".to_owned());
     }
 
-    let base_url = normalize_base_url(&settings.base_url)?;
-    let model = settings.model.trim();
-    if model.is_empty() {
-        return Err("AI model is empty. Select a model in Settings.".to_owned());
-    }
-    let api_key = settings.api_key.trim();
-    if settings.provider == AiProvider::Cloud && api_key.is_empty() {
-        return Err("API key is required for cloud AI provider.".to_owned());
-    }
+    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
+        if !is_apple_intelligence_available() {
+            return Err("Apple Intelligence is not available on this device.".to_owned());
+        }
+        (
+            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
+            "apple-intelligence",
+            "",
+        )
+    } else {
+        let base_url = normalize_base_url(&settings.base_url)?;
+        let model = settings.model.trim();
+        if model.is_empty() {
+            return Err("AI model is empty. Select a model in Settings.".to_owned());
+        }
+        let api_key = settings.api_key.trim();
+        if settings.provider == AiProvider::Cloud && api_key.is_empty() {
+            return Err("API key is required for cloud AI provider.".to_owned());
+        }
+        (base_url, model, api_key)
+    };
 
     let lang_instruction = if ui_language.eq_ignore_ascii_case("en") {
         "Respond strictly in English."
@@ -2172,6 +2457,1048 @@ pub fn parse_ask_answer(raw: &str, contexts: &[AskCallContext], model: &str) -> 
         citations,
         model: model.to_owned(),
     }
+}
+
+fn strip_markdown_outer_fence(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
+        if let Some(inner) = after_lang.strip_suffix("```") {
+            return inner.trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_template_markdown(
+    settings: &AiSettings,
+    template_name: &str,
+    template_prompt: &str,
+    conversation_title: &str,
+    turns: &[TranscriptTurn],
+    visual_context: &[String],
+    cancel: Option<&AtomicBool>,
+    log_path: Option<&Path>,
+) -> Result<(String, String), String> {
+    if settings.provider == AiProvider::Disabled {
+        return Err("AI provider is disabled in Settings".to_owned());
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("AI_ANALYSIS_CANCELED".to_owned());
+    }
+    let clean_prompt = template_prompt.trim();
+    if clean_prompt.is_empty() {
+        return Err("Template prompt is empty".to_owned());
+    }
+
+    let lines = format_transcript_lines(turns);
+    if lines.is_empty() {
+        return Err("Transcript is empty — transcribe the recording first".to_owned());
+    }
+
+    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
+        if !is_apple_intelligence_available() {
+            return Err("Apple Intelligence is not available on this device.".to_owned());
+        }
+        (
+            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
+            "apple-intelligence".to_owned(),
+            String::new(),
+        )
+    } else {
+        let base = normalize_base_url(&settings.base_url)?;
+        let m = settings.model.trim().to_owned();
+        if m.is_empty() {
+            return Err("AI model is empty in Settings".to_owned());
+        }
+        (base, m, settings.api_key.trim().to_owned())
+    };
+
+    let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
+    let client = build_client(Duration::from_secs(if is_local { 300 } else { 120 }))?;
+    let max_transcript_chars = if base_url == APPLE_INTELLIGENCE_SENTINEL {
+        8_000
+    } else if is_local {
+        16_000
+    } else {
+        64_000
+    };
+
+    let mut visual_block = String::new();
+    if !visual_context.is_empty() {
+        visual_block.push_str("\n\nOn-screen context (key screenshots / OCR):\n");
+        for item in visual_context.iter().take(12) {
+            visual_block.push_str("- ");
+            visual_block.push_str(item);
+            visual_block.push('\n');
+        }
+    }
+
+    let chunks = chunk_transcript_lines(&lines, max_transcript_chars);
+    let system_prompt = "You are a precise meeting notes assistant. Follow the user's template instructions faithfully and output clean GitHub-flavored Markdown. Preserve [MM:SS] timestamps when referencing moments in the call. Never invent facts, owners, or dates that are not present in the transcript.";
+
+    let combined_source = if chunks.len() == 1 {
+        chunks[0].clone()
+    } else {
+        let mut partials = Vec::with_capacity(chunks.len());
+        let map_system = "Extract all facts, decisions, tasks, feature ideas, owners, and [MM:SS] timestamps relevant to the user's instructions from this transcript segment. Output concise Markdown bullet points without omitting concrete details.";
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("AI_ANALYSIS_CANCELED".to_owned());
+            }
+            let user_msg = format!(
+                "Call: {conversation_title}\nTemplate: {template_name}\nInstructions:\n{clean_prompt}\n\nTranscript part {}/{}:\n{chunk}",
+                idx + 1,
+                chunks.len()
+            );
+            let msgs = vec![json!({ "role": "user", "content": user_msg })];
+            let part = chat_completion_messages_with_budget(
+                &client, &base_url, &api_key, &model, map_system, &msgs, false, 2048, cancel,
+                log_path,
+            )?;
+            partials.push(format!("### Part {}\n{}", idx + 1, part.trim()));
+        }
+        partials.join("\n\n")
+    };
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("AI_ANALYSIS_CANCELED".to_owned());
+    }
+
+    let final_user_msg = format!(
+        "Call title: {conversation_title}\nDocument: {template_name}\n\nInstructions:\n{clean_prompt}{visual_block}\n\nTranscript:\n{combined_source}"
+    );
+    let msgs = vec![json!({ "role": "user", "content": final_user_msg })];
+    let raw = chat_completion_messages_with_budget(
+        &client,
+        &base_url,
+        &api_key,
+        &model,
+        system_prompt,
+        &msgs,
+        false,
+        4096,
+        cancel,
+        log_path,
+    )?;
+
+    let cleaned = strip_markdown_outer_fence(&raw);
+    if cleaned.is_empty() {
+        return Err("AI returned an empty response".to_owned());
+    }
+    Ok((cleaned, model))
+}
+
+#[derive(Clone, Debug)]
+pub struct TemplateBatchJob {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+}
+
+fn parse_batch_template_sections(raw: &str, expected_ids: &[&str]) -> HashMap<String, String> {
+    let mut text = raw.to_owned();
+    strip_tag_block(&mut text, "<think>", "</think>");
+    strip_tag_block(&mut text, "<thought>", "</thought>");
+    let mut results = HashMap::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_start) = text[cursor..].find("<<<VOXI_DOC:") {
+        let tag_start = cursor + rel_start + "<<<VOXI_DOC:".len();
+        let Some(rel_close) = text[tag_start..].find(">>>") else {
+            break;
+        };
+        let raw_id = text[tag_start..tag_start + rel_close].trim();
+        let body_start = tag_start + rel_close + 3;
+
+        let next_end = text[body_start..].find("<<<END_VOXI_DOC>>>");
+        let next_doc = text[body_start..].find("<<<VOXI_DOC:");
+        let (body_end, next_cursor) = match (next_end, next_doc) {
+            (Some(e), Some(d)) if e < d => {
+                (body_start + e, body_start + e + "<<<END_VOXI_DOC>>>".len())
+            }
+            (_, Some(d)) => (body_start + d, body_start + d),
+            (Some(e), None) => (body_start + e, body_start + e + "<<<END_VOXI_DOC>>>".len()),
+            (None, None) => (text.len(), text.len()),
+        };
+
+        let body = strip_markdown_outer_fence(text[body_start..body_end].trim());
+        if !body.is_empty() {
+            if let Some(matched) = expected_ids
+                .iter()
+                .find(|id| id.eq_ignore_ascii_case(raw_id))
+            {
+                results.insert((*matched).to_owned(), body);
+            }
+        }
+        cursor = next_cursor;
+    }
+
+    results
+}
+
+/// Generates multiple template documents from a single transcript pass so users
+/// pay input tokens only once regardless of how many templates are selected.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_templates_batch_markdown(
+    settings: &AiSettings,
+    jobs: &[TemplateBatchJob],
+    conversation_title: &str,
+    turns: &[TranscriptTurn],
+    visual_context: &[String],
+    cancel: Option<&AtomicBool>,
+    log_path: Option<&Path>,
+) -> Result<(HashMap<String, String>, String), String> {
+    if jobs.is_empty() {
+        return Err("No templates provided".to_owned());
+    }
+    if settings.provider == AiProvider::Disabled {
+        return Err("AI provider is disabled in Settings".to_owned());
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("AI_ANALYSIS_CANCELED".to_owned());
+    }
+
+    let lines = format_transcript_lines(turns);
+    if lines.is_empty() {
+        return Err("Transcript is empty — transcribe the recording first".to_owned());
+    }
+
+    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
+        if !is_apple_intelligence_available() {
+            return Err("Apple Intelligence is not available on this device.".to_owned());
+        }
+        (
+            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
+            "apple-intelligence".to_owned(),
+            String::new(),
+        )
+    } else {
+        let base = normalize_base_url(&settings.base_url)?;
+        let m = settings.model.trim().to_owned();
+        if m.is_empty() {
+            return Err("AI model is empty in Settings".to_owned());
+        }
+        (base, m, settings.api_key.trim().to_owned())
+    };
+
+    let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
+    let client = build_client(Duration::from_secs(if is_local { 360 } else { 150 }))?;
+    let max_transcript_chars = if base_url == APPLE_INTELLIGENCE_SENTINEL {
+        8_000
+    } else if is_local {
+        16_000
+    } else {
+        64_000
+    };
+
+    let mut visual_block = String::new();
+    if !visual_context.is_empty() {
+        visual_block.push_str("\n\nOn-screen context (key screenshots / OCR):\n");
+        for item in visual_context.iter().take(12) {
+            visual_block.push_str("- ");
+            visual_block.push_str(item);
+            visual_block.push('\n');
+        }
+    }
+
+    let mut specs = String::new();
+    for (idx, job) in jobs.iter().enumerate() {
+        specs.push_str(&format!(
+            "### Document {} — id=\"{}\" ({})\nInstructions:\n{}\n\n",
+            idx + 1,
+            job.id,
+            job.name,
+            job.prompt.trim()
+        ));
+    }
+
+    let chunks = chunk_transcript_lines(&lines, max_transcript_chars);
+    let combined_source = if chunks.len() == 1 {
+        chunks[0].clone()
+    } else {
+        let mut partials = Vec::with_capacity(chunks.len());
+        let map_system = "Extract all facts, decisions, tasks, roadmap items, owners, and [MM:SS] timestamps from this transcript segment so downstream documents can be compiled accurately. Output concise Markdown bullet points.";
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("AI_ANALYSIS_CANCELED".to_owned());
+            }
+            let user_msg = format!(
+                "Call: {conversation_title}\nTranscript part {}/{}:\n{chunk}",
+                idx + 1,
+                chunks.len()
+            );
+            let msgs = vec![json!({ "role": "user", "content": user_msg })];
+            let part = chat_completion_messages_with_budget(
+                &client, &base_url, &api_key, &model, map_system, &msgs, false, 2048, cancel,
+                log_path,
+            )?;
+            partials.push(format!("### Part {}\n{}", idx + 1, part.trim()));
+        }
+        partials.join("\n\n")
+    };
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("AI_ANALYSIS_CANCELED".to_owned());
+    }
+
+    let system_prompt = "You are a precise meeting notes assistant. Produce ALL requested documents in a single response in clean GitHub-flavored Markdown. Wrap EACH document strictly between <<<VOXI_DOC:ID>>> and <<<END_VOXI_DOC>>> using the exact ID given for each document. Preserve [MM:SS] timestamps and never invent facts not present in the transcript.";
+    let final_user_msg = format!(
+        "Call title: {conversation_title}\n\nDocuments to generate:\n{specs}Output format:\nFor each document, emit:\n<<<VOXI_DOC:ID>>>\n...markdown content...\n<<<END_VOXI_DOC>>>{visual_block}\n\nTranscript:\n{combined_source}"
+    );
+    let msgs = vec![json!({ "role": "user", "content": final_user_msg })];
+    let budget = (jobs.len() as u32).saturating_mul(2048).clamp(4096, 8192);
+    let raw = chat_completion_messages_with_budget(
+        &client,
+        &base_url,
+        &api_key,
+        &model,
+        system_prompt,
+        &msgs,
+        false,
+        budget,
+        cancel,
+        log_path,
+    )?;
+
+    let expected_ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+    let parsed = parse_batch_template_sections(&raw, &expected_ids);
+    Ok((parsed, model))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ConfigAction {
+    UpsertTemplate {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        #[serde(default)]
+        filename: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        run_by_default: Option<bool>,
+    },
+    DeleteTemplate {
+        id: String,
+    },
+    UpsertProjectRule {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        match_keywords: Vec<String>,
+        template_ids: Vec<String>,
+        #[serde(default)]
+        export_folder: Option<String>,
+        #[serde(default)]
+        auto_export: Option<bool>,
+    },
+    DeleteProjectRule {
+        id: String,
+    },
+    SetGeneral {
+        #[serde(default)]
+        show_graph: Option<bool>,
+        #[serde(default)]
+        audio_feedback_enabled: Option<bool>,
+        #[serde(default)]
+        autostart_enabled: Option<bool>,
+        #[serde(default)]
+        start_hidden: Option<bool>,
+        #[serde(default)]
+        retention_days: Option<u32>,
+        #[serde(default)]
+        clear_retention: Option<bool>,
+        #[serde(default)]
+        ui_language: Option<String>,
+    },
+    SetSpeech {
+        #[serde(default)]
+        remove_filler_words: Option<bool>,
+        #[serde(default)]
+        model_unload_timeout_secs: Option<u64>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        add_vocabulary: Option<Vec<String>>,
+        #[serde(default)]
+        remove_vocabulary: Option<Vec<String>>,
+    },
+    SetScreen {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        max_dimension: Option<u32>,
+        #[serde(default)]
+        ocr_enabled: Option<bool>,
+        #[serde(default)]
+        auto_link_ai: Option<bool>,
+        #[serde(default)]
+        add_excluded_apps: Option<Vec<String>>,
+        #[serde(default)]
+        remove_excluded_apps: Option<Vec<String>>,
+    },
+    SetAi {
+        #[serde(default)]
+        auto_analyze: Option<bool>,
+        #[serde(default)]
+        auto_title: Option<bool>,
+        #[serde(default)]
+        export_folder: Option<String>,
+        #[serde(default)]
+        auto_export_notes: Option<bool>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiConfigProposal {
+    pub summary: String,
+    pub changes: Vec<String>,
+    pub actions: Vec<ConfigAction>,
+    pub next_settings: crate::state::AppSettings,
+}
+
+fn slugify_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace())
+            && !out.ends_with('_')
+            && !out.is_empty()
+        {
+            out.push('_');
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_owned();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+pub fn apply_config_actions(
+    current: &crate::state::AppSettings,
+    actions: &[ConfigAction],
+) -> (crate::state::AppSettings, Vec<String>) {
+    use voxi_screen_capture::{CaptureScope, ScreenCaptureMode};
+
+    let mut next = current.clone();
+    if next.ai.templates.is_empty() {
+        next.ai.templates = default_ai_templates();
+    }
+    let mut changes = Vec::new();
+
+    for action in actions {
+        match action {
+            ConfigAction::UpsertTemplate {
+                id,
+                name,
+                filename,
+                prompt,
+                run_by_default,
+            } => {
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                let tpl_id = id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| slugify_id(clean_name, "template"));
+                let fname =
+                    sanitize_template_filename(filename.as_deref().unwrap_or(clean_name), &tpl_id);
+                if let Some(existing) = next.ai.templates.iter_mut().find(|t| t.id == tpl_id) {
+                    existing.name = clean_name.to_owned();
+                    existing.filename = fname.clone();
+                    if !prompt.trim().is_empty() {
+                        existing.prompt = prompt.trim().to_owned();
+                    }
+                    if let Some(def) = run_by_default {
+                        existing.run_by_default = *def;
+                    }
+                    changes.push(format!("Обновлён шаблон «{clean_name}» ({fname})"));
+                } else {
+                    next.ai.templates.push(AiTemplate {
+                        id: tpl_id,
+                        name: clean_name.to_owned(),
+                        filename: fname.clone(),
+                        prompt: prompt.trim().to_owned(),
+                        run_by_default: run_by_default.unwrap_or(false),
+                    });
+                    changes.push(format!("Добавлен шаблон «{clean_name}» ({fname})"));
+                }
+            }
+            ConfigAction::DeleteTemplate { id } => {
+                if next.ai.templates.len() > 1 {
+                    let before = next.ai.templates.len();
+                    next.ai.templates.retain(|t| t.id != *id);
+                    if next.ai.templates.len() < before {
+                        changes.push(format!("Удалён шаблон «{id}»"));
+                    }
+                }
+            }
+            ConfigAction::UpsertProjectRule {
+                id,
+                name,
+                enabled,
+                match_keywords,
+                template_ids,
+                export_folder,
+                auto_export,
+            } => {
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                let rule_id = id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| slugify_id(clean_name, "project"));
+                let clean_keywords: Vec<String> = match_keywords
+                    .iter()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                let valid_tpl_ids: Vec<String> = template_ids
+                    .iter()
+                    .filter(|tid| next.ai.templates.iter().any(|t| &t.id == *tid))
+                    .cloned()
+                    .collect();
+                let resolved_tpls = if valid_tpl_ids.is_empty() {
+                    next.ai
+                        .templates
+                        .iter()
+                        .filter(|t| t.run_by_default)
+                        .map(|t| t.id.clone())
+                        .collect()
+                } else {
+                    valid_tpl_ids
+                };
+                let folder = export_folder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let rule = AiProjectRule {
+                    id: rule_id.clone(),
+                    name: clean_name.to_owned(),
+                    enabled: enabled.unwrap_or(true),
+                    match_keywords: clean_keywords.clone(),
+                    template_ids: resolved_tpls.clone(),
+                    export_folder: folder.clone(),
+                    auto_export: auto_export.unwrap_or(folder.is_some()),
+                };
+                let verb = if let Some(existing) =
+                    next.ai.project_rules.iter_mut().find(|r| r.id == rule_id)
+                {
+                    *existing = rule;
+                    "Обновлено"
+                } else {
+                    next.ai.project_rules.push(rule);
+                    "Создано"
+                };
+                let folder_part = folder
+                    .as_deref()
+                    .map(|f| format!(" → {f}"))
+                    .unwrap_or_default();
+                changes.push(format!(
+                    "{verb} правило «{clean_name}» (ключи: {}; шаблоны: {}){folder_part}",
+                    clean_keywords.join(", "),
+                    resolved_tpls.join(", ")
+                ));
+            }
+            ConfigAction::DeleteProjectRule { id } => {
+                let before = next.ai.project_rules.len();
+                next.ai.project_rules.retain(|r| r.id != *id);
+                if next.ai.project_rules.len() < before {
+                    changes.push(format!("Удалено правило проекта «{id}»"));
+                }
+            }
+            ConfigAction::SetGeneral {
+                show_graph,
+                audio_feedback_enabled,
+                autostart_enabled,
+                start_hidden,
+                retention_days,
+                clear_retention,
+                ui_language,
+            } => {
+                if let Some(v) = show_graph {
+                    next.show_graph = *v;
+                    changes.push(format!(
+                        "Граф знаний: {}",
+                        if *v { "включён" } else { "скрыт" }
+                    ));
+                }
+                if let Some(v) = audio_feedback_enabled {
+                    next.audio_feedback_enabled = *v;
+                    changes.push(format!("Звуки записи: {}", if *v { "вкл" } else { "выкл" }));
+                }
+                if let Some(v) = autostart_enabled {
+                    next.autostart_enabled = *v;
+                    changes.push(format!("Автозапуск: {}", if *v { "вкл" } else { "выкл" }));
+                }
+                if let Some(v) = start_hidden {
+                    next.start_hidden = *v;
+                    changes.push(format!(
+                        "Запуск свёрнутым: {}",
+                        if *v { "вкл" } else { "выкл" }
+                    ));
+                }
+                if *clear_retention == Some(true) {
+                    next.retention_days = None;
+                    changes.push("Автоочистка записей отключена".to_owned());
+                } else if let Some(days) = retention_days {
+                    next.retention_days = Some((*days).clamp(1, 3650));
+                    changes.push(format!("Автоочистка записей: {days} дн."));
+                }
+                if let Some(lang) = ui_language.as_deref() {
+                    if lang == "ru" || lang == "en" {
+                        next.ui_language = lang.to_owned();
+                        changes.push(format!("Язык интерфейса: {lang}"));
+                    }
+                }
+            }
+            ConfigAction::SetSpeech {
+                remove_filler_words,
+                model_unload_timeout_secs,
+                language,
+                add_vocabulary,
+                remove_vocabulary,
+            } => {
+                if let Some(v) = remove_filler_words {
+                    next.remove_filler_words = *v;
+                    changes.push(format!(
+                        "Удаление слов-паразитов: {}",
+                        if *v { "вкл" } else { "выкл" }
+                    ));
+                }
+                if let Some(secs) = model_unload_timeout_secs {
+                    next.model_unload_timeout_secs = *secs;
+                    changes.push(format!("Автовыгрузка модели из RAM: {secs} сек."));
+                }
+                if let Some(lang) = language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    next.language = lang.to_owned();
+                    changes.push(format!("Язык распознавания: {lang}"));
+                }
+                if let Some(words) = add_vocabulary {
+                    let mut added = Vec::new();
+                    for w in words {
+                        let clean = w.trim();
+                        if !clean.is_empty()
+                            && !next
+                                .custom_vocabulary
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(clean))
+                        {
+                            next.custom_vocabulary.push(clean.to_owned());
+                            added.push(clean.to_owned());
+                        }
+                    }
+                    if !added.is_empty() {
+                        changes.push(format!("Словарь: +{}", added.join(", ")));
+                    }
+                }
+                if let Some(words) = remove_vocabulary {
+                    let before = next.custom_vocabulary.len();
+                    next.custom_vocabulary
+                        .retain(|e| !words.iter().any(|w| w.trim().eq_ignore_ascii_case(e)));
+                    if next.custom_vocabulary.len() < before {
+                        changes.push(format!(
+                            "Словарь: удалено {}",
+                            before - next.custom_vocabulary.len()
+                        ));
+                    }
+                }
+            }
+            ConfigAction::SetScreen {
+                mode,
+                scope,
+                max_dimension,
+                ocr_enabled,
+                auto_link_ai,
+                add_excluded_apps,
+                remove_excluded_apps,
+            } => {
+                if let Some(m) = mode.as_deref() {
+                    let parsed = match m {
+                        "off" => Some(ScreenCaptureMode::Off),
+                        "manual" => Some(ScreenCaptureMode::Manual),
+                        "auto" => Some(ScreenCaptureMode::Auto),
+                        _ => None,
+                    };
+                    if let Some(pm) = parsed {
+                        next.screen_capture.mode = pm;
+                        changes.push(format!("Захват экрана: {m}"));
+                    }
+                }
+                if let Some(sc) = scope.as_deref() {
+                    let parsed = match sc {
+                        "active_window" => Some(CaptureScope::ActiveWindow),
+                        "display" => Some(CaptureScope::Display),
+                        _ => None,
+                    };
+                    if let Some(ps) = parsed {
+                        next.screen_capture.scope = ps;
+                        changes.push(format!("Область экрана: {sc}"));
+                    }
+                }
+                if let Some(dim) = max_dimension {
+                    if matches!(*dim, 1920 | 2560 | 3840) {
+                        next.screen_capture.max_dimension = *dim;
+                        changes.push(format!("Разрешение скриншотов: {dim}px"));
+                    }
+                }
+                if let Some(v) = ocr_enabled {
+                    next.screen_capture.ocr_enabled = *v;
+                    changes.push(format!("OCR: {}", if *v { "вкл" } else { "выкл" }));
+                }
+                if let Some(v) = auto_link_ai {
+                    next.screen_capture.auto_link_ai = *v;
+                    changes.push(format!(
+                        "Контекст экрана в ИИ: {}",
+                        if *v { "вкл" } else { "выкл" }
+                    ));
+                }
+                if let Some(apps) = add_excluded_apps {
+                    let mut added = Vec::new();
+                    for a in apps {
+                        let clean = a.trim();
+                        if !clean.is_empty()
+                            && !next
+                                .screen_capture
+                                .excluded_apps
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(clean))
+                        {
+                            next.screen_capture.excluded_apps.push(clean.to_owned());
+                            added.push(clean.to_owned());
+                        }
+                    }
+                    if !added.is_empty() {
+                        changes.push(format!("Исключённые приложения: +{}", added.join(", ")));
+                    }
+                }
+                if let Some(apps) = remove_excluded_apps {
+                    let before = next.screen_capture.excluded_apps.len();
+                    next.screen_capture
+                        .excluded_apps
+                        .retain(|e| !apps.iter().any(|a| a.trim().eq_ignore_ascii_case(e)));
+                    if next.screen_capture.excluded_apps.len() < before {
+                        changes.push(format!(
+                            "Исключённые приложения: удалено {}",
+                            before - next.screen_capture.excluded_apps.len()
+                        ));
+                    }
+                }
+            }
+            ConfigAction::SetAi {
+                auto_analyze,
+                auto_title,
+                export_folder,
+                auto_export_notes,
+            } => {
+                if let Some(v) = auto_analyze {
+                    next.ai.auto_analyze = *v;
+                    changes.push(format!(
+                        "Авто-разбор ИИ: {}",
+                        if *v { "вкл" } else { "выкл" }
+                    ));
+                }
+                if let Some(v) = auto_title {
+                    next.ai.auto_title = *v;
+                    changes.push(format!(
+                        "Автозаголовок: {}",
+                        if *v { "вкл" } else { "выкл" }
+                    ));
+                }
+                if let Some(folder) = export_folder.as_deref().map(str::trim) {
+                    if folder.is_empty() {
+                        next.ai.export_folder = None;
+                        changes.push("Папка экспорта по умолчанию очищена".to_owned());
+                    } else {
+                        next.ai.export_folder = Some(folder.to_owned());
+                        changes.push(format!("Папка экспорта: {folder}"));
+                    }
+                }
+                if let Some(v) = auto_export_notes {
+                    next.ai.auto_export_notes = *v;
+                    changes.push(format!(
+                        "Автоэкспорт .md: {}",
+                        if *v { "вкл" } else { "выкл" }
+                    ));
+                }
+            }
+        }
+    }
+
+    (next, changes)
+}
+
+fn build_config_state_summary(current: &crate::state::AppSettings) -> Value {
+    json!({
+        "ui_language": current.ui_language,
+        "show_graph": current.show_graph,
+        "remove_filler_words": current.remove_filler_words,
+        "audio_feedback_enabled": current.audio_feedback_enabled,
+        "autostart_enabled": current.autostart_enabled,
+        "start_hidden": current.start_hidden,
+        "retention_days": current.retention_days,
+        "model_unload_timeout_secs": current.model_unload_timeout_secs,
+        "custom_vocabulary": current.custom_vocabulary,
+        "screen_capture": {
+            "mode": current.screen_capture.mode,
+            "scope": current.screen_capture.scope,
+            "max_dimension": current.screen_capture.max_dimension,
+            "ocr_enabled": current.screen_capture.ocr_enabled,
+            "auto_link_ai": current.screen_capture.auto_link_ai,
+            "excluded_apps": current.screen_capture.excluded_apps,
+        },
+        "ai": {
+            "auto_analyze": current.ai.auto_analyze,
+            "auto_title": current.ai.auto_title,
+            "export_folder": current.ai.export_folder,
+            "auto_export_notes": current.ai.auto_export_notes,
+            "templates": current.ai.templates.iter().map(|t| json!({
+                "id": t.id,
+                "name": t.name,
+                "filename": t.filename,
+                "run_by_default": t.run_by_default,
+            })).collect::<Vec<_>>(),
+            "project_rules": current.ai.project_rules,
+        }
+    })
+}
+
+fn build_config_schema_instructions(ui_language: &str) -> String {
+    let lang_note = if ui_language == "en" {
+        "Write summary in English."
+    } else {
+        "Пиши summary на русском языке."
+    };
+    format!(
+        "You are Voxi's configuration assistant. Convert the user's request into a strict JSON object with keys:\n\
+        {{\"summary\": \"...\", \"actions\": [ ... ]}}\n\
+        Allowed action objects (use \"action\" tag):\n\
+        - {{\"action\":\"upsert_template\",\"id\":\"optional_slug\",\"name\":\"...\",\"filename\":\"file.md\",\"prompt\":\"full markdown instructions\",\"run_by_default\":true}}\n\
+        - {{\"action\":\"delete_template\",\"id\":\"...\"}}\n\
+        - {{\"action\":\"upsert_project_rule\",\"id\":\"optional_slug\",\"name\":\"Acme\",\"enabled\":true,\"match_keywords\":[\"acme\",\"sprint\"],\"template_ids\":[\"summary\",\"tasks\",\"roadmap\"],\"export_folder\":\"/path/to/dir\",\"auto_export\":true}}\n\
+        - {{\"action\":\"delete_project_rule\",\"id\":\"...\"}}\n\
+        - {{\"action\":\"set_general\",\"show_graph\":bool,\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}\n\
+        - {{\"action\":\"set_speech\",\"remove_filler_words\":bool,\"model_unload_timeout_secs\":number,\"language\":\"auto\"|\"ru\"|\"en\",\"add_vocabulary\":[\"...\"],\"remove_vocabulary\":[\"...\"]}}\n\
+        - {{\"action\":\"set_screen\",\"mode\":\"off\"|\"manual\"|\"auto\",\"scope\":\"active_window\"|\"display\",\"max_dimension\":1920|2560|3840,\"ocr_enabled\":bool,\"auto_link_ai\":bool,\"add_excluded_apps\":[\"...\"],\"remove_excluded_apps\":[\"...\"]}}\n\
+        - {{\"action\":\"set_ai\",\"auto_analyze\":bool,\"auto_title\":bool,\"export_folder\":\"/path\",\"auto_export_notes\":bool}}\n\
+        Rules:\n\
+        1) Return ONLY valid JSON (no extra prose outside the JSON block).\n\
+        2) Reuse existing template IDs (e.g. \"summary\", \"tasks\", \"roadmap\") when user refers to them; create a new template via upsert_template if user requests a custom document format.\n\
+        3) Omit fields you don't want to change.\n\
+        4) {lang_note}"
+    )
+}
+
+/// Builds a localized handoff prompt for external local coding agents
+/// (Codex, Claude Code, Cursor, Antigravity) so they configure Voxi directly
+/// via `Voxi --mcp` instead of using computer use / GUI clicking.
+pub fn build_external_config_prompt(
+    _current: &crate::state::AppSettings,
+    ui_language: &str,
+) -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/Applications/Voxi.app/Contents/MacOS/Voxi".to_owned()
+            } else if cfg!(target_os = "windows") {
+                "Voxi.exe".to_owned()
+            } else {
+                "voxi".to_owned()
+            }
+        });
+    let mcp_config = crate::mcp::build_mcp_client_config_json();
+
+    if ui_language.eq_ignore_ascii_case("en") {
+        format!(
+            "You can configure and inspect the local **Voxi** desktop call recorder directly via its built-in stdio MCP server (`Voxi --mcp`).\n\
+Do NOT use computer use, screenshots, or GUI clicking to configure Voxi.\n\n\
+## 1. MCP Server Config (for Codex, Claude Code, Cursor, Antigravity)\n\
+```json\n{mcp_config}\n```\n\n\
+## 2. Direct terminal call (if MCP is not registered yet)\n\
+Voxi speaks newline-delimited JSON-RPC 2.0 on stdin/stdout, so any agent with shell access can call tools directly:\n\
+```bash\n\
+printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"voxi_get_settings\",\"arguments\":{{}}}}}}\\n' | \"{exe}\" --mcp\n\
+```\n\n\
+## 3. Available MCP Tools\n\
+- `voxi_get_settings` — read current Voxi settings (templates, project rules, export folders, speech, screen capture, general flags; API keys are redacted).\n\
+- `voxi_apply_config_actions` — atomically update `settings.json` (open Voxi windows pick up changes automatically; API keys are preserved).\n\
+- `voxi_list_recordings` — list recent recordings (`query`, `limit`).\n\
+- `voxi_get_recording` — read a call's transcript and Markdown AI notes (`conversation_id`, `include_transcript`).\n\
+- `voxi_export_notes` — export a call's AI notes to Markdown files (`conversation_id`, optional `target_dir`).\n\n\
+## 4. Supported `actions` for `voxi_apply_config_actions`\n\
+- `{{\"action\":\"upsert_template\",\"id\":\"optional_slug\",\"name\":\"...\",\"filename\":\"file.md\",\"prompt\":\"...\",\"run_by_default\":true}}`\n\
+- `{{\"action\":\"delete_template\",\"id\":\"...\"}}`\n\
+- `{{\"action\":\"upsert_project_rule\",\"id\":\"optional_slug\",\"name\":\"Acme\",\"enabled\":true,\"match_keywords\":[\"acme\",\"sprint\"],\"template_ids\":[\"summary\",\"tasks\",\"roadmap\"],\"export_folder\":\"/path/to/meetings\",\"auto_export\":true}}`\n\
+- `{{\"action\":\"delete_project_rule\",\"id\":\"...\"}}`\n\
+- `{{\"action\":\"set_general\",\"show_graph\":bool,\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}`\n\
+- `{{\"action\":\"set_speech\",\"remove_filler_words\":bool,\"model_unload_timeout_secs\":number,\"language\":\"auto\"|\"ru\"|\"en\",\"add_vocabulary\":[\"...\"],\"remove_vocabulary\":[\"...\"]}}`\n\
+- `{{\"action\":\"set_screen\",\"mode\":\"off\"|\"manual\"|\"auto\",\"scope\":\"active_window\"|\"display\",\"max_dimension\":1920|2560|3840,\"ocr_enabled\":bool,\"auto_link_ai\":bool,\"add_excluded_apps\":[\"...\"],\"remove_excluded_apps\":[\"...\"]}}`\n\
+- `{{\"action\":\"set_ai\",\"auto_analyze\":bool,\"auto_title\":bool,\"export_folder\":\"/path\",\"auto_export_notes\":bool}}`\n\n\
+First call `voxi_get_settings` to see my current setup, then apply the requested changes via `voxi_apply_config_actions` and confirm what was updated.\n\n\
+My request:\n<describe what you want to configure in Voxi>"
+        )
+    } else {
+        format!(
+            "Ты можешь напрямую настраивать локальное приложение **Voxi** (рекордер созвонов и ИИ-разбор) через его встроенный stdio MCP-сервер (`Voxi --mcp`).\n\
+НЕ используй computer use, скриншоты или клики по интерфейсу — взаимодействуй с Voxi напрямую через MCP.\n\n\
+## 1. Конфиг MCP-сервера (для Codex, Claude Code, Cursor, Antigravity)\n\
+```json\n{mcp_config}\n```\n\n\
+## 2. Прямой вызов из терминала (если MCP ещё не добавлен в конфиг)\n\
+`Voxi --mcp` принимает JSON-RPC 2.0 построчно по stdin/stdout, поэтому агент с доступом к shell может вызвать любой инструмент сразу:\n\
+```bash\n\
+printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"voxi_get_settings\",\"arguments\":{{}}}}}}\\n' | \"{exe}\" --mcp\n\
+```\n\n\
+## 3. Доступные MCP-инструменты\n\
+- `voxi_get_settings` — прочитать текущие настройки Voxi (шаблоны, правила проектов, папки экспорта, распознавание, экран, общие флаги; API-ключи скрыты).\n\
+- `voxi_apply_config_actions` — атомарно обновить `settings.json` (открытое окно Voxi подхватывает изменения автоматически, API-ключи сохраняются).\n\
+- `voxi_list_recordings` — список последних созвонов (`query`, `limit`).\n\
+- `voxi_get_recording` — прочитать транскрипт и Markdown-заметки созвона (`conversation_id`, `include_transcript`).\n\
+- `voxi_export_notes` — экспортировать заметки созвона в `.md` (`conversation_id`, опционально `target_dir`).\n\n\
+## 4. Допустимые `actions` для `voxi_apply_config_actions`\n\
+- `{{\"action\":\"upsert_template\",\"id\":\"optional_slug\",\"name\":\"...\",\"filename\":\"file.md\",\"prompt\":\"...\",\"run_by_default\":true}}`\n\
+- `{{\"action\":\"delete_template\",\"id\":\"...\"}}`\n\
+- `{{\"action\":\"upsert_project_rule\",\"id\":\"optional_slug\",\"name\":\"Acme\",\"enabled\":true,\"match_keywords\":[\"acme\",\"спринт\"],\"template_ids\":[\"summary\",\"tasks\",\"roadmap\"],\"export_folder\":\"/path/to/meetings\",\"auto_export\":true}}`\n\
+- `{{\"action\":\"delete_project_rule\",\"id\":\"...\"}}`\n\
+- `{{\"action\":\"set_general\",\"show_graph\":bool,\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}`\n\
+- `{{\"action\":\"set_speech\",\"remove_filler_words\":bool,\"model_unload_timeout_secs\":number,\"language\":\"auto\"|\"ru\"|\"en\",\"add_vocabulary\":[\"...\"],\"remove_vocabulary\":[\"...\"]}}`\n\
+- `{{\"action\":\"set_screen\",\"mode\":\"off\"|\"manual\"|\"auto\",\"scope\":\"active_window\"|\"display\",\"max_dimension\":1920|2560|3840,\"ocr_enabled\":bool,\"auto_link_ai\":bool,\"add_excluded_apps\":[\"...\"],\"remove_excluded_apps\":[\"...\"]}}`\n\
+- `{{\"action\":\"set_ai\",\"auto_analyze\":bool,\"auto_title\":bool,\"export_folder\":\"/path\",\"auto_export_notes\":bool}}`\n\n\
+Сначала вызови `voxi_get_settings`, чтобы увидеть текущие настройки, затем примени нужные изменения через `voxi_apply_config_actions` и кратко отчитайся, что настроено.\n\n\
+Моя задача:\n<опиши здесь, что нужно настроить в Voxi>"
+        )
+    }
+}
+
+/// Parses a JSON patch response (from built-in LLM or pasted from ChatGPT/Claude)
+/// and previews the resulting `AppSettings` without persisting anything yet.
+pub fn parse_config_patch_response(
+    current: &crate::state::AppSettings,
+    raw: &str,
+    ui_language: &str,
+) -> Result<AiConfigProposal, String> {
+    let stripped = strip_think_and_fences(raw);
+    let parsed: Value = extract_and_parse_json_object(&stripped).ok_or_else(|| {
+        if ui_language == "en" {
+            "No valid JSON configuration patch found in the response.".to_owned()
+        } else {
+            "Не удалось найти корректный JSON-патч настроек в ответе.".to_owned()
+        }
+    })?;
+    let summary = parsed
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let actions: Vec<ConfigAction> = parsed
+        .get("actions")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("Invalid config actions: {e}"))?
+        .unwrap_or_default();
+
+    if actions.is_empty() {
+        return Err(if ui_language == "en" {
+            "AI proposed no configuration changes for this request.".to_owned()
+        } else {
+            "ИИ не предложил изменений настроек по этому запросу.".to_owned()
+        });
+    }
+
+    let (next_settings, changes) = apply_config_actions(current, &actions);
+    Ok(AiConfigProposal {
+        summary: if summary.is_empty() {
+            changes.join("; ")
+        } else {
+            summary
+        },
+        changes,
+        actions,
+        next_settings,
+    })
+}
+
+pub fn propose_settings_patch(
+    current: &crate::state::AppSettings,
+    instruction: &str,
+    ui_language: &str,
+    log_path: Option<&Path>,
+) -> Result<AiConfigProposal, String> {
+    if current.ai.provider == AiProvider::Disabled {
+        return Err("AI provider is disabled in Settings".to_owned());
+    }
+    let clean_inst = instruction.trim();
+    if clean_inst.is_empty() {
+        return Err("Instruction is empty".to_owned());
+    }
+
+    let (base_url, model, api_key) = if current.ai.provider == AiProvider::AppleIntelligence {
+        if !is_apple_intelligence_available() {
+            return Err("Apple Intelligence is not available on this device.".to_owned());
+        }
+        (
+            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
+            "apple-intelligence".to_owned(),
+            String::new(),
+        )
+    } else {
+        let base = normalize_base_url(&current.ai.base_url)?;
+        let m = current.ai.model.trim().to_owned();
+        if m.is_empty() {
+            return Err("AI model is empty in Settings".to_owned());
+        }
+        (base, m, current.ai.api_key.trim().to_owned())
+    };
+
+    let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
+    let client = build_client(Duration::from_secs(if is_local { 180 } else { 90 }))?;
+
+    let state_summary = build_config_state_summary(current);
+    let system_prompt = build_config_schema_instructions(ui_language);
+
+    let user_msg = format!(
+        "Current Voxi config:\n{}\n\nUser request:\n{clean_inst}",
+        serde_json::to_string_pretty(&state_summary).unwrap_or_default()
+    );
+    let msgs = vec![json!({ "role": "user", "content": user_msg })];
+    let raw = chat_completion_messages_with_budget(
+        &client,
+        &base_url,
+        &api_key,
+        &model,
+        &system_prompt,
+        &msgs,
+        true,
+        2048,
+        None,
+        log_path,
+    )?;
+
+    parse_config_patch_response(current, &raw, ui_language)
 }
 
 #[cfg(test)]
@@ -2404,6 +3731,7 @@ mod tests {
                 model: "gpt-4o-mini".to_owned(),
                 api_key: "sk-test".to_owned(),
                 cached_models: vec!["gpt-4o-mini".to_owned(), "gpt-4.1".to_owned()],
+                verified: true,
             },
         );
         let roundtrip: AiSettings =
@@ -2425,22 +3753,22 @@ mod tests {
 ```
 ```json
 {
-  "title": "Архитектура QTrader",
+  "title": "Архитектура Acme",
   "summary": "Первая строка
 вторая строка ответа.",
   "key_points": [{"timestamp": "01:20", "label": "Деплой", "detail": "Обновили пайплайн",},],
   "action_items": [],
-  "entities": [{"kind": "project", "name": "QTrader"},],
+  "entities": [{"kind": "project", "name": "Acme"},],
 }
 ```"#;
         let parsed = parse_analysis_payload(multi_fence, conv_id, 123, "deepseek-flash").unwrap();
-        assert_eq!(parsed.analysis.title, "Архитектура QTrader");
+        assert_eq!(parsed.analysis.title, "Архитектура Acme");
         assert!(parsed
             .analysis
             .summary
             .contains("Первая строка вторая строка"));
         assert_eq!(parsed.analysis.key_points.len(), 1);
-        assert_eq!(parsed.analysis.entities[0].name, "QTrader");
+        assert_eq!(parsed.analysis.entities[0].name, "Acme");
 
         // 2. Truncated JSON missing closing braces due to length cap.
         let truncated = r#"{"title":"Синк","summary":"Обсудили стабильность релизов.","key_points":[{"timestamp":"00:30","label":"Трей","detail":"Починили таймер"#;
@@ -2474,10 +3802,28 @@ mod tests {
             Some("Weekly Platform Architecture Sync".to_owned())
         );
         assert_eq!(
-            clean_generated_title(r#"```json {"title": "Синк по QTrader"} ```"#),
-            Some("Синк по QTrader".to_owned())
+            clean_generated_title(r#"```json {"title": "Синк по Acme"} ```"#),
+            Some("Синк по Acme".to_owned())
         );
         assert_eq!(clean_generated_title("Запись"), None);
         assert_eq!(clean_generated_title("x"), None);
+    }
+
+    #[test]
+    fn parses_batched_template_markdown_sections() {
+        let raw = r#"<think>organizing docs</think>
+<<<VOXI_DOC:summary>>>
+## Overview
+Discussed release milestones [01:15].
+<<<END_VOXI_DOC>>>
+
+<<<VOXI_DOC:tasks>>>
+- [ ] Ship v0.5.0 [02:30]
+<<<END_VOXI_DOC>>>"#;
+        let parsed = parse_batch_template_sections(raw, &["summary", "tasks", "roadmap"]);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed["summary"].contains("Discussed release milestones"));
+        assert!(parsed["tasks"].contains("Ship v0.5.0"));
+        assert!(!parsed.contains_key("roadmap"));
     }
 }

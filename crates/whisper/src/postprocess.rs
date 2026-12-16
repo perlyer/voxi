@@ -170,7 +170,151 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
     dist[m]
 }
 
-/// Post-processes recognized words against a custom vocabulary using exact or bounded Levenshtein matching.
+const STANDALONE_FILLERS: &[&str] = &[
+    "um", "uh", "uhm", "uhh", "erm", "hmm", "hm", "mhm", "mm", "mmm", "эм", "эмм", "ээ", "эээ",
+    "э-э", "мм", "ммм", "ааа", "а-а", "угу",
+];
+
+const PARENTHETICAL_FILLERS: &[&str] = &[
+    "типа",
+    "как бы",
+    "короче",
+    "ну типа",
+    "в общем",
+    "you know",
+    "i mean",
+    "sort of",
+    "kind of",
+];
+
+/// Removes common Russian and English hesitation fillers while preserving sentence structure.
+pub fn remove_filler_words(text: &str) -> String {
+    let mut working = text.to_owned();
+
+    // 1. Remove comma-wrapped parenthetical fillers (e.g., ", типа," -> ",").
+    for phrase in PARENTHETICAL_FILLERS {
+        let lower = working.to_lowercase();
+        let needle_comma = format!(", {phrase},");
+        if lower.contains(&needle_comma) {
+            let mut next = String::with_capacity(working.len());
+            let mut cursor = 0usize;
+            while cursor < working.len() {
+                let rem_lower = &working[cursor..].to_lowercase();
+                if let Some(pos) = rem_lower.find(&needle_comma) {
+                    // Map char offset safely to byte offset in original string
+                    let prefix_chars = rem_lower[..pos].chars().count();
+                    let match_chars = needle_comma.chars().count();
+                    let orig_slice = &working[cursor..];
+                    let start_byte = orig_slice
+                        .char_indices()
+                        .nth(prefix_chars)
+                        .map(|(b, _)| b)
+                        .unwrap_or(orig_slice.len());
+                    let end_byte = orig_slice
+                        .char_indices()
+                        .nth(prefix_chars + match_chars)
+                        .map(|(b, _)| b)
+                        .unwrap_or(orig_slice.len());
+                    next.push_str(&orig_slice[..start_byte]);
+                    next.push(',');
+                    cursor += end_byte;
+                } else {
+                    next.push_str(&working[cursor..]);
+                    break;
+                }
+            }
+            working = next;
+        }
+    }
+
+    // 2. Remove standalone hesitation interjections (um, uh, эм, ммм, э-э...).
+    let tokens: Vec<&str> = working.split_whitespace().collect();
+    let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut capitalize_next = false;
+
+    for token in tokens {
+        let leading_punct: String = token
+            .chars()
+            .take_while(|c| !c.is_alphanumeric() && *c != '-')
+            .collect();
+        let trailing_punct: String = token
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_alphanumeric() && *c != '-')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let core_start = leading_punct.len();
+        let core_end = token.len().saturating_sub(trailing_punct.len());
+        let core = if core_start < core_end {
+            &token[core_start..core_end]
+        } else {
+            ""
+        };
+        let core_lower = core.to_lowercase();
+
+        if !core_lower.is_empty() && STANDALONE_FILLERS.contains(&core_lower.as_str()) {
+            let starts_upper = core.chars().next().is_some_and(char::is_uppercase);
+            if starts_upper && kept.is_empty() {
+                capitalize_next = true;
+            }
+            if trailing_punct.contains('.')
+                || trailing_punct.contains('!')
+                || trailing_punct.contains('?')
+            {
+                if let Some(prev) = kept.last_mut() {
+                    if !prev.ends_with(['.', '!', '?', ',']) {
+                        prev.push_str(&trailing_punct);
+                    }
+                }
+                capitalize_next = true;
+            }
+            continue;
+        }
+
+        let mut cleaned = token.to_owned();
+        if capitalize_next {
+            let mut chars = cleaned.chars();
+            if let Some(first) = chars.next() {
+                let mut rebuilt = String::new();
+                for u in first.to_uppercase() {
+                    rebuilt.push(u);
+                }
+                rebuilt.push_str(chars.as_str());
+                cleaned = rebuilt;
+            }
+            capitalize_next = false;
+        }
+        kept.push(cleaned);
+    }
+
+    let joined = kept.join(" ");
+    // Clean up orphaned leading commas or double punctuation left after removals.
+    let trimmed = joined.trim_start_matches([',', ' ']).trim();
+    let mut final_out = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                final_out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            if ch == ',' && final_out.ends_with(' ') {
+                final_out.pop();
+            }
+            if ch == ',' && final_out.ends_with(',') {
+                continue;
+            }
+            final_out.push(ch);
+            prev_space = false;
+        }
+    }
+    final_out.trim().to_owned()
+}
+
+/// Post-processes recognized words against a custom vocabulary using exact, n-gram, or bounded Levenshtein matching.
 pub fn apply_vocabulary(text: &str, vocab: &[String]) -> String {
     struct Entry<'a> {
         canonical: &'a str,
@@ -191,57 +335,175 @@ pub fn apply_vocabulary(text: &str, vocab: &[String]) -> String {
         return text.to_owned();
     }
 
-    let mut out = String::with_capacity(text.len());
-    let mut current_word = String::new();
-
-    let flush_word = |word: &mut String, out: &mut String| {
-        if word.is_empty() {
-            return;
+    let match_entry = |norm: &[char]| -> Option<&str> {
+        if norm.len() < 2 {
+            return None;
         }
-        let norm: Vec<char> = normalize_word(word).chars().collect();
-        if norm.len() >= 2 {
-            let mut replaced = None;
-            for entry in &entries {
-                if norm == entry.key {
-                    replaced = Some(entry.canonical);
-                    break;
-                }
-                if entry.key.len() >= 6
-                    && norm.len().abs_diff(entry.key.len()) <= 2
-                    && levenshtein(&norm, &entry.key) <= entry.key.len() / 5
-                {
-                    replaced = Some(entry.canonical);
-                    break;
-                }
+        for entry in &entries {
+            if norm == entry.key.as_slice() {
+                return Some(entry.canonical);
             }
-            if let Some(canon) = replaced {
-                out.push_str(canon);
-                word.clear();
-                return;
+            let max_dist = if entry.key.len() >= 6 {
+                entry.key.len() / 5
+            } else if entry.key.len() >= 4 {
+                1
+            } else {
+                0
+            };
+            if max_dist > 0
+                && norm.len().abs_diff(entry.key.len()) <= max_dist.min(2)
+                && levenshtein(norm, &entry.key) <= max_dist
+            {
+                return Some(entry.canonical);
             }
         }
-        out.push_str(word);
-        word.clear();
+        None
     };
 
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            current_word.push(ch);
-        } else {
-            flush_word(&mut current_word, &mut out);
-            out.push(ch);
-        }
+    // Split into alternating word / separator spans so we can test 2-word and 3-word n-grams
+    // (e.g., "Charge B" -> "ChargeBee") as well as single words.
+    #[derive(Clone)]
+    struct Token {
+        text: String,
+        is_word: bool,
     }
-    flush_word(&mut current_word, &mut out);
+    let mut tokens: Vec<Token> = Vec::new();
+    for ch in text.chars() {
+        let is_word = ch.is_alphanumeric();
+        if let Some(last) = tokens.last_mut() {
+            if last.is_word == is_word {
+                last.text.push(ch);
+                continue;
+            }
+        }
+        tokens.push(Token {
+            text: ch.to_string(),
+            is_word,
+        });
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if !tokens[i].is_word {
+            out.push_str(&tokens[i].text);
+            i += 1;
+            continue;
+        }
+
+        // Try 2-word and 3-word concatenated n-grams, preferring exact/closest and shorter spans
+        // so trailing prepositions ("Charge B to") are never swallowed.
+        let first_norm: Vec<char> = normalize_word(&tokens[i].text).chars().collect();
+        let mut matched_ngram = false;
+        if first_norm.len() >= 2 && match_entry(&first_norm).is_none() {
+            let mut best: Option<(usize, usize, &str)> = None; // (dist, token_span, canonical)
+            for word_span in [2usize, 3usize] {
+                let token_span = word_span * 2 - 1;
+                if i + token_span <= tokens.len() {
+                    let valid_seps = (0..word_span - 1).all(|k| {
+                        let sep = &tokens[i + k * 2 + 1];
+                        !sep.is_word
+                            && sep
+                                .text
+                                .chars()
+                                .all(|c| c.is_whitespace() || c == '-' || c == '\'')
+                    });
+                    if valid_seps {
+                        let mut combined = String::new();
+                        let mut any_sub_matches = false;
+                        for k in 0..word_span {
+                            let part = normalize_word(&tokens[i + k * 2].text);
+                            let part_chars: Vec<char> = part.chars().collect();
+                            if k > 0 && match_entry(&part_chars).is_some() {
+                                any_sub_matches = true;
+                                break;
+                            }
+                            combined.push_str(&part);
+                        }
+                        if any_sub_matches {
+                            continue;
+                        }
+                        let norm: Vec<char> = combined.chars().collect();
+                        if norm.len() >= 5 {
+                            for entry in &entries {
+                                if entry.key.first() != first_norm.first() {
+                                    continue;
+                                }
+                                let max_dist = if word_span == 2 {
+                                    (entry.key.len() / 4).min(2)
+                                } else {
+                                    1
+                                };
+                                let dist = if norm == entry.key {
+                                    0
+                                } else if entry.key.len() >= 6
+                                    && norm.len().abs_diff(entry.key.len()) <= max_dist
+                                {
+                                    let d = levenshtein(&norm, &entry.key);
+                                    if d <= max_dist {
+                                        d
+                                    } else {
+                                        usize::MAX
+                                    }
+                                } else {
+                                    usize::MAX
+                                };
+                                if dist < usize::MAX {
+                                    let better = match best {
+                                        None => true,
+                                        Some((best_dist, best_span, _)) => {
+                                            dist < best_dist
+                                                || (dist == best_dist && token_span < best_span)
+                                        }
+                                    };
+                                    if better {
+                                        best = Some((dist, token_span, entry.canonical));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, token_span, canon)) = best {
+                out.push_str(canon);
+                i += token_span;
+                matched_ngram = true;
+            }
+        }
+        if matched_ngram {
+            continue;
+        }
+
+        if let Some(canon) = match_entry(&first_norm) {
+            out.push_str(canon);
+        } else {
+            out.push_str(&tokens[i].text);
+        }
+        i += 1;
+    }
     out
 }
 
 pub fn clean_segment_text(raw: &str, vocab: &[String]) -> Option<String> {
+    clean_segment_text_with_options(raw, vocab, false)
+}
+
+pub fn clean_segment_text_with_options(
+    raw: &str,
+    vocab: &[String],
+    remove_fillers: bool,
+) -> Option<String> {
     let stripped = strip_non_speech_tags(raw);
     if is_hallucination(&stripped) {
         return None;
     }
-    let adjusted = apply_vocabulary(&stripped, vocab);
+    let defillered = if remove_fillers {
+        remove_filler_words(&stripped)
+    } else {
+        stripped
+    };
+    let adjusted = apply_vocabulary(&defillered, vocab);
     let final_text = adjusted.trim().to_owned();
     (!final_text.is_empty()).then_some(final_text)
 }
@@ -338,6 +600,23 @@ mod tests {
         assert_eq!(
             apply_vocabulary("Мы деплоим в kubernetis и postgreSql на tauri.", &vocab),
             "Мы деплоим в Kubernetes и PostgreSQL на Tauri."
+        );
+        let ngram_vocab = vec!["ChargeBee".to_owned(), "TypeScript".to_owned()];
+        assert_eq!(
+            apply_vocabulary("We migrated Charge B to type script.", &ngram_vocab),
+            "We migrated ChargeBee to TypeScript."
+        );
+    }
+
+    #[test]
+    fn removes_russian_and_english_filler_words() {
+        assert_eq!(
+            remove_filler_words("Эм, привет, типа, давай начнём э-э встречу."),
+            "Привет, давай начнём встречу."
+        );
+        assert_eq!(
+            remove_filler_words("Um, I think, you know, we should ship uh today."),
+            "I think, we should ship today."
         );
     }
 

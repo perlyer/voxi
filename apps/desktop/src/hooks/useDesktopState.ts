@@ -47,6 +47,13 @@ export interface UseDesktopStateResult {
   stopRecording: () => void;
   reTranscribe: (conversationId: string) => void;
   analyzeRecording: (conversationId: string, preset?: AnalysisPreset | null) => void;
+  runAiTemplates: (
+    conversationId: string,
+    templateIds: string[],
+    customPrompt?: string | null,
+    customTitle?: string | null,
+  ) => void;
+  deleteAiNote: (conversationId: string, noteId: string) => Promise<boolean>;
   cancelAnalysis: () => void;
   batchAnalyzeUnanalyzed: (preset?: AnalysisPreset | null) => void;
   cancelBatch: () => void;
@@ -84,6 +91,10 @@ export interface UseDesktopStateResult {
     conversationId: string,
     screenshotId: string,
     status: ScreenshotStatus,
+  ) => Promise<boolean>;
+  deleteScreenshot: (
+    conversationId: string,
+    screenshotId: string,
   ) => Promise<boolean>;
   copyScreenshotImage: (conversationId: string, screenshotId: string) => Promise<boolean>;
   analyzeScreenshotVisual: (
@@ -250,6 +261,14 @@ export function useDesktopState(): UseDesktopStateResult {
             : api.analyzeRecording(id),
         applyRaw,
       ),
+    runAiTemplates: (id, templateIds, customPrompt, customTitle) =>
+      void runAction(
+        "analyze",
+        () => api.runAiTemplates(id, templateIds, customPrompt, customTitle),
+        applyRaw,
+      ),
+    deleteAiNote: (id, noteId) =>
+      runAction("analyze", () => api.deleteAiNote(id, noteId), applyRaw),
     cancelAnalysis: () => {
       void api.cancelAnalysis().then(applyRaw).catch(reportAsyncError);
     },
@@ -359,6 +378,15 @@ export function useDesktopState(): UseDesktopStateResult {
         "screenshot",
         () => api.setScreenshotStatus(convId, shotId, status),
         applyRaw,
+      ),
+    deleteScreenshot: (convId, shotId) =>
+      runAction(
+        "screenshot",
+        () => api.deleteScreenshot(convId, shotId),
+        (res) => {
+          applyRaw(res);
+          setNotice(getStrings(langRef.current).notices.screenshotDeleted);
+        },
       ),
     copyScreenshotImage: (convId, shotId) =>
       runAction(

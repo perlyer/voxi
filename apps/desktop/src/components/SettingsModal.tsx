@@ -1,28 +1,52 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   checkUpdates,
   deleteStorageItems,
+  getAiConfigPrompt,
+  getMcpConfigSnippet,
   getStorageUsage,
   installUpdate,
+  listAudioInputs,
   openExternalUrl,
+  pickCustomGgufModel,
+  pickExportFolder,
+  pickTemplateMarkdown,
   probeLocalAiServers,
+  proposeAiConfig,
   testAiConnection,
+  unloadAsrModel,
 } from "../api";
+import {
+  AI_PRESETS,
+  aiProfileKey,
+  findAiPreset,
+  recordRecentModel,
+  withSnapshottedProfile,
+  type AiPreset,
+} from "../aiProviders";
+export { AI_PRESETS, aiProfileKey, findAiPreset, recordRecentModel, type AiPreset };
 import { getStrings } from "../i18n";
 import {
   ASR_MODELS,
+  DEFAULT_AI_TEMPLATES,
   DEFAULT_SCREEN_CAPTURE_SETTINGS,
+  DEFAULT_SHORTCUTS_SETTINGS,
+  defaultAiTemplatesForLang,
   defaultModelForEngine,
+  formatShortcutKeys,
   formatStorageSize,
   modelsForEngine,
+  type AiConfigProposal,
   type AiConnectionCheck,
+  type AiProjectRule,
   type AiProvider,
   type AiProviderProfile,
   type AiSettings,
-  type AnalysisPreset,
+  type AiTemplate,
   type AppSettings,
   type AsrEngine,
+  type AudioInputDevice,
   type BackendMode,
   type CaptureScope,
   type DesktopViewState,
@@ -30,48 +54,89 @@ import {
   type ModelId,
   type ScreenCaptureMode,
   type ScreenCaptureSettings,
+  type ShortcutsSettings,
   type StorageItem,
   type TranscriptionMode,
   type UpdateCheckResult,
   type WindowsEngineKind,
 } from "../model";
 import {
+  IconApple,
   IconCheck,
   IconClaude,
   IconClose,
-  IconDeepSeek,
+  IconCopy,
+  IconCpu,
   IconGemini,
   IconGitHub,
-  IconGroq,
   IconKeyboard,
+  IconList,
   IconLlamaCpp,
   IconLmStudio,
   IconMic,
-  IconMistral,
   IconMonitor,
   IconOllama,
   IconOpenAi,
-  IconOpenRouter,
   IconRefresh,
   IconSber,
   IconShield,
   IconSliders,
   IconSparkles,
   IconTrash,
-  IconVllm,
-  IconXai,
+  IconUpload,
 } from "./icons";
+import { AiModelPicker } from "./AiModelPicker";
 import { SelectMenu } from "./SelectMenu";
 
 export type SettingsCategory =
   | "speech"
   | "screen"
   | "ai"
+  | "templates"
+  | "assistant"
   | "shortcuts"
   | "general"
   | "system";
 
 const MAC_KEY_SYMBOLS = new Set(["⌘", "⇧", "⌥", "⌃", "←", "→"]);
+
+function eventToTauriShortcut(e: KeyboardEvent): string | null {
+  const key = e.key;
+  if (
+    key === "Meta" ||
+    key === "Control" ||
+    key === "Shift" ||
+    key === "Alt" ||
+    key === "CapsLock" ||
+    key === "Tab"
+  ) {
+    return null;
+  }
+  const hasPrimary = e.metaKey || e.ctrlKey;
+  if (!hasPrimary && !e.altKey) {
+    return null;
+  }
+  const mods: string[] = [];
+  if (hasPrimary) mods.push("CmdOrCtrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+
+  let normalizedKey = "";
+  if (e.code.startsWith("Digit")) {
+    normalizedKey = e.code.slice(5);
+  } else if (e.code.startsWith("Key")) {
+    normalizedKey = e.code.slice(3).toUpperCase();
+  } else if (/^F([1-9]|1[0-2])$/.test(key)) {
+    normalizedKey = key;
+  } else if (key === " ") {
+    normalizedKey = "Space";
+  } else if (key.length === 1 && /[a-zA-Z0-9]/.test(key)) {
+    normalizedKey = key.toUpperCase();
+  } else {
+    return null;
+  }
+  return [...mods, normalizedKey].join("+");
+}
 
 function KeyCombo({ keys }: { keys: readonly string[] }) {
   return (
@@ -94,209 +159,6 @@ function KeyCombo({ keys }: { keys: readonly string[] }) {
 
 const CUSTOM_AI_MODEL_VALUE = "__voxi_custom_model__";
 const VOXI_GITHUB_URL = "https://github.com/perlyer/Voxi";
-const ANALYSIS_PRESET_ORDER: readonly AnalysisPreset[] = [
-  "auto",
-  "daily",
-  "one_on_one",
-  "client",
-  "interview",
-];
-
-export interface AiPreset {
-  label: string;
-  base_url: string;
-  model: string;
-  icon?: ReactNode;
-  recommendedModels: readonly string[];
-}
-
-export const AI_PRESETS: Record<Exclude<AiProvider, "disabled">, readonly AiPreset[]> = {
-  local: [
-    {
-      label: "Ollama",
-      base_url: "http://127.0.0.1:11434/v1",
-      model: "qwen3:8b",
-      icon: <IconOllama />,
-      recommendedModels: [
-        "qwen3:8b",
-        "qwen3:14b",
-        "gemma3:12b",
-        "vikhr-yandexgpt-5-lite-8b-it",
-        "t-lite-it-1.0",
-        "qwen2.5:7b",
-      ],
-    },
-    {
-      label: "LM Studio",
-      base_url: "http://127.0.0.1:1234/v1",
-      model: "qwen3-8b",
-      icon: <IconLmStudio />,
-      recommendedModels: [
-        "qwen3-8b",
-        "qwen3-14b",
-        "gemma-3-12b-it",
-        "vikhr-yandexgpt-5-lite-8b-it",
-      ],
-    },
-    {
-      label: "llama-server",
-      base_url: "http://127.0.0.1:8080/v1",
-      model: "Qwen3-8B-Q6_K",
-      icon: <IconLlamaCpp />,
-      recommendedModels: [
-        "Qwen3-8B-Q6_K",
-        "Qwen3-14B-Q4_K_M",
-        "Vikhr-YandexGPT-5-Lite-8B-it-Q6_K",
-        "T-lite-it-1.0-Q6_K",
-      ],
-    },
-    {
-      label: "vLLM",
-      base_url: "http://127.0.0.1:8000/v1",
-      model: "Qwen/Qwen3-8B",
-      icon: <IconVllm />,
-      recommendedModels: [
-        "Qwen/Qwen3-8B",
-        "Qwen/Qwen3-14B",
-        "google/gemma-3-12b-it",
-      ],
-    },
-  ],
-  cloud: [
-    {
-      label: "OpenRouter",
-      base_url: "https://openrouter.ai/api/v1",
-      model: "google/gemini-2.5-flash",
-      icon: <IconOpenRouter />,
-      recommendedModels: [
-        "google/gemini-2.5-flash",
-        "anthropic/claude-sonnet-4",
-        "openai/gpt-4.1-mini",
-        "deepseek/deepseek-chat-v3-0324",
-        "qwen/qwen3-32b",
-      ],
-    },
-    {
-      label: "OpenAI",
-      base_url: "https://api.openai.com/v1",
-      model: "gpt-4.1-mini",
-      icon: <IconOpenAi />,
-      recommendedModels: ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "o4-mini"],
-    },
-    {
-      label: "Claude",
-      base_url: "https://api.anthropic.com/v1",
-      model: "claude-sonnet-4-20250514",
-      icon: <IconClaude />,
-      recommendedModels: [
-        "claude-sonnet-4-20250514",
-        "claude-3-7-sonnet-latest",
-        "claude-3-5-haiku-latest",
-      ],
-    },
-    {
-      label: "Gemini",
-      base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-      model: "gemini-2.5-flash",
-      icon: <IconGemini />,
-      recommendedModels: [
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.0-flash",
-      ],
-    },
-    {
-      label: "DeepSeek",
-      base_url: "https://api.deepseek.com/v1",
-      model: "deepseek-chat",
-      icon: <IconDeepSeek />,
-      recommendedModels: ["deepseek-chat", "deepseek-reasoner"],
-    },
-    {
-      label: "xAI",
-      base_url: "https://api.x.ai/v1",
-      model: "grok-3-mini",
-      icon: <IconXai />,
-      recommendedModels: ["grok-3-mini", "grok-3", "grok-2-latest"],
-    },
-    {
-      label: "Groq",
-      base_url: "https://api.groq.com/openai/v1",
-      model: "llama-3.3-70b-versatile",
-      icon: <IconGroq />,
-      recommendedModels: [
-        "llama-3.3-70b-versatile",
-        "qwen/qwen3-32b",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-      ],
-    },
-    {
-      label: "Mistral",
-      base_url: "https://api.mistral.ai/v1",
-      model: "mistral-small-latest",
-      icon: <IconMistral />,
-      recommendedModels: [
-        "mistral-small-latest",
-        "mistral-medium-latest",
-        "mistral-large-latest",
-      ],
-    },
-  ],
-};
-
-export function findAiPreset(
-  provider: AiProvider,
-  baseUrl: string,
-): AiPreset | undefined {
-  if (provider === "disabled") return undefined;
-  const normalized = baseUrl.trim().replace(/\/+$/, "").toLowerCase();
-  return AI_PRESETS[provider].find(
-    (preset) => preset.base_url.replace(/\/+$/, "").toLowerCase() === normalized,
-  );
-}
-
-export function aiProfileKey(provider: AiProvider, baseUrl: string): string {
-  if (provider === "disabled") return "disabled";
-  const matched = findAiPreset(provider, baseUrl);
-  if (matched) {
-    return `${provider}:${matched.label.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
-  }
-  return `${provider}:custom`;
-}
-
-export function recordRecentModel(
-  recent: readonly string[] | undefined,
-  model: string,
-): string[] {
-  const trimmed = model.trim();
-  const prev = (recent ?? []).filter((m) => m.trim() !== "");
-  if (!trimmed) return prev.slice(0, 8);
-  return [trimmed, ...prev.filter((m) => m !== trimmed)].slice(0, 8);
-}
-
-function withSnapshottedProfile(
-  ai: AiSettings,
-  extraModels?: readonly string[],
-): Record<string, AiProviderProfile> {
-  const profiles: Record<string, AiProviderProfile> = {
-    ...(ai.profiles ?? {}),
-  };
-  if (ai.provider === "disabled") {
-    return profiles;
-  }
-  const key = aiProfileKey(ai.provider, ai.base_url);
-  const prev = profiles[key];
-  profiles[key] = {
-    base_url: ai.base_url,
-    model: ai.model,
-    api_key: ai.api_key,
-    cached_models:
-      extraModels && extraModels.length > 0
-        ? Array.from(new Set(extraModels.map((m) => m.trim()).filter(Boolean)))
-        : (prev?.cached_models ?? []),
-  };
-  return profiles;
-}
 
 function sherpaEstimatedSizeMb(platform: string): number {
   if (platform === "windows") return 30;
@@ -376,6 +238,187 @@ export function SettingsModal({
   const [customAiModelMode, setCustomAiModelMode] = useState(false);
   const [localProbes, setLocalProbes] = useState<LocalAiProbe[]>([]);
   const [autoPickedModel, setAutoPickedModel] = useState<string | null>(null);
+  const [modelFilter, setModelFilter] = useState<"recommended" | "ru" | "all">("recommended");
+  const [audioInputs, setAudioInputs] = useState<AudioInputDevice[]>([]);
+  const [recordingShortcutKey, setRecordingShortcutKey] = useState<
+    keyof ShortcutsSettings | null
+  >(null);
+  const [unloadingModel, setUnloadingModel] = useState(false);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
+    () =>
+      (view.settings.ai.templates && view.settings.ai.templates[0]?.id) ??
+      DEFAULT_AI_TEMPLATES[0].id,
+  );
+  const [selectedRuleId, setSelectedRuleId] = useState<string | null>(
+    () => view.settings.ai.project_rules?.[0]?.id ?? null,
+  );
+  const [aiConfigInput, setAiConfigInput] = useState("");
+  const [aiConfigBusy, setAiConfigBusy] = useState(false);
+  const [aiConfigError, setAiConfigError] = useState<string | null>(null);
+  const [aiConfigProposal, setAiConfigProposal] =
+    useState<AiConfigProposal | null>(null);
+  const [aiConfigAppliedNote, setAiConfigAppliedNote] = useState<string | null>(
+    null,
+  );
+  const [agentPrompt, setAgentPrompt] = useState<string | null>(null);
+  const [agentPromptVisible, setAgentPromptVisible] = useState(false);
+  const [agentPromptCopied, setAgentPromptCopied] = useState(false);
+  const [mcpSnippet, setMcpSnippet] = useState<string | null>(null);
+  const [mcpVisible, setMcpVisible] = useState(false);
+  const [mcpCopied, setMcpCopied] = useState(false);
+  const agentCopyTimerRef = useRef<number | null>(null);
+  const mcpCopyTimerRef = useRef<number | null>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (contentRef.current) {
+      contentRef.current.scrollTop = 0;
+    }
+  }, [category]);
+
+  useEffect(() => {
+    return () => {
+      if (agentCopyTimerRef.current !== null) {
+        window.clearTimeout(agentCopyTimerRef.current);
+      }
+      if (mcpCopyTimerRef.current !== null) {
+        window.clearTimeout(mcpCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (category !== "assistant") return;
+    let active = true;
+    void getAiConfigPrompt(draft.ui_language)
+      .then((prompt) => {
+        if (active) setAgentPrompt(prompt);
+      })
+      .catch(() => {});
+    if (mcpSnippet === null) {
+      void getMcpConfigSnippet()
+        .then((snippet) => {
+          if (active) setMcpSnippet(snippet);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [category, draft.ui_language, mcpSnippet]);
+
+  async function runAiConfigProposal() {
+    const text = aiConfigInput.trim();
+    if (!text || aiConfigBusy) return;
+    setAiConfigBusy(true);
+    setAiConfigError(null);
+    setAiConfigAppliedNote(null);
+    try {
+      const proposal = await proposeAiConfig(text, draft.ai);
+      setAiConfigProposal(proposal);
+    } catch (err) {
+      setAiConfigError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAiConfigBusy(false);
+    }
+  }
+
+  async function copyAgentPrompt() {
+    try {
+      const text = agentPrompt ?? (await getAiConfigPrompt(draft.ui_language));
+      setAgentPrompt(text);
+      await navigator.clipboard?.writeText(text);
+      setAgentPromptCopied(true);
+      if (agentCopyTimerRef.current !== null) {
+        window.clearTimeout(agentCopyTimerRef.current);
+      }
+      agentCopyTimerRef.current = window.setTimeout(() => {
+        agentCopyTimerRef.current = null;
+        setAgentPromptCopied(false);
+      }, 1800);
+    } catch {
+      // Clipboard write may fail in headless tests
+    }
+  }
+
+  function applyAiConfigProposal() {
+    if (!aiConfigProposal) return;
+    const next = aiConfigProposal.next_settings;
+    setDraft(next);
+    setVocabText(next.custom_vocabulary.join(", "));
+    setExcludedApps(
+      next.screen_capture?.excluded_apps ??
+        DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
+    );
+    if (next.ai.templates && next.ai.templates.length > 0) {
+      setSelectedTemplateId(next.ai.templates[next.ai.templates.length - 1].id);
+    }
+    if (next.ai.project_rules && next.ai.project_rules.length > 0) {
+      setSelectedRuleId(
+        next.ai.project_rules[next.ai.project_rules.length - 1].id,
+      );
+    }
+    setAiConfigProposal(null);
+    setAiConfigInput("");
+    setAiConfigAppliedNote(s.aiConfigApplied);
+  }
+
+  async function copyMcpConfig() {
+    try {
+      const text = mcpSnippet ?? (await getMcpConfigSnippet());
+      setMcpSnippet(text);
+      await navigator.clipboard?.writeText(text);
+      setMcpCopied(true);
+      if (mcpCopyTimerRef.current !== null) {
+        window.clearTimeout(mcpCopyTimerRef.current);
+      }
+      mcpCopyTimerRef.current = window.setTimeout(() => {
+        mcpCopyTimerRef.current = null;
+        setMcpCopied(false);
+      }, 1800);
+    } catch {
+      // Clipboard write may fail in headless tests
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    void listAudioInputs()
+      .then((list) => {
+        if (active && Array.isArray(list)) {
+          setAudioInputs(list);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!recordingShortcutKey) return;
+    const onCapture = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        setRecordingShortcutKey(null);
+        return;
+      }
+      const combo = eventToTauriShortcut(event);
+      if (!combo) return;
+      setDraft((prev) => ({
+        ...prev,
+        shortcuts: {
+          ...DEFAULT_SHORTCUTS_SETTINGS,
+          ...(prev.shortcuts ?? {}),
+          [recordingShortcutKey]: combo,
+        },
+      }));
+      setRecordingShortcutKey(null);
+    };
+    window.addEventListener("keydown", onCapture, true);
+    return () => window.removeEventListener("keydown", onCapture, true);
+  }, [recordingShortcutKey]);
 
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -486,12 +529,13 @@ export function SettingsModal({
     }
     setDraft((prev) => {
       const profiles = withSnapshottedProfile(prev.ai);
-      if (provider === "disabled") {
+      if (provider === "disabled" || provider === "apple_intelligence") {
         return {
           ...prev,
           ai: {
             ...prev.ai,
             provider,
+            ...(provider === "apple_intelligence" ? { model: "apple-intelligence" } : {}),
             profiles,
           },
         };
@@ -572,7 +616,7 @@ export function SettingsModal({
           setAutoPickedModel(pickedModel);
         }
         setDraft((prev) => {
-          const profiles = withSnapshottedProfile(prev.ai, res.models);
+          const profiles = withSnapshottedProfile(prev.ai, res.models, true);
           const nextModel = pickedModel ?? prev.ai.model;
           if (pickedModel) {
             profiles[aiProfileKey(prev.ai.provider, prev.ai.base_url)] = {
@@ -580,6 +624,7 @@ export function SettingsModal({
               model: nextModel,
               api_key: prev.ai.api_key,
               cached_models: res.models,
+              verified: true,
             };
           }
           return {
@@ -591,6 +636,22 @@ export function SettingsModal({
             },
           };
         });
+      } else if (res.ok) {
+        setDraft((prev) => ({
+          ...prev,
+          ai: {
+            ...prev.ai,
+            profiles: withSnapshottedProfile(prev.ai, undefined, true),
+          },
+        }));
+      } else {
+        setDraft((prev) => ({
+          ...prev,
+          ai: {
+            ...prev.ai,
+            profiles: withSnapshottedProfile(prev.ai, undefined, false),
+          },
+        }));
       }
     } catch (err) {
       if (seq === aiTestSeqRef.current) {
@@ -599,6 +660,13 @@ export function SettingsModal({
           message: err instanceof Error ? err.message : String(err),
           models: [],
         });
+        setDraft((prev) => ({
+          ...prev,
+          ai: {
+            ...prev.ai,
+            profiles: withSnapshottedProfile(prev.ai, undefined, false),
+          },
+        }));
       }
     } finally {
       if (seq === aiTestSeqRef.current) {
@@ -1007,18 +1075,46 @@ export function SettingsModal({
           { value: "cpu", label: s.backendCpu },
         ];
 
-  const activeEngine: AsrEngine = draft.asr_engine ?? "whisper";
+  const activeEngine: AsrEngine = draft.asr_engine ?? "universal";
+  const isUniversal = activeEngine === "universal";
   const isGigaAm = activeEngine === "giga_am";
-  const activeEngineReady = isGigaAm
-    ? view.engine.sherpa_found
-    : view.engine.whisper_found;
-  const activeEnginePath = isGigaAm
-    ? view.engine.sherpa_path
-    : view.engine.whisper_path;
-  const visibleModels = modelsForEngine(activeEngine);
+  const activeEngineReady = isUniversal
+    ? (view.engine.universal_found ?? true)
+    : isGigaAm
+      ? view.engine.sherpa_found
+      : view.engine.whisper_found;
+  const activeEnginePath = isUniversal
+    ? "transcribe-cpp"
+    : isGigaAm
+      ? view.engine.sherpa_path
+      : view.engine.whisper_path;
+  const allEngineModels = modelsForEngine(activeEngine);
+  const visibleModels = isUniversal
+    ? allEngineModels.filter((m) => {
+        if (modelFilter === "all") return true;
+        if (modelFilter === "ru") return Boolean(m.supportsRu);
+        return (
+          Boolean(m.recommended) ||
+          m.id === draft.model_id ||
+          view.engine.installed_models.includes(m.id)
+        );
+      })
+    : allEngineModels;
+
+  const selectedMicDevice = audioInputs.find(
+    (d) =>
+      draft.preferred_microphone &&
+      (d.id === draft.preferred_microphone || d.name === draft.preferred_microphone),
+  );
+  const defaultMicDevice = audioInputs.find((d) => d.is_default);
+  const activeMicIsBluetooth = Boolean(
+    (selectedMicDevice ?? defaultMicDevice)?.is_bluetooth,
+  );
 
   const activeAiPresets =
-    draft.ai.provider === "disabled" ? [] : AI_PRESETS[draft.ai.provider];
+    draft.ai.provider === "disabled" || draft.ai.provider === "apple_intelligence"
+      ? []
+      : AI_PRESETS[draft.ai.provider];
   const matchedPreset = activeAiPresets.find(
     (p) =>
       p.base_url.replace(/\/+$/, "") === draft.ai.base_url.replace(/\/+$/, ""),
@@ -1089,6 +1185,7 @@ export function SettingsModal({
     { id: "speech", label: s.categories.speech, icon: <IconMic /> },
     { id: "screen", label: s.categories.screen, icon: <IconMonitor /> },
     { id: "ai", label: s.categories.ai, icon: <IconSparkles /> },
+    { id: "templates", label: s.categories.templates, icon: <IconList /> },
     { id: "shortcuts", label: s.categories.shortcuts, icon: <IconKeyboard /> },
     { id: "general", label: s.categories.general, icon: <IconSliders /> },
     {
@@ -1099,9 +1196,10 @@ export function SettingsModal({
         view.engine.preflight_issues.length > 0 ||
         Boolean(updateInfo?.update_available),
     },
+    { id: "assistant", label: s.categories.assistant, icon: <IconCpu /> },
   ];
 
-  const currentVersion = updateInfo?.current_version ?? "0.4.1";
+  const currentVersion = updateInfo?.current_version ?? "0.5.0";
 
   return (
     <div
@@ -1178,13 +1276,13 @@ export function SettingsModal({
             ))}
           </nav>
 
-          <div className="settings-content" role="tabpanel">
+          <div className="settings-content" ref={contentRef} role="tabpanel">
             {category === "speech" && (
               <>
                 <section className="settings-card">
                   <h3>{s.asrEngineLabel}</h3>
                   <div className="settings-row">
-                    {(["whisper", "giga_am"] as AsrEngine[]).map((engineId) => (
+                    {(["universal", "whisper", "giga_am"] as AsrEngine[]).map((engineId) => (
                       <button
                         key={engineId}
                         type="button"
@@ -1196,7 +1294,13 @@ export function SettingsModal({
                         onClick={() => selectAsrEngine(engineId)}
                       >
                         <span className="ai-preset-btn__icon" aria-hidden="true">
-                          {engineId === "giga_am" ? <IconSber /> : <IconOpenAi />}
+                          {engineId === "universal" ? (
+                            <IconCpu />
+                          ) : engineId === "giga_am" ? (
+                            <IconSber />
+                          ) : (
+                            <IconOpenAi />
+                          )}
                         </span>
                         <span>{s.asrEngines[engineId]}</span>
                       </button>
@@ -1209,7 +1313,13 @@ export function SettingsModal({
 
                 <section className="settings-card">
                   <div className="settings-card__head">
-                    <h3>{isGigaAm ? s.gigaAmHeading : s.engineHeading}</h3>
+                    <h3>
+                      {isUniversal
+                        ? s.universalEngineHeading
+                        : isGigaAm
+                          ? s.gigaAmHeading
+                          : s.engineHeading}
+                    </h3>
                     <span
                       className={`engine-status-badge ${
                         activeEngineReady ? "is-ready" : "is-missing"
@@ -1217,88 +1327,174 @@ export function SettingsModal({
                     >
                       <span className="status-dot" aria-hidden="true" />
                       <span>
-                        {activeEngineReady
-                          ? s.engineStatusReady
-                          : s.engineStatusMissing}
+                        {isUniversal
+                          ? s.universalBuiltInBadge
+                          : activeEngineReady
+                            ? s.engineStatusReady
+                            : s.engineStatusMissing}
                       </span>
                     </span>
                   </div>
 
-                  {activeEngineReady && activeEnginePath ? (
-                    <div className="settings-path-row">
-                      <span>{s.engineBinaryLabel}</span>
-                      <code>{activeEnginePath}</code>
-                    </div>
-                  ) : (
-                    <p className="settings-note">
-                      {isGigaAm ? s.gigaAmMissingHint : s.engineMissingHint}
-                    </p>
-                  )}
-
-                  {!isGigaAm && view.engine.can_auto_download_engine && (
-                    <div className="settings-row">
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--compact"
-                        disabled={pendingDownload || download !== null}
-                        onClick={() => onDownloadEngine("cpu")}
-                      >
-                        {s.downloadCpu}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--compact"
-                        disabled={pendingDownload || download !== null}
-                        onClick={() => onDownloadEngine("cuda")}
-                      >
-                        {s.downloadCuda}
-                      </button>
-                    </div>
-                  )}
-
-                  {isGigaAm &&
-                    !view.engine.sherpa_found &&
-                    view.engine.can_auto_download_sherpa && (
-                      <div className="settings-row">
-                        <button
-                          type="button"
-                          className="btn btn--primary btn--compact"
-                          disabled={pendingDownload || download !== null}
-                          onClick={onDownloadSherpaEngine}
-                        >
-                          <span>
-                            {download &&
-                            download.item.toLowerCase().includes("sherpa")
-                              ? `${s.downloadingInline}${downloadPercent > 0 ? ` ${downloadPercent}%` : ""}`
-                              : s.downloadSherpa(
-                                  sherpaEstimatedSizeMb(view.engine.platform),
-                                )}
-                          </span>
-                        </button>
+                  {isUniversal ? (
+                    <>
+                      <div className="settings-grid-2">
+                        <div className="settings-field">
+                          <span>{s.modelUnloadLabel}</span>
+                          <SelectMenu
+                            ariaLabel={s.modelUnloadLabel}
+                            value={String(draft.model_unload_timeout_secs ?? 300)}
+                            options={[
+                              { value: "0", label: s.modelUnloadOptions["0"] },
+                              { value: "120", label: s.modelUnloadOptions["120"] },
+                              { value: "300", label: s.modelUnloadOptions["300"] },
+                              { value: "900", label: s.modelUnloadOptions["900"] },
+                            ]}
+                            onChange={(val) =>
+                              setDraft({
+                                ...draft,
+                                model_unload_timeout_secs: Number(val),
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="settings-field">
+                          <span>{s.customGgufLabel}</span>
+                          <div className="settings-row">
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--compact"
+                              onClick={() => {
+                                void pickCustomGgufModel()
+                                  .then((picked) => {
+                                    if (picked) {
+                                      setDraft((prev) => ({
+                                        ...prev,
+                                        custom_gguf_model_path: picked,
+                                      }));
+                                    }
+                                  })
+                                  .catch(() => {});
+                              }}
+                            >
+                              <span>{s.customGgufChooseBtn}</span>
+                            </button>
+                            {draft.custom_gguf_model_path && (
+                              <button
+                                type="button"
+                                className="btn btn--ghost btn--compact"
+                                onClick={() =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    custom_gguf_model_path: null,
+                                  }))
+                                }
+                              >
+                                <span>{s.customGgufClearBtn}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--compact"
+                              disabled={unloadingModel}
+                              onClick={() => {
+                                setUnloadingModel(true);
+                                void unloadAsrModel().finally(() =>
+                                  setUnloadingModel(false),
+                                );
+                              }}
+                            >
+                              <span>{s.unloadNowBtn}</span>
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    )}
+                      {draft.custom_gguf_model_path && (
+                        <div className="settings-path-row">
+                          <span>GGUF</span>
+                          <code>{draft.custom_gguf_model_path}</code>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {activeEngineReady && activeEnginePath ? (
+                        <div className="settings-path-row">
+                          <span>{s.engineBinaryLabel}</span>
+                          <code>{activeEnginePath}</code>
+                        </div>
+                      ) : (
+                        <p className="settings-note">
+                          {isGigaAm ? s.gigaAmMissingHint : s.engineMissingHint}
+                        </p>
+                      )}
 
-                  <label className="settings-field">
-                    <span>
-                      {isGigaAm ? s.customSherpaPathLabel : s.customPathLabel}
-                    </span>
-                    <input
-                      type="text"
-                      placeholder={s.customPathPlaceholderAuto}
-                      value={
-                        isGigaAm
-                          ? (draft.custom_sherpa_path ?? "")
-                          : (draft.custom_binary_path ?? "")
-                      }
-                      onChange={(e) =>
-                        setDraft(
-                          isGigaAm
-                            ? { ...draft, custom_sherpa_path: e.target.value }
-                            : { ...draft, custom_binary_path: e.target.value },
-                        )
-                      }
-                    />
-                  </label>
+                      {!isGigaAm && view.engine.can_auto_download_engine && (
+                        <div className="settings-row">
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--compact"
+                            disabled={pendingDownload || download !== null}
+                            onClick={() => onDownloadEngine("cpu")}
+                          >
+                            {s.downloadCpu}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--compact"
+                            disabled={pendingDownload || download !== null}
+                            onClick={() => onDownloadEngine("cuda")}
+                          >
+                            {s.downloadCuda}
+                          </button>
+                        </div>
+                      )}
+
+                      {isGigaAm &&
+                        !view.engine.sherpa_found &&
+                        view.engine.can_auto_download_sherpa && (
+                          <div className="settings-row">
+                            <button
+                              type="button"
+                              className="btn btn--primary btn--compact"
+                              disabled={pendingDownload || download !== null}
+                              onClick={onDownloadSherpaEngine}
+                            >
+                              <span>
+                                {download &&
+                                download.item.toLowerCase().includes("sherpa")
+                                  ? `${s.downloadingInline}${downloadPercent > 0 ? ` ${downloadPercent}%` : ""}`
+                                  : s.downloadSherpa(
+                                      sherpaEstimatedSizeMb(view.engine.platform),
+                                    )}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+
+                      <label className="settings-field">
+                        <span>
+                          {isGigaAm ? s.customSherpaPathLabel : s.customPathLabel}
+                        </span>
+                        <input
+                          type="text"
+                          placeholder={s.customPathPlaceholderAuto}
+                          value={
+                            isGigaAm
+                              ? (draft.custom_sherpa_path ?? "")
+                              : (draft.custom_binary_path ?? "")
+                          }
+                          onChange={(e) =>
+                            setDraft(
+                              isGigaAm
+                                ? { ...draft, custom_sherpa_path: e.target.value }
+                                : { ...draft, custom_binary_path: e.target.value },
+                            )
+                          }
+                        />
+                      </label>
+                    </>
+                  )}
                 </section>
 
                 <section className="settings-card">
@@ -1313,6 +1509,34 @@ export function SettingsModal({
                       <span>{s.cleanupOpenBtn}</span>
                     </button>
                   </div>
+                  {isUniversal && (
+                    <div
+                      className="model-filter-pills"
+                      role="tablist"
+                      aria-label={s.modelHeading}
+                    >
+                      {(
+                        [
+                          ["recommended", s.modelFilterRecommended],
+                          ["ru", s.modelFilterRu],
+                          ["all", s.modelFilterAll],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          role="tab"
+                          aria-selected={modelFilter === key}
+                          className={`btn btn--compact ${
+                            modelFilter === key ? "btn--primary" : "btn--ghost"
+                          }`}
+                          onClick={() => setModelFilter(key)}
+                        >
+                          <span>{label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className="model-grid">
                     {visibleModels.map((m) => {
                       const installed = view.engine.installed_models.includes(
@@ -1456,7 +1680,78 @@ export function SettingsModal({
                       onChange={(e) => setVocabText(e.target.value)}
                     />
                   </label>
+
+                  <label className="settings-toggle">
+                    <span>
+                      <strong>{s.removeFillersLabel}</strong>
+                      <small>{s.removeFillersHint}</small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="settings-switch"
+                      checked={draft.remove_filler_words ?? false}
+                      onChange={(e) =>
+                        setDraft({ ...draft, remove_filler_words: e.target.checked })
+                      }
+                    />
+                  </label>
                 </section>
+
+                {audioInputs.length > 0 && (
+                  <section className="settings-card">
+                    <h3>{s.micHeading}</h3>
+                    <div className="settings-grid-2">
+                      <div className="settings-field">
+                        <span>{s.micPreferredLabel}</span>
+                        <SelectMenu
+                          ariaLabel={s.micPreferredLabel}
+                          value={draft.preferred_microphone ?? ""}
+                          options={[
+                            { value: "", label: s.micSystemDefault },
+                            ...audioInputs.map((d) => ({
+                              value: d.id,
+                              label: d.is_bluetooth ? `${d.name} (Bluetooth)` : d.name,
+                            })),
+                          ]}
+                          onChange={(val) =>
+                            setDraft({
+                              ...draft,
+                              preferred_microphone: val || null,
+                            })
+                          }
+                        />
+                      </div>
+
+                      {view.engine.platform === "macos" && (
+                        <div className="settings-field">
+                          <span>{s.micClamshellLabel}</span>
+                          <SelectMenu
+                            ariaLabel={s.micClamshellLabel}
+                            value={draft.clamshell_microphone ?? ""}
+                            options={[
+                              { value: "", label: s.micSystemDefault },
+                              ...audioInputs.map((d) => ({
+                                value: d.id,
+                                label: d.is_bluetooth ? `${d.name} (Bluetooth)` : d.name,
+                              })),
+                            ]}
+                            onChange={(val) =>
+                              setDraft({
+                                ...draft,
+                                clamshell_microphone: val || null,
+                              })
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {activeMicIsBluetooth && (
+                      <p className="settings-ai-status is-warn" role="status">
+                        {s.micBluetoothWarning}
+                      </p>
+                    )}
+                  </section>
+                )}
               </>
             )}
 
@@ -1466,27 +1761,95 @@ export function SettingsModal({
                   <h3>{s.aiHeading}</h3>
                 <div className="settings-field">
                   <span>{s.aiProviderLabel}</span>
-                  <div className="settings-row">
-                    {(["disabled", "local", "cloud"] as AiProvider[]).map(
-                      (provider) => (
-                        <button
-                          key={provider}
-                          type="button"
-                          className={`btn btn--compact ${
-                            draft.ai.provider === provider
-                              ? "btn--primary"
-                              : "btn--ghost"
-                          }`}
-                          onClick={() => selectAiProvider(provider)}
-                        >
-                          <span>{s.aiProviders[provider]}</span>
-                        </button>
-                      ),
-                    )}
+                  <div className="settings-row ai-provider-row">
+                    {(
+                      view.engine.platform === "macos"
+                        ? (["disabled", "apple_intelligence", "local", "cloud"] as AiProvider[])
+                        : (["disabled", "local", "cloud"] as AiProvider[])
+                    ).map((provider) => (
+                      <button
+                        key={provider}
+                        type="button"
+                        className={`btn btn--compact ${
+                          provider !== "disabled" ? "ai-preset-btn " : ""
+                        }${
+                          draft.ai.provider === provider
+                            ? "btn--primary"
+                            : "btn--ghost"
+                        }`}
+                        onClick={() => selectAiProvider(provider)}
+                      >
+                        {provider === "apple_intelligence" && (
+                          <span className="ai-preset-btn__icon" aria-hidden="true">
+                            <IconApple />
+                          </span>
+                        )}
+                        {provider === "local" && (
+                          <span className="ai-provider-fan" aria-hidden="true">
+                            <span className="ai-provider-fan__tile"><IconOllama /></span>
+                            <span className="ai-provider-fan__tile"><IconLmStudio /></span>
+                            <span className="ai-provider-fan__tile"><IconLlamaCpp /></span>
+                          </span>
+                        )}
+                        {provider === "cloud" && (
+                          <span className="ai-provider-fan" aria-hidden="true">
+                            <span className="ai-provider-fan__tile"><IconOpenAi /></span>
+                            <span className="ai-provider-fan__tile"><IconClaude /></span>
+                            <span className="ai-provider-fan__tile"><IconGemini /></span>
+                          </span>
+                        )}
+                        <span>{s.aiProviders[provider]}</span>
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                {draft.ai.provider !== "disabled" && (
+                {draft.ai.provider === "apple_intelligence" && (
+                  <>
+                    <p
+                      className={`settings-ai-status ${
+                        view.engine.apple_intelligence_available ? "is-ok" : "is-warn"
+                      }`}
+                    >
+                      {view.engine.apple_intelligence_available
+                        ? s.appleAiAvailable
+                        : s.appleAiUnavailable}
+                    </p>
+                    <div className="settings-toggle-list">
+                      <label className="settings-toggle">
+                        <span>
+                          <strong>{s.aiAutoAnalyzeLabel}</strong>
+                          <small>{s.aiAutoAnalyzeHint}</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="settings-switch"
+                          checked={draft.ai.auto_analyze}
+                          onChange={(e) =>
+                            updateAi({ auto_analyze: e.target.checked })
+                          }
+                        />
+                      </label>
+                      <label className="settings-toggle">
+                        <span>
+                          <strong>{s.aiAutoTitleLabel}</strong>
+                          <small>{s.aiAutoTitleHint}</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="settings-switch"
+                          checked={draft.ai.auto_title ?? false}
+                          onChange={(e) =>
+                            updateAi({ auto_title: e.target.checked })
+                          }
+                        />
+                      </label>
+                    </div>
+                  </>
+                )}
+
+                {draft.ai.provider !== "disabled" &&
+                  draft.ai.provider !== "apple_intelligence" && (
                   <>
                     <div className="settings-field">
                       <span>{s.aiPresetsLabel}</span>
@@ -1506,6 +1869,17 @@ export function SettingsModal({
                                 p.base_url.replace(/\/+$/, "").toLowerCase() ===
                                   normalizedPresetUrl,
                             );
+                          const presetKey = aiProfileKey(
+                            draft.ai.provider,
+                            preset.base_url,
+                          );
+                          const hasSavedCloudKey =
+                            draft.ai.provider === "cloud" &&
+                            ((active && draft.ai.api_key.trim() !== "") ||
+                              Boolean(
+                                draft.ai.profiles?.[presetKey]?.api_key?.trim(),
+                              ));
+                          const showStatusDot = isLive || hasSavedCloudKey;
                           return (
                             <button
                               key={preset.label}
@@ -1551,16 +1925,21 @@ export function SettingsModal({
                                 </span>
                               )}
                               <span>{preset.label}</span>
-                              {isLive && (
+                              {showStatusDot && (
                                 <span
                                   className="ai-preset-btn__live-dot"
-                                  aria-label={s.localDetectedBadge}
+                                  aria-label={
+                                    isLive ? s.localDetectedBadge : undefined
+                                  }
                                 />
                               )}
                             </button>
                           );
                         })}
                       </div>
+                      {draft.ai.provider === "cloud" && (
+                        <small className="settings-note">{s.aiMultiKeyHint}</small>
+                      )}
                     </div>
 
                     <div className="settings-ai-grid">
@@ -1631,17 +2010,53 @@ export function SettingsModal({
                     {draft.ai.provider === "cloud" ||
                     showLocalApiKey ||
                     draft.ai.api_key.trim() !== "" ? (
-                      <label className="settings-field">
-                        <span>{s.aiApiKeyLabel}</span>
-                        <input
-                          type="password"
-                          placeholder={s.aiApiKeyPlaceholder}
-                          value={draft.ai.api_key}
-                          onChange={(e) => updateAi({ api_key: e.target.value })}
-                        />
-                      </label>
+                      <div className="settings-field">
+                        <span className="ai-field-head">
+                          <span>{s.aiApiKeyLabel}</span>
+                          {(testingAi || aiCheck !== null) && (
+                            <span
+                              className={`ai-conn-pill ${
+                                testingAi
+                                  ? "is-busy"
+                                  : aiCheck?.ok
+                                    ? "is-ok"
+                                    : "is-error"
+                              }`}
+                              title={aiCheck?.message}
+                            >
+                              <span className="ai-conn-pill__dot" aria-hidden="true" />
+                              <span>
+                                {testingAi
+                                  ? s.aiTesting
+                                  : aiCheck?.ok
+                                    ? aiCheck.message
+                                    : draft.ui_language === "en"
+                                      ? "Connection error"
+                                      : "Ошибка подключения"}
+                              </span>
+                            </span>
+                          )}
+                        </span>
+                        <div className="ai-input-action-row">
+                          <input
+                            type="password"
+                            aria-label={s.aiApiKeyLabel}
+                            placeholder={s.aiApiKeyPlaceholder}
+                            value={draft.ai.api_key}
+                            onChange={(e) => updateAi({ api_key: e.target.value })}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--compact"
+                            disabled={testingAi}
+                            onClick={() => void runAiTest()}
+                          >
+                            <span>{testingAi ? s.aiTesting : s.aiTestBtn}</span>
+                          </button>
+                        </div>
+                      </div>
                     ) : (
-                      <div className="settings-api-toggle">
+                      <div className="ai-local-check-bar">
                         <button
                           type="button"
                           className="btn-link"
@@ -1649,76 +2064,79 @@ export function SettingsModal({
                         >
                           {s.aiApiKeyOptionalToggle}
                         </button>
+                        <div className="ai-local-check-bar__right">
+                          {(testingAi || aiCheck !== null) && (
+                            <span
+                              className={`ai-conn-pill ${
+                                testingAi
+                                  ? "is-busy"
+                                  : aiCheck?.ok
+                                    ? "is-ok"
+                                    : "is-error"
+                              }`}
+                              title={aiCheck?.message}
+                            >
+                              <span className="ai-conn-pill__dot" aria-hidden="true" />
+                              <span>
+                                {testingAi
+                                  ? s.aiTesting
+                                  : aiCheck?.ok
+                                    ? aiCheck.message
+                                    : draft.ui_language === "en"
+                                      ? "Connection error"
+                                      : "Ошибка подключения"}
+                              </span>
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--compact"
+                            disabled={testingAi}
+                            onClick={() => void runAiTest()}
+                          >
+                            <span>{testingAi ? s.aiTesting : s.aiTestBtn}</span>
+                          </button>
+                        </div>
                       </div>
                     )}
 
-                    <div className="settings-field">
-                      <span>{s.aiPresetLabel}</span>
-                      <SelectMenu
-                        ariaLabel={s.aiPresetLabel}
-                        value={draft.ai.analysis_preset ?? "auto"}
-                        options={ANALYSIS_PRESET_ORDER.map((preset) => ({
-                          value: preset,
-                          label: s.aiPresets[preset],
-                        }))}
-                        onChange={(val) =>
-                          updateAi({
-                            analysis_preset: val as AnalysisPreset,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div className="settings-ai-footer">
-                      <div className="settings-toggle-list">
-                        <label className="settings-toggle">
-                          <span>
-                            <strong>{s.aiAutoAnalyzeLabel}</strong>
-                            <small>{s.aiAutoAnalyzeHint}</small>
-                          </span>
-                          <input
-                            type="checkbox"
-                            className="settings-switch"
-                            checked={draft.ai.auto_analyze}
-                            onChange={(e) =>
-                              updateAi({ auto_analyze: e.target.checked })
-                            }
-                          />
-                        </label>
-
-                        <label className="settings-toggle">
-                          <span>
-                            <strong>{s.aiAutoTitleLabel}</strong>
-                            <small>{s.aiAutoTitleHint}</small>
-                          </span>
-                          <input
-                            type="checkbox"
-                            className="settings-switch"
-                            checked={draft.ai.auto_title ?? false}
-                            onChange={(e) =>
-                              updateAi({ auto_title: e.target.checked })
-                            }
-                          />
-                        </label>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--compact"
-                        disabled={testingAi}
-                        onClick={() => void runAiTest()}
-                      >
-                        <span>{testingAi ? s.aiTesting : s.aiTestBtn}</span>
-                      </button>
-                    </div>
-
-                    {aiCheck !== null && (
-                      <p
-                        className={`settings-ai-status ${aiCheck.ok ? "is-ok" : "is-error"}`}
-                      >
+                    {aiCheck !== null && !aiCheck.ok && (
+                      <p className="settings-ai-status is-error">
                         {aiCheck.message}
                       </p>
                     )}
+
+                    <div className="settings-toggle-list">
+                      <label className="settings-toggle">
+                        <span>
+                          <strong>{s.aiAutoAnalyzeLabel}</strong>
+                          <small>{s.aiAutoAnalyzeHint}</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="settings-switch"
+                          checked={draft.ai.auto_analyze}
+                          onChange={(e) =>
+                            updateAi({ auto_analyze: e.target.checked })
+                          }
+                        />
+                      </label>
+
+                      <label className="settings-toggle">
+                        <span>
+                          <strong>{s.aiAutoTitleLabel}</strong>
+                          <small>{s.aiAutoTitleHint}</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="settings-switch"
+                          checked={draft.ai.auto_title ?? false}
+                          onChange={(e) =>
+                            updateAi({ auto_title: e.target.checked })
+                          }
+                        />
+                      </label>
+                    </div>
                   </>
                 )}
                 </section>
@@ -1877,6 +2295,676 @@ export function SettingsModal({
               </>
             )}
 
+            {category === "templates" && (() => {
+              const templates: AiTemplate[] =
+                draft.ai.templates && draft.ai.templates.length > 0
+                  ? draft.ai.templates
+                  : DEFAULT_AI_TEMPLATES.map((t) => ({ ...t }));
+              const activeTpl =
+                templates.find((t) => t.id === selectedTemplateId) ??
+                templates[0];
+              const updateTemplates = (next: AiTemplate[]) =>
+                updateAi({ templates: next });
+              const patchActiveTpl = (patch: Partial<AiTemplate>) => {
+                if (!activeTpl) return;
+                updateTemplates(
+                  templates.map((t) =>
+                    t.id === activeTpl.id ? { ...t, ...patch } : t,
+                  ),
+                );
+              };
+
+              const projectRules: AiProjectRule[] = draft.ai.project_rules ?? [];
+              const activeRule =
+                projectRules.find((r) => r.id === selectedRuleId) ??
+                projectRules[0] ??
+                null;
+              const updateRules = (next: AiProjectRule[]) =>
+                updateAi({ project_rules: next });
+              const patchActiveRule = (patch: Partial<AiProjectRule>) => {
+                if (!activeRule) return;
+                updateRules(
+                  projectRules.map((r) =>
+                    r.id === activeRule.id ? { ...r, ...patch } : r,
+                  ),
+                );
+              };
+
+              return (
+                <>
+                  <section className="settings-card">
+                    <div className="settings-card__head">
+                      <h3>{s.aiTemplatesHeading}</h3>
+                      <div className="template-toolbar">
+                        <button
+                          type="button"
+                          className="template-icon-btn template-icon-btn--accent"
+                          aria-label={s.aiTemplatesAddBtn}
+                          data-tooltip={s.aiTemplatesAddBtn}
+                          onClick={() => {
+                            const id = `tpl_${Date.now().toString(36)}`;
+                            const created: AiTemplate = {
+                              id,
+                              name:
+                                draft.ui_language === "en"
+                                  ? "New Template"
+                                  : "Новый шаблон",
+                              filename: "custom.md",
+                              prompt: "",
+                              run_by_default: false,
+                            };
+                            updateTemplates([...templates, created]);
+                            setSelectedTemplateId(id);
+                          }}
+                        >
+                          <svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true">
+                            <path
+                              d="M7 2.5 V11.5 M2.5 7 H11.5"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          className="template-icon-btn"
+                          aria-label={s.aiTemplatesImportBtn}
+                          data-tooltip={s.aiTemplatesImportBtn}
+                          onClick={() => {
+                            void pickTemplateMarkdown().then((file) => {
+                              if (!file) return;
+                              const id = `tpl_${Date.now().toString(36)}`;
+                              const created: AiTemplate = {
+                                id,
+                                name: file.name,
+                                filename: file.filename,
+                                prompt:
+                                  draft.ui_language === "en"
+                                    ? `Produce a Markdown document following this exact structure and style:\n\n${file.content}`
+                                    : `Сформируй Markdown-документ строго по этой структуре и стилю:\n\n${file.content}`,
+                                run_by_default: false,
+                              };
+                              updateTemplates([...templates, created]);
+                              setSelectedTemplateId(id);
+                            });
+                          }}
+                        >
+                          <IconUpload />
+                        </button>
+                        <button
+                          type="button"
+                          className="template-icon-btn"
+                          aria-label={s.aiTemplatesResetBtn}
+                          data-tooltip={s.aiTemplatesResetBtn}
+                          onClick={() => {
+                            const fresh = defaultAiTemplatesForLang(
+                              draft.ui_language,
+                            );
+                            updateTemplates(fresh);
+                            setSelectedTemplateId(fresh[0].id);
+                          }}
+                        >
+                          <IconRefresh />
+                        </button>
+                        {activeTpl && templates.length > 1 && (
+                          <button
+                            type="button"
+                            className="template-icon-btn template-icon-btn--danger"
+                            aria-label={s.aiTemplatesDeleteBtn}
+                            data-tooltip={s.aiTemplatesDeleteBtn}
+                            onClick={() => {
+                              const remaining = templates.filter(
+                                (t) => t.id !== activeTpl.id,
+                              );
+                              updateTemplates(remaining);
+                              setSelectedTemplateId(remaining[0]?.id ?? "");
+                            }}
+                          >
+                            <IconTrash />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="settings-note">{s.aiTemplatesDesc}</p>
+
+                    <div
+                      className="template-pill-list"
+                      role="tablist"
+                      aria-label={s.aiTemplatesHeading}
+                    >
+                      {templates.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeTpl?.id === tpl.id}
+                          className={`btn btn--compact ${
+                            activeTpl?.id === tpl.id ? "btn--primary" : "btn--ghost"
+                          }`}
+                          onClick={() => setSelectedTemplateId(tpl.id)}
+                        >
+                          <span>{tpl.name || tpl.filename}</span>
+                          {tpl.run_by_default && (
+                            <span
+                              className="template-pill-dot"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </button>
+                      ))}
+                    </div>
+
+                    {activeTpl && (
+                      <div className="template-editor">
+                        <div className="settings-grid-2">
+                          <label className="settings-field">
+                            <span>{s.aiTemplateNameLabel}</span>
+                            <input
+                              type="text"
+                              value={activeTpl.name}
+                              onChange={(e) =>
+                                patchActiveTpl({ name: e.target.value })
+                              }
+                            />
+                          </label>
+                          <label className="settings-field">
+                            <span>{s.aiTemplateFilenameLabel}</span>
+                            <input
+                              type="text"
+                              value={activeTpl.filename}
+                              placeholder="summary.md"
+                              onChange={(e) =>
+                                patchActiveTpl({ filename: e.target.value })
+                              }
+                            />
+                          </label>
+                        </div>
+
+                        <label className="settings-field">
+                          <span>{s.aiTemplatePromptLabel}</span>
+                          <textarea
+                            className="template-prompt-textarea"
+                            rows={7}
+                            placeholder={s.aiTemplatePromptPlaceholder}
+                            value={activeTpl.prompt}
+                            onChange={(e) =>
+                              patchActiveTpl({ prompt: e.target.value })
+                            }
+                          />
+                        </label>
+
+                        <label className="settings-toggle">
+                          <span>
+                            <strong>{s.aiTemplateDefaultLabel}</strong>
+                            <small>{s.aiTemplateDefaultHint}</small>
+                          </span>
+                          <input
+                            type="checkbox"
+                            className="settings-switch"
+                            checked={activeTpl.run_by_default}
+                            onChange={(e) =>
+                              patchActiveTpl({
+                                run_by_default: e.target.checked,
+                              })
+                            }
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="settings-card">
+                    <div className="settings-card__head">
+                      <h3>{s.aiRulesHeading}</h3>
+                      <div className="template-toolbar">
+                        <button
+                          type="button"
+                          className="template-icon-btn template-icon-btn--accent"
+                          aria-label={s.aiRulesAddBtn}
+                          data-tooltip={s.aiRulesAddBtn}
+                          onClick={() => {
+                            const id = `rule_${Date.now().toString(36)}`;
+                            const defaultTplIds = templates
+                              .filter((t) => t.run_by_default)
+                              .map((t) => t.id);
+                            const created: AiProjectRule = {
+                              id,
+                              name:
+                                draft.ui_language === "en"
+                                  ? "New Project"
+                                  : "Новый проект",
+                              enabled: true,
+                              match_keywords: [],
+                              template_ids:
+                                defaultTplIds.length > 0
+                                  ? defaultTplIds
+                                  : templates.slice(0, 1).map((t) => t.id),
+                              export_folder: null,
+                              auto_export: true,
+                            };
+                            updateRules([...projectRules, created]);
+                            setSelectedRuleId(id);
+                          }}
+                        >
+                          <svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true">
+                            <path
+                              d="M7 2.5 V11.5 M2.5 7 H11.5"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                        </button>
+                        {activeRule && (
+                          <button
+                            type="button"
+                            className="template-icon-btn template-icon-btn--danger"
+                            aria-label={s.aiRuleDeleteBtn}
+                            data-tooltip={s.aiRuleDeleteBtn}
+                            onClick={() => {
+                              const remaining = projectRules.filter(
+                                (r) => r.id !== activeRule.id,
+                              );
+                              updateRules(remaining);
+                              setSelectedRuleId(remaining[0]?.id ?? null);
+                            }}
+                          >
+                            <IconTrash />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="settings-note">{s.aiRulesDesc}</p>
+
+                    {projectRules.length === 0 ? (
+                      <p className="settings-note">{s.aiRulesEmpty}</p>
+                    ) : (
+                      <>
+                        <div className="template-pill-list">
+                          {projectRules.map((rule) => (
+                            <button
+                              key={rule.id}
+                              type="button"
+                              className={`btn btn--compact ${
+                                activeRule?.id === rule.id
+                                  ? "btn--primary"
+                                  : "btn--ghost"
+                              }`}
+                              onClick={() => setSelectedRuleId(rule.id)}
+                            >
+                              <span>{rule.name || rule.id}</span>
+                              {rule.enabled && (
+                                <span
+                                  className="template-pill-dot"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          ))}
+                        </div>
+
+                        {activeRule && (
+                          <div className="template-editor project-rule-card">
+                            <div className="settings-grid-2">
+                              <label className="settings-field">
+                                <span>{s.aiRuleNameLabel}</span>
+                                <input
+                                  type="text"
+                                  placeholder={s.aiRuleNamePlaceholder}
+                                  value={activeRule.name}
+                                  onChange={(e) =>
+                                    patchActiveRule({ name: e.target.value })
+                                  }
+                                />
+                              </label>
+                              <label className="settings-field">
+                                <span>{s.aiRuleKeywordsLabel}</span>
+                                <input
+                                  type="text"
+                                  placeholder={s.aiRuleKeywordsPlaceholder}
+                                  value={activeRule.match_keywords.join(", ")}
+                                  onChange={(e) =>
+                                    patchActiveRule({
+                                      match_keywords: e.target.value
+                                        .split(",")
+                                        .map((k) => k.trim())
+                                        .filter((k) => k.length > 0),
+                                    })
+                                  }
+                                />
+                              </label>
+                            </div>
+
+                            <div className="settings-field">
+                              <span>{s.aiRuleTemplatesLabel}</span>
+                              <div className="project-rule-templates">
+                                {templates.map((tpl) => {
+                                  const checked = activeRule.template_ids.includes(
+                                    tpl.id,
+                                  );
+                                  return (
+                                    <label
+                                      key={tpl.id}
+                                      className={`project-rule-tpl-chip${
+                                        checked ? " is-selected" : ""
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          const nextIds = e.target.checked
+                                            ? [...activeRule.template_ids, tpl.id]
+                                            : activeRule.template_ids.filter(
+                                                (id) => id !== tpl.id,
+                                              );
+                                          patchActiveRule({
+                                            template_ids: nextIds,
+                                          });
+                                        }}
+                                      />
+                                      <span>{tpl.name}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="settings-field">
+                              <span>{s.aiRuleFolderLabel}</span>
+                              <div className="settings-row">
+                                <code className="export-folder-path">
+                                  {activeRule.export_folder ||
+                                    s.aiRuleFolderEmpty}
+                                </code>
+                                <button
+                                  type="button"
+                                  className="btn btn--ghost btn--compact"
+                                  onClick={() => {
+                                    void pickExportFolder().then((folder) => {
+                                      if (folder) {
+                                        patchActiveRule({
+                                          export_folder: folder,
+                                        });
+                                      }
+                                    });
+                                  }}
+                                >
+                                  <span>{s.aiExportChooseBtn}</span>
+                                </button>
+                                {activeRule.export_folder && (
+                                  <button
+                                    type="button"
+                                    className="btn btn--ghost btn--compact"
+                                    onClick={() =>
+                                      patchActiveRule({ export_folder: null })
+                                    }
+                                  >
+                                    <span>{s.aiExportClearBtn}</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <label className="settings-toggle">
+                              <span>
+                                <strong>{s.aiRuleAutoExportLabel}</strong>
+                                <small>{s.aiRuleAutoExportHint}</small>
+                              </span>
+                              <input
+                                type="checkbox"
+                                className="settings-switch"
+                                checked={activeRule.auto_export}
+                                onChange={(e) =>
+                                  patchActiveRule({
+                                    auto_export: e.target.checked,
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </section>
+
+                  <section className="settings-card">
+                    <h3>{s.aiExportHeading}</h3>
+                    <div className="settings-field">
+                      <span>{s.aiExportFolderLabel}</span>
+                      <div className="settings-row">
+                        <code className="export-folder-path">
+                          {draft.ai.export_folder || s.aiExportFolderEmpty}
+                        </code>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--compact"
+                          onClick={() => {
+                            void pickExportFolder().then((folder) => {
+                              if (folder) {
+                                updateAi({ export_folder: folder });
+                              }
+                            });
+                          }}
+                        >
+                          <span>{s.aiExportChooseBtn}</span>
+                        </button>
+                        {draft.ai.export_folder && (
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--compact"
+                            onClick={() =>
+                              updateAi({
+                                export_folder: null,
+                                auto_export_notes: false,
+                              })
+                            }
+                          >
+                            <span>{s.aiExportClearBtn}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.aiAutoExportLabel}</strong>
+                        <small>{s.aiAutoExportHint}</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        disabled={!draft.ai.export_folder}
+                        checked={Boolean(
+                          draft.ai.auto_export_notes &&
+                            draft.ai.export_folder,
+                        )}
+                        onChange={(e) =>
+                          updateAi({ auto_export_notes: e.target.checked })
+                        }
+                      />
+                    </label>
+                  </section>
+                </>
+              );
+            })()}
+
+            {category === "assistant" && (
+              <>
+                {aiConfigAppliedNote && (
+                  <p className="settings-ai-status is-ok">
+                    {aiConfigAppliedNote}
+                  </p>
+                )}
+
+                {aiConfigProposal && (
+                  <section className="settings-card ai-config-proposal">
+                    <div className="ai-config-proposal__head">
+                      <strong>{s.aiConfigPreviewTitle}</strong>
+                      <p className="ai-config-proposal__summary">
+                        {aiConfigProposal.summary}
+                      </p>
+                    </div>
+                    {aiConfigProposal.changes.length > 0 && (
+                      <ul className="ai-config-proposal__list">
+                        {aiConfigProposal.changes.map((c, idx) => (
+                          <li key={idx}>{c}</li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="ai-setup-footer">
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--compact"
+                        onClick={() => setAiConfigProposal(null)}
+                      >
+                        <span>{s.aiConfigDiscardBtn}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--primary btn--compact"
+                        onClick={applyAiConfigProposal}
+                      >
+                        <IconCheck />
+                        <span>{s.aiConfigApplyBtn}</span>
+                      </button>
+                    </div>
+                  </section>
+                )}
+
+                <section className="settings-card">
+                  <h3>{s.aiConfigTitle}</h3>
+                  <p className="settings-note">{s.aiConfigDesc}</p>
+
+                  {draft.ai.provider === "disabled" ? (
+                    <div className="ai-setup-footer">
+                      <span className="settings-note">
+                        {s.aiConfigDisabledHint}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--compact"
+                        onClick={() => setCategory("ai")}
+                      >
+                        <span>{s.aiConfigGoToAiBtn}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <textarea
+                        className="ai-config-assistant__input"
+                        rows={3}
+                        placeholder={s.aiConfigPlaceholder}
+                        value={aiConfigInput}
+                        disabled={aiConfigBusy}
+                        onChange={(e) => setAiConfigInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            void runAiConfigProposal();
+                          }
+                        }}
+                      />
+                      <div className="ai-setup-footer">
+                        <AiModelPicker
+                          ai={draft.ai}
+                          appleIntelligenceAvailable={
+                            view.engine.apple_intelligence_available
+                          }
+                          uiLanguage={draft.ui_language}
+                          onSelectAi={(nextAi) =>
+                            setDraft((prev) => ({ ...prev, ai: nextAi }))
+                          }
+                          onManageProviders={() => setCategory("ai")}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn--primary btn--compact"
+                          disabled={aiConfigBusy || aiConfigInput.trim() === ""}
+                          onClick={() => void runAiConfigProposal()}
+                        >
+                          <IconSparkles />
+                          <span>
+                            {aiConfigBusy ? s.aiConfigRunning : s.aiConfigRunBtn}
+                          </span>
+                        </button>
+                      </div>
+                      {aiConfigError && (
+                        <p className="settings-ai-status is-error">
+                          {aiConfigError}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </section>
+
+                <section className="settings-card">
+                  <h3>{s.aiAgentHeading}</h3>
+                  <p className="settings-note">{s.aiAgentDesc}</p>
+
+                  <div className="settings-row">
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--compact"
+                      onClick={() => void copyAgentPrompt()}
+                    >
+                      {agentPromptCopied ? <IconCheck /> : <IconCopy />}
+                      <span>
+                        {agentPromptCopied
+                          ? s.aiAgentCopied
+                          : s.aiAgentCopyBtn}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--compact"
+                      onClick={() => void copyMcpConfig()}
+                    >
+                      {mcpCopied ? <IconCheck /> : <IconCopy />}
+                      <span>{mcpCopied ? s.mcpCopied : s.mcpCopyBtn}</span>
+                    </button>
+                  </div>
+
+                  <div className="ai-agent-preview-links">
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={() => {
+                        setAgentPromptVisible((v) => !v);
+                        setMcpVisible(false);
+                      }}
+                    >
+                      {agentPromptVisible
+                        ? s.aiAgentHidePrompt
+                        : s.aiAgentShowPrompt}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={() => {
+                        setMcpVisible((v) => !v);
+                        setAgentPromptVisible(false);
+                      }}
+                    >
+                      {mcpVisible ? s.aiAgentHideMcp : s.aiAgentShowMcp}
+                    </button>
+                  </div>
+
+                  {agentPromptVisible && agentPrompt && (
+                    <pre className="mcp-snippet-box ai-external-prompt-preview">
+                      {agentPrompt}
+                    </pre>
+                  )}
+
+                  {mcpVisible && mcpSnippet && (
+                    <pre className="mcp-snippet-box">{mcpSnippet}</pre>
+                  )}
+                </section>
+              </>
+            )}
+
             {category === "screen" && (
               <>
                 <section className="settings-card">
@@ -1950,12 +3038,12 @@ export function SettingsModal({
                         <div className="settings-field">
                           <span>{s.screenResLabel}</span>
                           <div className="settings-row">
-                            {[1920, 2560].map((dim) => (
+                            {[1920, 2560, 3840].map((dim) => (
                               <button
                                 key={dim}
                                 type="button"
                                 className={`btn btn--compact ${
-                                  (draft.screen_capture?.max_dimension ?? 1920) === dim
+                                  (draft.screen_capture?.max_dimension ?? 2560) === dim
                                     ? "btn--primary"
                                     : "btn--ghost"
                                 }`}
@@ -1970,7 +3058,9 @@ export function SettingsModal({
                                   }))
                                 }
                               >
-                                <span>{dim === 1920 ? "1080p" : "1440p"}</span>
+                                <span>
+                                  {dim === 1920 ? "1080p" : dim === 2560 ? "1440p" : "4K"}
+                                </span>
                               </button>
                             ))}
                           </div>
@@ -2130,25 +3220,37 @@ export function SettingsModal({
               const shift = isMac ? "⇧" : "Shift";
               const screenOff = (draft.screen_capture?.mode ?? "off") === "off";
               const globalEnabled = draft.global_shortcut_enabled ?? true;
+              const shortcutsCfg: ShortcutsSettings = {
+                ...DEFAULT_SHORTCUTS_SETTINGS,
+                ...(draft.shortcuts ?? {}),
+              };
               const globalRows: Array<{
+                field: keyof ShortcutsSettings;
                 label: string;
                 keys: readonly string[];
                 requiresScreen?: boolean;
               }> = [
-                { label: s.shortcutActions.recordToggle, keys: [mod, shift, "0"] },
                 {
+                  field: "toggle_recording",
+                  label: s.shortcutActions.recordToggle,
+                  keys: formatShortcutKeys(shortcutsCfg.toggle_recording, isMac),
+                },
+                {
+                  field: "quick_screenshot",
                   label: s.shortcutActions.quickSnap,
-                  keys: [mod, shift, "9"],
+                  keys: formatShortcutKeys(shortcutsCfg.quick_screenshot, isMac),
                   requiresScreen: true,
                 },
                 {
+                  field: "quick_annotate",
                   label: s.shortcutActions.quickAnnotate,
-                  keys: [mod, shift, "8"],
+                  keys: formatShortcutKeys(shortcutsCfg.quick_annotate, isMac),
                   requiresScreen: true,
                 },
                 {
+                  field: "toggle_screen_pause",
                   label: s.shortcutActions.pauseScreen,
-                  keys: [mod, shift, "7"],
+                  keys: formatShortcutKeys(shortcutsCfg.toggle_screen_pause, isMac),
                   requiresScreen: true,
                 },
               ];
@@ -2172,7 +3274,22 @@ export function SettingsModal({
               return (
                 <>
                   <section className="settings-card">
-                    <h3>{s.shortcutsGlobalHeading}</h3>
+                    <div className="settings-card__head">
+                      <h3>{s.shortcutsGlobalHeading}</h3>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--compact"
+                        onClick={() => {
+                          setRecordingShortcutKey(null);
+                          setDraft((prev) => ({
+                            ...prev,
+                            shortcuts: { ...DEFAULT_SHORTCUTS_SETTINGS },
+                          }));
+                        }}
+                      >
+                        <span>{s.shortcutResetBtn}</span>
+                      </button>
+                    </div>
                     <label className="settings-toggle">
                       <span>
                         <strong>{s.globalShortcutLabel}</strong>
@@ -2193,23 +3310,46 @@ export function SettingsModal({
                     <ul
                       className={`shortcut-list${globalEnabled ? "" : " is-muted"}`}
                     >
-                      {globalRows.map((row) => (
-                        <li key={row.label} className="shortcut-row">
-                          <span className="shortcut-row__label">
-                            <span>{row.label}</span>
-                            {row.requiresScreen && screenOff && (
-                              <button
-                                type="button"
-                                className="shortcut-row__tag"
-                                onClick={() => setCategory("screen")}
-                              >
-                                {s.shortcutsScreenOffTag}
-                              </button>
-                            )}
-                          </span>
-                          <KeyCombo keys={row.keys} />
-                        </li>
-                      ))}
+                      {globalRows.map((row) => {
+                        const isRecordingThis = recordingShortcutKey === row.field;
+                        return (
+                          <li key={row.field} className="shortcut-row">
+                            <span className="shortcut-row__label">
+                              <span>{row.label}</span>
+                              {row.requiresScreen && screenOff && (
+                                <button
+                                  type="button"
+                                  className="shortcut-row__tag"
+                                  onClick={() => setCategory("screen")}
+                                >
+                                  {s.shortcutsScreenOffTag}
+                                </button>
+                              )}
+                            </span>
+                            <button
+                              type="button"
+                              className={`shortcut-capture-btn${isRecordingThis ? " is-recording" : ""}`}
+                              disabled={!globalEnabled}
+                              aria-pressed={isRecordingThis}
+                              aria-label={`${row.label}: ${row.keys.join(" + ")}`}
+                              title={s.shortcutRecordPrompt}
+                              onClick={() =>
+                                setRecordingShortcutKey(
+                                  isRecordingThis ? null : row.field,
+                                )
+                              }
+                            >
+                              {isRecordingThis ? (
+                                <span className="shortcut-capture-btn__prompt">
+                                  {s.shortcutRecordPrompt}
+                                </span>
+                              ) : (
+                                <KeyCombo keys={row.keys} />
+                              )}
+                            </button>
+                          </li>
+                        );
+                      })}
                     </ul>
                   </section>
 
@@ -2284,6 +3424,73 @@ export function SettingsModal({
                         <span>English</span>
                       </button>
                     </div>
+                  </div>
+                  <div className="settings-toggle-list">
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.showGraphLabel}</strong>
+                        <small>{s.showGraphHint}</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        checked={draft.show_graph ?? true}
+                        onChange={(e) =>
+                          setDraft({ ...draft, show_graph: e.target.checked })
+                        }
+                      />
+                    </label>
+
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.audioFeedbackLabel}</strong>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        checked={draft.audio_feedback_enabled ?? true}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            audio_feedback_enabled: e.target.checked,
+                          })
+                        }
+                      />
+                    </label>
+
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.autostartLabel}</strong>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        checked={draft.autostart_enabled ?? false}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            autostart_enabled: e.target.checked,
+                          })
+                        }
+                      />
+                    </label>
+
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.startHiddenLabel}</strong>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        checked={draft.start_hidden ?? false}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            start_hidden: e.target.checked,
+                          })
+                        }
+                      />
+                    </label>
                   </div>
                 </section>
 
@@ -2367,6 +3574,23 @@ export function SettingsModal({
                           setDraft((prev) => ({
                             ...prev,
                             auto_install_updates: e.target.checked,
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="settings-toggle">
+                      <span>
+                        <strong>{s.whatsNewToggleLabel}</strong>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="settings-switch"
+                        checked={draft.show_whats_new_on_update ?? true}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            show_whats_new_on_update: e.target.checked,
                           }))
                         }
                       />
@@ -2467,6 +3691,63 @@ export function SettingsModal({
                       <span>{s.cleanupSystemBtn}</span>
                     </button>
                   </div>
+                  <div className="settings-field">
+                    <span>{s.retentionLabel}</span>
+                    <SelectMenu
+                      ariaLabel={s.retentionLabel}
+                      value={draft.retention_days ? String(draft.retention_days) : ""}
+                      options={[
+                        { value: "", label: s.retentionNever },
+                        { value: "30", label: s.retentionDays(30) },
+                        { value: "90", label: s.retentionDays(90) },
+                        { value: "180", label: s.retentionDays(180) },
+                      ]}
+                      onChange={(val) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          retention_days: val ? Number(val) : null,
+                        }))
+                      }
+                    />
+                  </div>
+                </section>
+
+                <section className="settings-card">
+                  <h3>{s.hookHeading}</h3>
+                  <label className="settings-toggle">
+                    <span>
+                      <strong>{s.hookEnabledLabel}</strong>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="settings-switch"
+                      checked={draft.post_transcription_hook_enabled ?? false}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          post_transcription_hook_enabled: e.target.checked,
+                        }))
+                      }
+                    />
+                  </label>
+                  {draft.post_transcription_hook_enabled && (
+                    <label className="settings-field">
+                      <span>{s.hookPathLabel}</span>
+                      <input
+                        type="text"
+                        placeholder={s.hookPathPlaceholder}
+                        value={draft.post_transcription_hook_path ?? ""}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            post_transcription_hook_path: e.target.value.trim()
+                              ? e.target.value
+                              : null,
+                          }))
+                        }
+                      />
+                    </label>
+                  )}
                 </section>
 
                 <section className="settings-card">
