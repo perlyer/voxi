@@ -307,7 +307,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
         self.running.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
-            let threads: Vec<_> = self.threads.drain(..).collect();
+            let threads = std::mem::take(&mut self.threads);
             platform::join_threads_bounded(threads);
         }
         self.started = false;
@@ -331,7 +331,7 @@ impl Drop for LinuxCaptureAdapter {
         self.running.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
-            let threads: Vec<_> = self.threads.drain(..).collect();
+            let threads = std::mem::take(&mut self.threads);
             platform::join_threads_bounded(threads);
         }
     }
