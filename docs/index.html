@@ -148,8 +148,9 @@
     .tour-tab:hover { background: var(--bg-elevated); color: var(--text-primary); }
     .tour-tab[aria-selected="true"] { background: var(--accent-soft); border-color: var(--border-accent); color: #ffedd5; }
     .tour-panel { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 18px; box-shadow: var(--shadow-card); max-width: 980px; margin: 0 auto; }
-    .tour-media { border-radius: 12px; overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-canvas); line-height: 0; }
-    .tour-media img { width: 100%; height: auto; display: block; }
+    .tour-media { display: grid; align-items: center; border-radius: 12px; overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-canvas); line-height: 0; }
+    .tour-slide { grid-area: 1 / 1; width: 100%; height: auto; display: block; opacity: 0; pointer-events: none; transition: opacity 150ms ease; }
+    .tour-slide.is-active { opacity: 1; pointer-events: auto; }
     .tour-caption { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px 24px; padding: 16px 6px 4px; }
     .tour-caption h3 { margin: 0; font-size: 17px; letter-spacing: -0.015em; }
     .tour-caption p { margin: 0; font-size: 14px; color: var(--text-secondary); max-width: 650px; }
@@ -297,7 +298,7 @@
         </div>
 
         <div class="hero-shot">
-          <img src="./assets/hero.png" width="1024" height="720" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
+          <img src="./assets/hero.webp" width="1024" height="720" fetchpriority="high" decoding="async" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
         </div>
       </div>
     </section>
@@ -320,7 +321,11 @@
 
         <div class="tour-panel" id="tour-panel" role="tabpanel" aria-labelledby="tab-hero">
           <div class="tour-media">
-            <img id="tour-img" src="./assets/hero.png" width="1024" height="720" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
+            <img class="tour-slide is-active" data-slide="hero" src="./assets/hero.webp" width="1024" height="720" decoding="async" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
+            <img class="tour-slide" data-slide="recording" src="./assets/recording.webp" width="1024" height="720" decoding="async" alt="Voxi dual-track live recording view with quick screenshot and annotation controls" />
+            <img class="tour-slide" data-slide="visuals" src="./assets/visuals.webp" width="1024" height="720" decoding="async" alt="Voxi Screen tab showing annotated screenshots aligned to transcript timestamps and filmstrip" />
+            <img class="tour-slide" data-slide="settings" src="./assets/settings.webp" width="1024" height="720" decoding="async" alt="Voxi Universal GGUF Speech Engine settings with 15 curated models and RAM auto-unload" />
+            <img class="tour-slide" data-slide="graph" src="./assets/graph.webp" width="1024" height="720" decoding="async" alt="Interactive Knowledge Graph connecting calls, projects, people, and topics" />
           </div>
           <div class="tour-caption">
             <h3 id="tour-cap-title">Transcript &amp; Playback</h3>
@@ -739,9 +744,9 @@
         var s = slides[id];
         if (!s) return;
         currentSlide = id;
-        var img = document.getElementById("tour-img");
-        img.src = s.src;
-        img.alt = currentLang === "ru" ? s.altRu : s.altEn;
+        document.querySelectorAll(".tour-slide").forEach(function (el) {
+          el.classList.toggle("is-active", el.getAttribute("data-slide") === id);
+        });
         document.getElementById("tour-cap-title").textContent = currentLang === "ru" ? s.titleRu : s.titleEn;
         document.getElementById("tour-cap-desc").textContent = currentLang === "ru" ? s.descRu : s.descEn;
         document.getElementById("tour-panel").setAttribute("aria-labelledby", "tab-" + id);
@@ -763,6 +768,10 @@
           var k = el.getAttribute("data-i18n-html");
           if (dict[k]) el.innerHTML = dict[k];
         });
+        document.querySelectorAll(".tour-slide").forEach(function (el) {
+          var s = slides[el.getAttribute("data-slide")];
+          if (s) el.alt = lang === "ru" ? s.altRu : s.altEn;
+        });
         var sb = document.getElementById("smart-dl-btn");
         if (sb) { sb.href = osDl.href; sb.textContent = dict[osDl.key] || dict.dl_default; }
         document.querySelectorAll(".lang-btn").forEach(function (btn) {
@@ -771,6 +780,12 @@
         applySlide(currentSlide);
         try { localStorage.setItem("voxi-site-lang", lang); } catch (e) {}
       }
+
+      window.addEventListener("load", function () {
+        document.querySelectorAll(".tour-slide").forEach(function (el) {
+          if (el.decode) el.decode().catch(function () {});
+        });
+      });
 
       document.querySelectorAll(".tour-tab").forEach(function (btn) {
         btn.addEventListener("click", function () { applySlide(btn.getAttribute("data-slide")); });
