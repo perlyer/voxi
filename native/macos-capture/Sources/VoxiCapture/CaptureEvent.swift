@@ -140,13 +140,20 @@ public enum PcmConverter {
         guard frames > 0 else { return [] }
         let outputFrames = Int((Double(frames) * outputRate / inputRate).rounded())
         guard outputFrames > 0 else { return [] }
+        let ratio = inputRate / outputRate
         var out = [Float]()
         out.reserveCapacity(outputFrames * channels)
         for outputFrame in 0..<outputFrames {
-            let inputFrame = min(frames - 1, Int(Double(outputFrame) * inputRate / outputRate))
-            let base = inputFrame * channels
+            let srcPos = Double(outputFrame) * ratio
+            let idx0 = min(frames - 1, Int(srcPos.rounded(.down)))
+            let idx1 = min(frames - 1, idx0 + 1)
+            let frac = Float(srcPos - Double(idx0))
+            let base0 = idx0 * channels
+            let base1 = idx1 * channels
             for ch in 0..<channels {
-                out.append(input[base + ch])
+                let s0 = input[base0 + ch]
+                let s1 = input[base1 + ch]
+                out.append(s0 + (s1 - s0) * frac)
             }
         }
         return out

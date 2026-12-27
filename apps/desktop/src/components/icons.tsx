@@ -514,48 +514,6 @@ export function IconPause() {
   );
 }
 
-export function IconVolumeOn() {
-  return (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <path
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinejoin="round"
-        d="M2.6 6.2 H5 L8.4 3.4 V12.6 L5 9.8 H2.6 Z"
-      />
-      <path
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.35"
-        strokeLinecap="round"
-        d="M10.6 5.6 C11.6 6.7 11.6 9.3 10.6 10.4 M12.4 4.1 C14 6 14 10 12.4 11.9"
-      />
-    </svg>
-  );
-}
-
-export function IconVolumeOff() {
-  return (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <path
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinejoin="round"
-        d="M2.6 6.2 H5 L8.4 3.4 V12.6 L5 9.8 H2.6 Z"
-      />
-      <path
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-        d="M10.8 6 L13.8 10 M13.8 6 L10.8 10"
-      />
-    </svg>
-  );
-}
-
 export function IconSend() {
   return (
     <svg viewBox="0 0 16 16" aria-hidden="true">

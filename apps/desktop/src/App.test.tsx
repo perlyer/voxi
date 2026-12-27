@@ -12,7 +12,6 @@ const mocks = vi.hoisted(() => ({
   exportAiNotes: vi.fn(),
   proposeAiConfig: vi.fn(),
   getAiConfigPrompt: vi.fn(),
-  previewAiConfigPatch: vi.fn(),
   getMcpConfigSnippet: vi.fn(),
   pickExportFolder: vi.fn(),
   pickTemplateMarkdown: vi.fn(),
@@ -29,7 +28,6 @@ const mocks = vi.hoisted(() => ({
   getKnowledgeGraph: vi.fn(),
   askVoxi: vi.fn(),
   exportObsidian: vi.fn(),
-  openDirectory: vi.fn(),
   selectRecording: vi.fn(),
   renameRecording: vi.fn(),
   deleteRecording: vi.fn(),
@@ -121,7 +119,7 @@ function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
       },
       global_shortcut_enabled: true,
       show_graph: true,
-      last_seen_version: "0.5.0",
+      last_seen_version: "0.5.1",
       show_whats_new_on_update: true,
     },
     recording: null,
@@ -176,12 +174,6 @@ describe("App", () => {
       next_settings: makeView().settings,
     });
     mocks.getAiConfigPrompt.mockResolvedValue("You are Voxi's configuration assistant.");
-    mocks.previewAiConfigPatch.mockResolvedValue({
-      summary: "Обновлены настройки из JSON",
-      changes: ["Граф знаний: скрыт"],
-      actions: [],
-      next_settings: makeView().settings,
-    });
     mocks.getMcpConfigSnippet.mockResolvedValue(
       JSON.stringify({
         mcpServers: {
@@ -1979,7 +1971,7 @@ describe("App", () => {
         },
       }),
     );
-    mocks.analyzeRecording.mockRejectedValue(
+    mocks.runAiTemplates.mockRejectedValue(
       new Error("AI_EMPTY_REASONING_LIMIT"),
     );
 
@@ -2452,7 +2444,7 @@ describe("App", () => {
         },
       }),
     );
-    mocks.analyzeRecording.mockRejectedValue(new Error("AI_NO_JSON_OBJECT"));
+    mocks.runAiTemplates.mockRejectedValue(new Error("AI_NO_JSON_OBJECT"));
 
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Разобрать с ИИ" }));
@@ -3230,7 +3222,7 @@ describe("App", () => {
       ],
       settings: {
         ...makeView().settings,
-        last_seen_version: "0.4.1",
+        last_seen_version: "0.5.0",
         show_whats_new_on_update: true,
       },
     });
@@ -3238,14 +3230,14 @@ describe("App", () => {
     mocks.updateSettings.mockResolvedValue(base);
 
     render(<App />);
-    const modal = await screen.findByRole("dialog", { name: /Что нового в Voxi v0\.5\.0/ });
+    const modal = await screen.findByRole("dialog", { name: /Что нового в Voxi v0\.5\.1/ });
     expect(modal).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Понятно" }));
     await waitFor(() => {
       expect(mocks.updateSettings).toHaveBeenCalledWith(
         expect.objectContaining({
-          last_seen_version: "0.5.0",
+          last_seen_version: "0.5.1",
         }),
       );
     });

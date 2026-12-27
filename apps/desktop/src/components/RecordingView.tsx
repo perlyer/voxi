@@ -3,9 +3,12 @@ import { useEffect, useRef, useState } from "react";
 import { renderAsciiLevelBadge } from "../asciiFx";
 import { getStrings } from "../i18n";
 import {
+  DEFAULT_SHORTCUTS_SETTINGS,
   formatMmSs,
+  formatShortcutKeys,
   type AsrEngine,
   type RecordingStatusView,
+  type ShortcutsSettings,
   type TranscriptionMode,
 } from "../model";
 import { IconCamera, IconStop } from "./icons";
@@ -22,6 +25,7 @@ export interface RecordingViewProps {
   pending: boolean;
   uiLanguage?: string;
   platform?: string;
+  shortcuts?: ShortcutsSettings;
   onStop: () => void;
   onCaptureScreenshot?: () => void;
   onQuickAnnotate?: () => void;
@@ -88,6 +92,7 @@ export function RecordingView({
   pending,
   uiLanguage,
   platform,
+  shortcuts,
   onStop,
   onCaptureScreenshot,
   onQuickAnnotate,
@@ -109,11 +114,8 @@ export function RecordingView({
 
   useEffect(() => {
     setMicrophoneWave((prev) => [...prev.slice(1), recording.microphone_level]);
-  }, [recording.microphone_level, recording.elapsed_ms]);
-
-  useEffect(() => {
     setSystemWave((prev) => [...prev.slice(1), recording.system_level]);
-  }, [recording.system_level, recording.elapsed_ms]);
+  }, [recording.microphone_level, recording.system_level, recording.elapsed_ms]);
 
   useEffect(() => {
     const prev = lastSampleRef.current;
@@ -159,11 +161,16 @@ export function RecordingView({
     recording.system_level,
   ]);
 
+  const lastTurnText =
+    recording.live_turns.length > 0
+      ? recording.live_turns[recording.live_turns.length - 1].text
+      : "";
+
   useEffect(() => {
     const el = liveFeedRef.current;
     if (!el || userScrolledUpRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [recording.live_turns.length]);
+  }, [recording.live_turns.length, lastTurnText]);
 
   const activeWarning =
     silenceAlert !== null && silenceAlert !== dismissedAlert
@@ -311,41 +318,52 @@ export function RecordingView({
             </span>
           </div>
           <div className="recording-screen-bar__actions">
-            {onCaptureScreenshot && (
-              <button
-                type="button"
-                className="btn btn--ghost btn--compact"
-                onClick={onCaptureScreenshot}
-                title="⌘⇧9 / Ctrl+Shift+9"
-              >
-                <IconCamera />
-                <span>{s.snapBtn}</span>
-              </button>
-            )}
-            {onQuickAnnotate && (
-              <button
-                type="button"
-                className="btn btn--ghost btn--compact"
-                onClick={onQuickAnnotate}
-                title="⌘⇧8 / Ctrl+Shift+8"
-              >
-                <span>{s.annotateBtn}</span>
-              </button>
-            )}
-            {onToggleScreenPause && (
-              <button
-                type="button"
-                className="btn btn--ghost btn--compact"
-                onClick={onToggleScreenPause}
-                title="⌘⇧7 / Ctrl+Shift+7"
-              >
-                <span>
-                  {recording.screen_capture.paused
-                    ? s.resumeScreenBtn
-                    : s.pauseScreenBtn}
-                </span>
-              </button>
-            )}
+            {(() => {
+              const isMac = platform === "macos";
+              const sc = shortcuts ?? DEFAULT_SHORTCUTS_SETTINGS;
+              const snapHint = formatShortcutKeys(sc.quick_screenshot, isMac).join("+");
+              const annHint = formatShortcutKeys(sc.quick_annotate, isMac).join("+");
+              const pauseHint = formatShortcutKeys(sc.toggle_screen_pause, isMac).join("+");
+              return (
+                <>
+                  {onCaptureScreenshot && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--compact"
+                      onClick={onCaptureScreenshot}
+                      title={snapHint}
+                    >
+                      <IconCamera />
+                      <span>{s.snapBtn}</span>
+                    </button>
+                  )}
+                  {onQuickAnnotate && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--compact"
+                      onClick={onQuickAnnotate}
+                      title={annHint}
+                    >
+                      <span>{s.annotateBtn}</span>
+                    </button>
+                  )}
+                  {onToggleScreenPause && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--compact"
+                      onClick={onToggleScreenPause}
+                      title={pauseHint}
+                    >
+                      <span>
+                        {recording.screen_capture.paused
+                          ? s.resumeScreenBtn
+                          : s.pauseScreenBtn}
+                      </span>
+                    </button>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

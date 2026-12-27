@@ -35,6 +35,7 @@ export interface AudioPlayerProps {
   screenshots?: readonly ScreenshotEntry[];
   seekRequest: SeekRequest | null;
   uiLanguage?: string;
+  keyboardEnabled?: boolean;
   onTimeChange?: (ms: number, playing: boolean) => void;
   onSelectScreenshot?: (screenshot: ScreenshotEntry) => void;
 }
@@ -270,6 +271,7 @@ export function AudioPlayer({
   screenshots = [],
   seekRequest,
   uiLanguage,
+  keyboardEnabled = true,
   onTimeChange,
   onSelectScreenshot,
 }: AudioPlayerProps) {
@@ -278,6 +280,8 @@ export function AudioPlayer({
   const micRef = useRef<HTMLAudioElement>(null);
   const sysRef = useRef<HTMLAudioElement>(null);
   const waveRef = useRef<HTMLDivElement>(null);
+  const headRef = useRef<HTMLSpanElement>(null);
+  const lastRafCommitRef = useRef(0);
   const draggingRef = useRef(false);
   const wantPlayingRef = useRef(false);
   const playTokenRef = useRef(0);
@@ -293,23 +297,21 @@ export function AudioPlayer({
     playing: false,
     at: 0,
   });
-  const initialResumeMs = useRef<number | null>(null);
-  if (initialResumeMs.current === null) {
-    initialResumeMs.current =
-      seekRequest?.ms ?? readSavedPositionMs(conversationId, durationMs);
-  }
+  const [initialResumeMs] = useState<number>(
+    () => seekRequest?.ms ?? readSavedPositionMs(conversationId, durationMs),
+  );
   const lastSavedPosAtRef = useRef(0);
-  const currentMsRef = useRef(initialResumeMs.current);
+  const currentMsRef = useRef(initialResumeMs);
   const pendingMediaSeekRef = useRef<{ sec: number; autoplay: boolean } | null>(
     seekRequest
       ? { sec: Math.max(0, seekRequest.ms / 1000), autoplay: seekRequest.autoplay }
-      : initialResumeMs.current > 0
-        ? { sec: initialResumeMs.current / 1000, autoplay: false }
+      : initialResumeMs > 0
+        ? { sec: initialResumeMs / 1000, autoplay: false }
         : null,
   );
 
   const [playing, setPlaying] = useState(false);
-  const [currentMs, setCurrentMs] = useState(() => initialResumeMs.current ?? 0);
+  const [currentMs, setCurrentMs] = useState(() => initialResumeMs);
   currentMsRef.current = currentMs;
   const [mediaDurationMs, setMediaDurationMs] = useState(durationMs);
   const [micMuted, setMicMuted] = useState(false);
@@ -593,7 +595,7 @@ export function AudioPlayer({
   shortcutRef.current = { playing, currentMs, playAll, pauseAll, seekTo };
 
   useEffect(() => {
-    if (!micSrc && !sysSrc) return;
+    if (!keyboardEnabled || (!micSrc && !sysSrc)) return;
     const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
@@ -637,7 +639,7 @@ export function AudioPlayer({
     };
     window.addEventListener("keydown", onWindowKeyDown);
     return () => window.removeEventListener("keydown", onWindowKeyDown);
-  }, [micSrc, sysSrc]);
+  }, [keyboardEnabled, micSrc, sysSrc]);
 
   const safeSliderMax = Math.max(1000, effectiveDurationMs);
   const progressRatio =
@@ -649,27 +651,52 @@ export function AudioPlayer({
     WAVE_BAR_COUNT - 1,
     Math.floor(progressRatio * WAVE_BAR_COUNT),
   );
-  const masterTrack = audioTracks.microphone && !micError ? "mic" : "sys";
+  const micLiveForMaster =
+    audioTracks.microphone &&
+    !micError &&
+    !(micRef.current?.ended && sysRef.current && !sysRef.current.ended && !sysError);
+  const masterTrack = micLiveForMaster ? "mic" : "sys";
 
   useEffect(() => {
     if (!playing || typeof requestAnimationFrame !== "function") return;
     let rafId = 0;
-    const tick = () => {
-      const master = masterTrack === "mic" ? micRef.current : sysRef.current;
+    const tick = (now: number) => {
+      const mic = micRef.current;
+      const sys = sysRef.current;
+      const activeMaster =
+        audioTracks.microphone && !micError && mic && !mic.ended
+          ? mic
+          : audioTracks.system && !sysError && sys && !sys.ended
+            ? sys
+            : masterTrack === "mic"
+              ? mic
+              : sys;
       if (
         !draggingRef.current &&
-        master &&
-        !master.paused &&
-        (pendingMediaSeekRef.current === null || master.readyState >= 1)
+        activeMaster &&
+        !activeMaster.paused &&
+        (pendingMediaSeekRef.current === null || activeMaster.readyState >= 1)
       ) {
-        const nextMs = Math.round((master.currentTime || 0) * 1000);
-        setCurrentMs((prev) => (prev === nextMs ? prev : nextMs));
+        const nextMs = Math.round((activeMaster.currentTime || 0) * 1000);
+        const dur = effectiveDurationRef.current;
+        if (headRef.current && dur > 0) {
+          const pct = Math.max(0, Math.min(100, (nextMs / dur) * 100));
+          headRef.current.style.left = `${pct.toFixed(3)}%`;
+        }
+        if (waveRef.current && dur > 0) {
+          const pct = Math.max(0, Math.min(100, (nextMs / dur) * 100));
+          waveRef.current.style.setProperty("--playhead-pct", `${pct.toFixed(3)}%`);
+        }
+        if (now - lastRafCommitRef.current >= 150) {
+          lastRafCommitRef.current = now;
+          setCurrentMs((prev) => (prev === nextMs ? prev : nextMs));
+        }
       }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [playing, masterTrack]);
+  }, [playing, masterTrack, audioTracks.microphone, audioTracks.system, micError, sysError]);
 
   const waveBars = useMemo(
     () => buildWaveformBars(turns, effectiveDurationMs, conversationId, isDemo),
@@ -677,6 +704,7 @@ export function AudioPlayer({
   );
 
   const handleTimeUpdate = (source: "mic" | "sys") => {
+    if (draggingRef.current) return;
     if (source !== masterTrack) return;
     const master = source === "mic" ? micRef.current : sysRef.current;
     const secondary = source === "mic" ? sysRef.current : micRef.current;
@@ -1025,133 +1053,139 @@ export function AudioPlayer({
         </div>
       </div>
 
-      <div
-        ref={waveRef}
-        className="audio-wave"
-        role="slider"
-        tabIndex={0}
-        aria-label={s.playerLabel}
-        aria-valuemin={0}
-        aria-valuemax={safeSliderMax}
-        aria-valuenow={Math.round(currentMs)}
-        aria-valuetext={formatMmSs(currentMs)}
-        onPointerDown={handleWavePointerDown}
-        onPointerMove={handleWavePointerMove}
-        onPointerUp={handleWavePointerUp}
-        onPointerCancel={handleWavePointerUp}
-        onPointerLeave={() => {
-          if (!draggingRef.current) setHoverRatio(null);
-        }}
-        onKeyDown={handleWaveKeyDown}
-      >
-        <div className="audio-wave__bars" aria-hidden="true">
-          {waveBars.map((bar, i) => {
-            const played =
-              i < playheadIdx ||
-              (i === playheadIdx && progressRatio > 0);
-            const muted =
-              (bar.speaker === "you" && (!audioTracks.microphone || micMuted)) ||
-              (bar.speaker === "other" && (!audioTracks.system || sysMuted));
-            const nearHead = playing && Math.abs(i - playheadIdx) <= 2;
-            const inHoverRange =
-              hoverBarIdx !== null &&
-              ((hoverBarIdx >= playheadIdx && i > playheadIdx && i <= hoverBarIdx) ||
-                (hoverBarIdx < playheadIdx && i >= hoverBarIdx && i < playheadIdx));
+      <div className="audio-wave-wrap">
+        <div
+          ref={waveRef}
+          className="audio-wave"
+          role="slider"
+          tabIndex={0}
+          aria-label={s.playerLabel}
+          aria-valuemin={0}
+          aria-valuemax={safeSliderMax}
+          aria-valuenow={Math.round(currentMs)}
+          aria-valuetext={formatMmSs(currentMs)}
+          style={{ "--playhead-pct": `${progressPct.toFixed(3)}%` } as React.CSSProperties}
+          onPointerDown={handleWavePointerDown}
+          onPointerMove={handleWavePointerMove}
+          onPointerUp={handleWavePointerUp}
+          onPointerCancel={handleWavePointerUp}
+          onPointerLeave={() => {
+            if (!draggingRef.current) setHoverRatio(null);
+          }}
+          onKeyDown={handleWaveKeyDown}
+        >
+          <div className="audio-wave__bars" aria-hidden="true">
+            {waveBars.map((bar, i) => {
+              const played =
+                i < playheadIdx ||
+                (i === playheadIdx && progressRatio > 0);
+              const muted =
+                (bar.speaker === "you" && (!audioTracks.microphone || micMuted)) ||
+                (bar.speaker === "other" && (!audioTracks.system || sysMuted));
+              const nearHead = playing && Math.abs(i - playheadIdx) <= 2;
+              const inHoverRange =
+                hoverBarIdx !== null &&
+                ((hoverBarIdx >= playheadIdx && i > playheadIdx && i <= hoverBarIdx) ||
+                  (hoverBarIdx < playheadIdx && i >= hoverBarIdx && i < playheadIdx));
 
-            return (
+              return (
+                <span
+                  key={i}
+                  className={[
+                    "audio-wave__bar",
+                    `is-${bar.speaker}`,
+                    played ? "is-played" : "",
+                    muted ? "is-muted" : "",
+                    nearHead ? "is-near-head" : "",
+                    inHoverRange ? "is-hover-range" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  style={{
+                    height: `${bar.height}%`,
+                    animationDelay: nearHead ? `${(i % 4) * 90}ms` : undefined,
+                  }}
+                />
+              );
+            })}
+          </div>
+
+          <span
+            ref={headRef}
+            className="audio-wave__head"
+            style={{ left: `${progressPct.toFixed(3)}%` }}
+            aria-hidden="true"
+          />
+
+          {hoverPct !== null && (
+            <>
               <span
-                key={i}
-                className={[
-                  "audio-wave__bar",
-                  `is-${bar.speaker}`,
-                  played ? "is-played" : "",
-                  muted ? "is-muted" : "",
-                  nearHead ? "is-near-head" : "",
-                  inHoverRange ? "is-hover-range" : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
-                style={{
-                  height: `${bar.height}%`,
-                  animationDelay: nearHead ? `${(i % 4) * 90}ms` : undefined,
-                }}
+                className="audio-wave__hover"
+                style={{ left: `${hoverPct.toFixed(3)}%` }}
+                aria-hidden="true"
               />
-            );
-          })}
+              <span
+                className="audio-wave__tooltip"
+                style={{
+                  left: `clamp(26px, ${hoverPct.toFixed(2)}%, calc(100% - 26px))`,
+                }}
+                aria-hidden="true"
+              >
+                {hoverSpeaker !== "neutral" && (
+                  <span className={`audio-wave__tooltip-dot is-${hoverSpeaker}`} />
+                )}
+                <span>{formatMmSs(hoverMs)}</span>
+              </span>
+            </>
+          )}
         </div>
 
-        <span
-          className="audio-wave__head"
-          style={{ left: `${progressPct.toFixed(3)}%` }}
-          aria-hidden="true"
-        />
-
-        {screenshots
-          .filter((shot) => shot.status === "promoted" || shot.pinned)
-          .map((shot) => {
-            const pct =
-              effectiveDurationMs > 0
-                ? Math.min(99, Math.max(1, (shot.timestamp_ms / effectiveDurationMs) * 100))
-                : 50;
-            const thumbUrl = screenshotImageUrl(
-              audioBaseUrl,
-              conversationId,
-              shot.relative_path,
-            );
-            const isManualOrMarked =
-              shot.trigger === "manual" ||
-              shot.pinned ||
-              shot.annotations.items.length > 0;
-            return (
-              <button
-                key={shot.id}
-                type="button"
-                className={`audio-wave__shot-tick${isManualOrMarked ? " is-manual" : ""}`}
-                style={{ left: `${pct.toFixed(3)}%` }}
-                title={`${formatMmSs(shot.timestamp_ms)}${shot.window_title ? ` · ${shot.window_title}` : ""}`}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                }}
-                onMouseEnter={() => setHoveredShotId(shot.id)}
-                onMouseLeave={() =>
-                  setHoveredShotId((cur) => (cur === shot.id ? null : cur))
-                }
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectScreenshot?.(shot);
-                }}
-              >
-                {hoveredShotId === shot.id && thumbUrl && (
-                  <span className="audio-wave__shot-preview" aria-hidden="true">
-                    <img src={thumbUrl} alt="" />
-                    <span>{formatMmSs(shot.timestamp_ms)}</span>
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-        {hoverPct !== null && (
-          <>
-            <span
-              className="audio-wave__hover"
-              style={{ left: `${hoverPct.toFixed(3)}%` }}
-              aria-hidden="true"
-            />
-            <span
-              className="audio-wave__tooltip"
-              style={{
-                left: `clamp(26px, ${hoverPct.toFixed(2)}%, calc(100% - 26px))`,
-              }}
-              aria-hidden="true"
-            >
-              {hoverSpeaker !== "neutral" && (
-                <span className={`audio-wave__tooltip-dot is-${hoverSpeaker}`} />
-              )}
-              <span>{formatMmSs(hoverMs)}</span>
-            </span>
-          </>
-        )}
+        <div className="audio-wave__shots-layer">
+          {screenshots
+            .filter((shot) => shot.status === "promoted" || shot.pinned)
+            .map((shot) => {
+              const pct =
+                effectiveDurationMs > 0
+                  ? Math.min(99, Math.max(1, (shot.timestamp_ms / effectiveDurationMs) * 100))
+                  : 50;
+              const thumbUrl = screenshotImageUrl(
+                audioBaseUrl,
+                conversationId,
+                shot.relative_path,
+              );
+              const isManualOrMarked =
+                shot.trigger === "manual" ||
+                shot.pinned ||
+                shot.annotations.items.length > 0;
+              return (
+                <button
+                  key={shot.id}
+                  type="button"
+                  className={`audio-wave__shot-tick${isManualOrMarked ? " is-manual" : ""}`}
+                  style={{ left: `${pct.toFixed(3)}%` }}
+                  title={`${formatMmSs(shot.timestamp_ms)}${shot.window_title ? ` · ${shot.window_title}` : ""}`}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onMouseEnter={() => setHoveredShotId(shot.id)}
+                  onMouseLeave={() =>
+                    setHoveredShotId((cur) => (cur === shot.id ? null : cur))
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectScreenshot?.(shot);
+                  }}
+                >
+                  {hoveredShotId === shot.id && thumbUrl && (
+                    <span className="audio-wave__shot-preview" aria-hidden="true">
+                      <img src={thumbUrl} alt="" />
+                      <span>{formatMmSs(shot.timestamp_ms)}</span>
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+        </div>
       </div>
 
       {(micError || sysError) && (

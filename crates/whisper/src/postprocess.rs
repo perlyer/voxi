@@ -171,8 +171,8 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
 }
 
 const STANDALONE_FILLERS: &[&str] = &[
-    "um", "uh", "uhm", "uhh", "erm", "hmm", "hm", "mhm", "mm", "mmm", "эм", "эмм", "ээ", "эээ",
-    "э-э", "мм", "ммм", "ааа", "а-а", "угу",
+    "um", "uh", "uhm", "uhh", "erm", "hmm", "hm", "mhm", "mmm", "эм", "эмм", "ээ", "эээ", "э-э",
+    "мм", "ммм", "ааа", "а-а",
 ];
 
 const PARENTHETICAL_FILLERS: &[&str] = &[
@@ -193,36 +193,32 @@ pub fn remove_filler_words(text: &str) -> String {
 
     // 1. Remove comma-wrapped parenthetical fillers (e.g., ", типа," -> ",").
     for phrase in PARENTHETICAL_FILLERS {
-        let lower = working.to_lowercase();
         let needle_comma = format!(", {phrase},");
-        if lower.contains(&needle_comma) {
-            let mut next = String::with_capacity(working.len());
-            let mut cursor = 0usize;
-            while cursor < working.len() {
-                let rem_lower = &working[cursor..].to_lowercase();
-                if let Some(pos) = rem_lower.find(&needle_comma) {
-                    // Map char offset safely to byte offset in original string
-                    let prefix_chars = rem_lower[..pos].chars().count();
-                    let match_chars = needle_comma.chars().count();
-                    let orig_slice = &working[cursor..];
-                    let start_byte = orig_slice
-                        .char_indices()
-                        .nth(prefix_chars)
-                        .map(|(b, _)| b)
-                        .unwrap_or(orig_slice.len());
-                    let end_byte = orig_slice
-                        .char_indices()
-                        .nth(prefix_chars + match_chars)
-                        .map(|(b, _)| b)
-                        .unwrap_or(orig_slice.len());
-                    next.push_str(&orig_slice[..start_byte]);
+        let needle_chars: Vec<char> = needle_comma.chars().collect();
+        let orig_chars: Vec<(usize, char)> = working.char_indices().collect();
+        if orig_chars.len() < needle_chars.len() {
+            continue;
+        }
+        let mut next = String::with_capacity(working.len());
+        let mut ci = 0usize;
+        let mut modified = false;
+        while ci < orig_chars.len() {
+            if ci + needle_chars.len() <= orig_chars.len() {
+                let matched = needle_chars.iter().enumerate().all(|(k, &nc)| {
+                    let oc = orig_chars[ci + k].1;
+                    oc.to_lowercase().next() == Some(nc) && oc.to_lowercase().count() == 1
+                });
+                if matched {
                     next.push(',');
-                    cursor += end_byte;
-                } else {
-                    next.push_str(&working[cursor..]);
-                    break;
+                    ci += needle_chars.len();
+                    modified = true;
+                    continue;
                 }
             }
+            next.push(orig_chars[ci].1);
+            ci += 1;
+        }
+        if modified {
             working = next;
         }
     }
@@ -231,6 +227,7 @@ pub fn remove_filler_words(text: &str) -> String {
     let tokens: Vec<&str> = working.split_whitespace().collect();
     let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
     let mut capitalize_next = false;
+    let mut pending_prefix = String::new();
 
     for token in tokens {
         let leading_punct: String = token
@@ -259,6 +256,12 @@ pub fn remove_filler_words(text: &str) -> String {
             if starts_upper && kept.is_empty() {
                 capitalize_next = true;
             }
+            // Keep opening brackets/quotes (e.g. "(эм, давай)" -> "(давай)").
+            for ch in leading_punct.chars() {
+                if matches!(ch, '(' | '[' | '{' | '"' | '«' | '“') {
+                    pending_prefix.push(ch);
+                }
+            }
             if trailing_punct.contains('.')
                 || trailing_punct.contains('!')
                 || trailing_punct.contains('?')
@@ -269,11 +272,26 @@ pub fn remove_filler_words(text: &str) -> String {
                     }
                 }
                 capitalize_next = true;
+            } else {
+                // Keep closing brackets/quotes attached to previous word if any.
+                for ch in trailing_punct.chars() {
+                    if matches!(ch, ')' | ']' | '}' | '"' | '»' | '”') {
+                        if let Some(prev) = kept.last_mut() {
+                            prev.push(ch);
+                        }
+                    }
+                }
             }
             continue;
         }
 
-        let mut cleaned = token.to_owned();
+        let mut cleaned = if !pending_prefix.is_empty() {
+            let mut combined = std::mem::take(&mut pending_prefix);
+            combined.push_str(token);
+            combined
+        } else {
+            token.to_owned()
+        };
         if capitalize_next {
             let mut chars = cleaned.chars();
             if let Some(first) = chars.next() {
@@ -339,25 +357,45 @@ pub fn apply_vocabulary(text: &str, vocab: &[String]) -> String {
         if norm.len() < 2 {
             return None;
         }
+        // Pass 1: always prefer an exact match across the entire vocabulary.
         for entry in &entries {
             if norm == entry.key.as_slice() {
                 return Some(entry.canonical);
             }
-            let max_dist = if entry.key.len() >= 6 {
-                entry.key.len() / 5
-            } else if entry.key.len() >= 4 {
+        }
+        // Pass 2: pick the closest fuzzy match only for words >= 5 chars,
+        // requiring matching first char for shorter words (5..=6) to avoid corrupting
+        // common words like "must" -> "Rust" or "сбор" -> "Сбер".
+        let mut best: Option<(usize, &str)> = None;
+        for entry in &entries {
+            let len = entry.key.len();
+            let max_dist = if len >= 10 {
+                len / 5
+            } else if len >= 5 {
                 1
             } else {
                 0
             };
-            if max_dist > 0
-                && norm.len().abs_diff(entry.key.len()) <= max_dist.min(2)
-                && levenshtein(norm, &entry.key) <= max_dist
+            if max_dist == 0 {
+                continue;
+            }
+            if len <= 6 && norm.first() != entry.key.first() {
+                continue;
+            }
+            if norm.len().abs_diff(len) > max_dist.min(2) {
+                continue;
+            }
+            let dist = levenshtein(norm, &entry.key);
+            if dist <= max_dist
+                && match best {
+                    None => true,
+                    Some((best_d, _)) => dist < best_d,
+                }
             {
-                return Some(entry.canonical);
+                best = Some((dist, entry.canonical));
             }
         }
-        None
+        best.map(|(_, canonical)| canonical)
     };
 
     // Split into alternating word / separator spans so we can test 2-word and 3-word n-grams
@@ -596,10 +634,19 @@ mod tests {
             "Kubernetes".to_owned(),
             "PostgreSQL".to_owned(),
             "Tauri".to_owned(),
+            "Beta".to_owned(),
+            "Meta".to_owned(),
+            "Rust".to_owned(),
         ];
         assert_eq!(
             apply_vocabulary("Мы деплоим в kubernetis и postgreSql на tauri.", &vocab),
             "Мы деплоим в Kubernetes и PostgreSQL на Tauri."
+        );
+        // Exact match must never be shadowed by an earlier fuzzy entry,
+        // and short common words must not be corrupted into short vocab entries.
+        assert_eq!(
+            apply_vocabulary("Meta must use Rust, not room.", &vocab),
+            "Meta must use Rust, not room."
         );
         let ngram_vocab = vec!["ChargeBee".to_owned(), "TypeScript".to_owned()];
         assert_eq!(
@@ -617,6 +664,10 @@ mod tests {
         assert_eq!(
             remove_filler_words("Um, I think, you know, we should ship uh today."),
             "I think, we should ship today."
+        );
+        assert_eq!(
+            remove_filler_words("(эм, давай) 10 mm угу"),
+            "(давай) 10 mm угу"
         );
     }
 

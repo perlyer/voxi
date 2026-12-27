@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 import {
+  APP_VERSION,
   DEFAULT_SCREEN_CAPTURE_SETTINGS,
   type AskAnswer,
   type DesktopViewState,
@@ -253,7 +254,7 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
       global_shortcut_enabled: true,
       show_graph: true,
       show_whats_new_on_update: true,
-      last_seen_version: "0.5.0",
+      last_seen_version: APP_VERSION,
       auto_check_updates: true,
       auto_install_updates: false,
       screen_capture: {

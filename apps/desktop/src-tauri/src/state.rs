@@ -342,11 +342,83 @@ impl StateEmitter for TauriEmitter {
     }
 }
 
+#[doc(hidden)]
 #[derive(Default)]
 pub struct NullEmitter;
 
 impl StateEmitter for NullEmitter {
     fn emit_state(&self, _view: &DesktopViewState) {}
+}
+
+struct ResetFlag<'a>(&'a AtomicBool);
+impl Drop for ResetFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn resolve_safe_recording_path(rec_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("Empty relative path".to_owned());
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("Invalid relative path".to_owned());
+    }
+    let joined = rec_dir.join(rel_path);
+    if let (Ok(canon_root), Ok(canon_parent)) = (
+        fs::canonicalize(rec_dir),
+        joined
+            .parent()
+            .ok_or_else(|| "Missing parent".to_owned())
+            .and_then(|p| fs::canonicalize(p).map_err(|e| e.to_string())),
+    ) {
+        if !canon_parent.starts_with(&canon_root) {
+            return Err("Path escapes recording directory".to_owned());
+        }
+    }
+    Ok(joined)
+}
+
+pub(crate) fn save_settings_atomic(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    fs::create_dir_all(data_root).map_err(|e| format!("Create data_root: {e}"))?;
+    let path = data_root.join(SETTINGS_FILE);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = data_root.join(format!("{SETTINGS_FILE}.{}.{seq}.part", std::process::id()));
+    let serialized = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Save settings.json: {err}"));
+    }
+    Ok(())
+}
+
+fn notes_json_has_entries(rec_dir: &Path) -> bool {
+    fs::read(rec_dir.join(NOTES_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<AnalysisNotesV1>(&bytes).ok())
+        .is_some_and(|doc| !doc.items.is_empty())
 }
 
 #[derive(Default)]
@@ -383,6 +455,9 @@ pub struct AppBackend {
     settings_mtime: Mutex<Option<SystemTime>>,
     settings_write_lock: Mutex<()>,
     cached_preflight: Mutex<PreflightReport>,
+    cached_llama_bin: Mutex<Option<PathBuf>>,
+    cached_recordings: Mutex<Vec<RecordingSummary>>,
+    recordings_cache_dirty: AtomicBool,
     recorder: tokio::sync::Mutex<RecorderService<PlatformCaptureAdapter>>,
     recording_starting: AtomicBool,
     active_recording: Mutex<Option<ActiveRecordingContext>>,
@@ -470,6 +545,7 @@ impl AppBackend {
             settings.custom_binary_path.as_deref(),
             settings.custom_sherpa_path.as_deref(),
         );
+        let cached_llama_bin = llama::find_llama_server_binary(&data_root);
         let recorder =
             RecorderService::new(PlatformCaptureAdapter::default(), data_root.join(SPOOL_DIR));
         let activity = Arc::new(ActivityMetrics::default());
@@ -489,6 +565,9 @@ impl AppBackend {
             settings_mtime: Mutex::new(settings_mtime),
             settings_write_lock: Mutex::new(()),
             cached_preflight: Mutex::new(cached_preflight),
+            cached_llama_bin: Mutex::new(cached_llama_bin),
+            cached_recordings: Mutex::new(Vec::new()),
+            recordings_cache_dirty: AtomicBool::new(true),
             recorder: tokio::sync::Mutex::new(recorder),
             recording_starting: AtomicBool::new(false),
             active_recording: Mutex::new(None),
@@ -525,22 +604,26 @@ impl AppBackend {
             *backend.selected_id.lock().unwrap() = Some(first.conversation_id);
         }
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let reaper_backend = Arc::clone(&backend);
-            handle.spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                loop {
-                    interval.tick().await;
-                    reaper_backend.server_manager.stop_if_idle();
-                }
-            });
-        }
-
         Ok(backend)
     }
 
-    pub fn data_root(&self) -> &Path {
-        &self.data_root
+    pub fn start_idle_reaper(backend: &Arc<Self>) {
+        let weak = Arc::downgrade(backend);
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let Some(backend) = weak.upgrade() else {
+                    break;
+                };
+                if backend.active_recording.lock().unwrap().is_some()
+                    || backend.processing.lock().unwrap().is_some()
+                {
+                    continue;
+                }
+                backend.server_manager.stop_if_idle();
+            }
+        });
     }
 
     fn sync_external_settings_if_changed(&self) {
@@ -549,13 +632,22 @@ impl AppBackend {
         let mut tracked = self.settings_mtime.lock().unwrap();
         if disk_mtime.is_some() && *tracked != disk_mtime {
             let reloaded = load_settings(&path);
+            self.universal_manager
+                .set_unload_timeout_secs(reloaded.model_unload_timeout_secs);
             *self.settings.lock().unwrap() = reloaded;
             *tracked = disk_mtime;
         }
     }
 
+    fn invalidate_recordings_cache(&self) {
+        self.recordings_cache_dirty.store(true, Ordering::Release);
+    }
+
     pub fn snapshot(&self) -> DesktopViewState {
-        self.sync_external_settings_if_changed();
+        let is_live_recording = self.active_recording.lock().unwrap().is_some();
+        if !is_live_recording {
+            self.sync_external_settings_if_changed();
+        }
         let settings = self.settings.lock().unwrap().clone();
         let preflight = self.cached_preflight.lock().unwrap().clone();
         let installed_models = self.assets.installed_models();
@@ -589,7 +681,15 @@ impl AppBackend {
             preflight_issues: preflight.issues,
         };
 
-        let recordings = self.list_recordings();
+        let recordings =
+            if is_live_recording && !self.recordings_cache_dirty.load(Ordering::Acquire) {
+                self.cached_recordings.lock().unwrap().clone()
+            } else {
+                let fresh = self.list_recordings();
+                *self.cached_recordings.lock().unwrap() = fresh.clone();
+                self.recordings_cache_dirty.store(false, Ordering::Release);
+                fresh
+            };
         let processing = self.processing.lock().unwrap().clone();
         let error_message = self.last_error.lock().unwrap().clone();
 
@@ -622,12 +722,37 @@ impl AppBackend {
         let analyzing_conversation_id = self.analyzing_id.lock().unwrap().clone();
         let analysis_stage = self.analysis_stage.lock().unwrap().clone();
         let batch_progress = self.batch_progress.lock().unwrap().clone();
-        let llama_bin = llama::find_llama_server_binary(&self.data_root, None);
-        let llama = self.llama_manager.status(
-            &self.data_root,
-            settings.ai.managed_gguf_path.as_deref(),
-            llama_bin.as_deref(),
-        );
+        let llama_bin = self.cached_llama_bin.lock().unwrap().clone();
+        let llama = if is_live_recording {
+            LlamaStatusView {
+                server_found: llama_bin.is_some(),
+                server_path: llama_bin.map(|p| p.to_string_lossy().into_owned()),
+                running: self
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .ai
+                    .managed_gguf_path
+                    .as_deref()
+                    .is_some_and(|p| {
+                        self.llama_manager
+                            .running_base_url_for(Path::new(p))
+                            .is_some()
+                    }),
+                active_model_path: None,
+                active_model_name: None,
+                base_url: None,
+                installed_models: Vec::new(),
+                catalog: llama::LLAMA_CATALOG.to_vec(),
+                last_error: None,
+            }
+        } else {
+            self.llama_manager.status(
+                &self.data_root,
+                settings.ai.managed_gguf_path.as_deref(),
+                llama_bin.as_deref(),
+            )
+        };
 
         let (
             turns,
@@ -738,6 +863,8 @@ impl AppBackend {
             settings.custom_sherpa_path.as_deref(),
         );
         *self.cached_preflight.lock().unwrap() = preflight;
+        *self.cached_llama_bin.lock().unwrap() = llama::find_llama_server_binary(&self.data_root);
+        self.invalidate_recordings_cache();
         self.emit_current()
     }
 
@@ -767,12 +894,6 @@ impl AppBackend {
             .is_err()
         {
             return Err("Recording transition is already in progress".to_owned());
-        }
-        struct ResetFlag<'a>(&'a AtomicBool);
-        impl Drop for ResetFlag<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
         }
         let _flag_guard = ResetFlag(&self.recording_starting);
 
@@ -921,6 +1042,17 @@ impl AppBackend {
     }
 
     pub async fn stop_recording(self: &Arc<Self>) -> Result<DesktopViewState, String> {
+        self.stop_recording_inner(true).await
+    }
+
+    pub async fn stop_recording_for_shutdown(self: &Arc<Self>) -> Result<DesktopViewState, String> {
+        self.stop_recording_inner(false).await
+    }
+
+    async fn stop_recording_inner(
+        self: &Arc<Self>,
+        auto_transcribe: bool,
+    ) -> Result<DesktopViewState, String> {
         if self
             .recording_starting
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -928,22 +1060,16 @@ impl AppBackend {
         {
             return Err("Recording transition is already in progress".to_owned());
         }
-        struct ResetFlag<'a>(&'a AtomicBool);
-        impl Drop for ResetFlag<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
         let _flag_guard = ResetFlag(&self.recording_starting);
 
         if self.active_recording.lock().unwrap().is_none() {
             return Err("No active recording".to_owned());
         }
 
-        let sealed = {
+        let stop_res = {
             let mut recorder = self.recorder.lock().await;
             recorder.set_live_tap(None);
-            recorder.stop().await.map_err(|e| e.to_string())?
+            recorder.stop().await.map_err(|e| e.to_string())
         };
 
         let ctx = self
@@ -954,6 +1080,22 @@ impl AppBackend {
             .ok_or_else(|| "No active recording".to_owned())?;
         ctx.stop_ticker.store(true, Ordering::Release);
         let captured_visual = ctx.screen_session.as_ref().map(|s| s.stop());
+
+        let sealed = match stop_res {
+            Ok(sealed) => sealed,
+            Err(err) => {
+                if let Some(live) = ctx.live_transcriber.lock().unwrap().take() {
+                    live.abort();
+                }
+                if let Some(visual) = captured_visual {
+                    let _ = fs::remove_dir_all(&visual.spool_dir);
+                }
+                *self.processing.lock().unwrap() = None;
+                *self.last_error.lock().unwrap() = Some(err.clone());
+                self.emit_current();
+                return Err(err);
+            }
+        };
 
         let id_str = sealed.conversation_id.to_string();
         let ui_lang = self.settings.lock().unwrap().ui_language.clone();
@@ -972,17 +1114,26 @@ impl AppBackend {
 
         let recordings_root = self.data_root.join(RECORDINGS_DIR);
         let mat_root = recordings_root.clone();
-        let materialized =
+        let mat_res =
             tokio::task::spawn_blocking(move || materialize_dual_track(&sealed, &mat_root))
                 .await
-                .map_err(|e| {
-                    *self.processing.lock().unwrap() = None;
-                    e.to_string()
-                })?
-                .map_err(|e| {
-                    *self.processing.lock().unwrap() = None;
-                    format!("Failed to finalize audio tracks: {e}")
-                })?;
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| format!("Failed to finalize audio tracks: {e}")));
+        let materialized = match mat_res {
+            Ok(m) => m,
+            Err(err) => {
+                if let Some(live) = ctx.live_transcriber.lock().unwrap().take() {
+                    live.abort();
+                }
+                if let Some(visual) = captured_visual {
+                    let _ = fs::remove_dir_all(&visual.spool_dir);
+                }
+                *self.processing.lock().unwrap() = None;
+                *self.last_error.lock().unwrap() = Some(err.clone());
+                self.emit_current();
+                return Err(err);
+            }
+        };
 
         let _ = fs::remove_dir_all(self.data_root.join(SPOOL_DIR).join(&id_str));
         if let Some(visual) = captured_visual {
@@ -1002,18 +1153,40 @@ impl AppBackend {
             + path_size_bytes(&rec_dir.join("filmstrip"));
         let default_title = self.default_recording_title(ctx.created_at_ms, &ui_lang);
 
-        self.upsert_recording_row(
+        let initial_status = if auto_transcribe {
+            "processing"
+        } else {
+            "recorded"
+        };
+        if let Err(err) = self.upsert_recording_row(
             &id_str,
             &default_title,
             ctx.created_at_ms,
             materialized.duration_ms,
-            "processing",
+            initial_status,
             storage_bytes,
             None,
-        )?;
+        ) {
+            if let Some(live) = ctx.live_transcriber.lock().unwrap().take() {
+                live.abort();
+            }
+            *self.processing.lock().unwrap() = None;
+            self.invalidate_recordings_cache();
+            self.emit_current();
+            return Err(err);
+        }
+        self.invalidate_recordings_cache();
         *self.selected_id.lock().unwrap() = Some(id_str.clone());
 
         let live_opt = ctx.live_transcriber.lock().unwrap().take();
+        if !auto_transcribe {
+            if let Some(live) = live_opt {
+                live.abort();
+            }
+            *self.processing.lock().unwrap() = None;
+            return Ok(self.emit_current());
+        }
+
         if let Some(live) = live_opt {
             *self.processing.lock().unwrap() = Some(ProcessingStatusView {
                 conversation_id: id_str.clone(),
@@ -1028,21 +1201,32 @@ impl AppBackend {
             });
             self.emit_current();
 
-            let finished = tokio::task::spawn_blocking(move || live.finish())
-                .await
-                .map_err(|e| e.to_string())?;
+            let finished = match tokio::task::spawn_blocking(move || live.finish()).await {
+                Ok(res) => res,
+                Err(err) => {
+                    *self.processing.lock().unwrap() = None;
+                    let msg = err.to_string();
+                    let _ = self.update_recording_status(&id_str, "error", Some(&msg));
+                    *self.last_error.lock().unwrap() = Some(msg.clone());
+                    self.invalidate_recordings_cache();
+                    self.emit_current();
+                    return Err(msg);
+                }
+            };
             *self.processing.lock().unwrap() = None;
 
             match finished {
                 Ok(turns) => {
-                    self.save_transcript_files(&id_str, &default_title, &turns)?;
+                    self.save_transcript_files(&id_str, &default_title, &turns, true)?;
                     let _ = self.align_recording_screenshots(&id_str, &turns);
                     self.update_recording_status(&id_str, "ready", None)?;
+                    self.invalidate_recordings_cache();
                     let settings = self.settings.lock().unwrap().clone();
                     self.maybe_trigger_post_transcription_ai(id_str.clone(), &turns, &settings);
                 }
                 Err(err) => {
                     self.update_recording_status(&id_str, "error", Some(&err.to_string()))?;
+                    self.invalidate_recordings_cache();
                     *self.last_error.lock().unwrap() = Some(err.to_string());
                 }
             }
@@ -1055,6 +1239,7 @@ impl AppBackend {
         } else {
             *self.processing.lock().unwrap() = None;
             self.update_recording_status(&id_str, "recorded", None)?;
+            self.invalidate_recordings_cache();
         }
 
         Ok(self.emit_current())
@@ -1068,9 +1253,6 @@ impl AppBackend {
         if self.active_recording.lock().unwrap().is_some() {
             return Err("Stop recording before transcribing".to_owned());
         }
-        if self.processing.lock().unwrap().is_some() {
-            return Err("Transcription is already running".to_owned());
-        }
         if self.analyzing_id.lock().unwrap().as_deref() == Some(conversation_id.as_str()) {
             return Err("Wait for AI analysis to finish".to_owned());
         }
@@ -1081,8 +1263,27 @@ impl AppBackend {
                     .to_owned(),
             );
         }
+        {
+            let mut proc_slot = self.processing.lock().unwrap();
+            if proc_slot.is_some() {
+                return Err("Transcription is already running".to_owned());
+            }
+            let ui_lang = &settings.ui_language;
+            *proc_slot = Some(ProcessingStatusView {
+                conversation_id: conversation_id.clone(),
+                stage_label: if ui_lang == "en" {
+                    "Preparing audio…".to_owned()
+                } else {
+                    "Подготовка аудио…".to_owned()
+                },
+                completed_segments: 0,
+                total_segments: 1,
+                percent: 5,
+            });
+        }
         *self.selected_id.lock().unwrap() = Some(conversation_id.clone());
         self.update_recording_status(&conversation_id, "processing", None)?;
+        self.invalidate_recordings_cache();
         self.spawn_post_call_transcription(conversation_id);
         Ok(self.emit_current())
     }
@@ -1129,11 +1330,14 @@ impl AppBackend {
             ai_cfg.base_url = live_url;
             return Ok(());
         }
-        let bin = llama::find_llama_server_binary(&self.data_root, None).ok_or_else(|| {
+        let bin = llama::find_llama_server_binary(&self.data_root).ok_or_else(|| {
             "llama-server binary not found (install via Homebrew or configure Ollama/LM Studio)"
                 .to_owned()
         })?;
-        let url = self.llama_manager.start(&bin, gguf_path, backend)?;
+        *self.cached_llama_bin.lock().unwrap() = Some(bin.clone());
+        let url =
+            self.llama_manager
+                .start_with_data_root(&self.data_root, &bin, gguf_path, backend)?;
         ai_cfg.base_url = url;
         Ok(())
     }
@@ -1145,7 +1349,11 @@ impl AppBackend {
         output: ai::AnalysisOutput,
     ) -> Result<(), String> {
         let ui_lang = self.settings.lock().unwrap().ui_language.clone();
-        let still_exists: bool = self
+        let analysis = output.analysis;
+        let payload_json = serde_json::to_string(&analysis).map_err(|e| e.to_string())?;
+
+        // Persist files only after verifying the recording still exists.
+        let exists_before: bool = self
             .db
             .lock()
             .unwrap()
@@ -1155,34 +1363,76 @@ impl AppBackend {
                 |row| row.get(0),
             )
             .unwrap_or(false);
-        if !still_exists {
+        if !exists_before {
             return Ok(());
         }
 
-        let analysis = output.analysis;
-        self.save_analysis_files(conversation_id, &analysis, &ui_lang)?;
-        self.upsert_analysis_row(&analysis)?;
-        let existing_title = self.get_recording_title(conversation_id);
-        let effective_title =
-            if !analysis.title.trim().is_empty() && is_default_title(existing_title.as_deref()) {
-                let new_title = analysis.title.trim().to_owned();
-                let _ = self.db.lock().unwrap().execute(
-                    "UPDATE recordings SET title = ?1 WHERE id = ?2",
-                    params![new_title, conversation_id],
-                );
-                new_title
+        // Single atomic SQLite transaction re-checking existence before mutating DB.
+        let committed = {
+            let conn = self.db.lock().unwrap();
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let still_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recordings WHERE id = ?1)",
+                    params![conversation_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if !still_exists {
+                let _ = tx.rollback();
+                false
             } else {
-                existing_title.unwrap_or_else(|| "Запись".to_owned())
-            };
-        let conn = self.db.lock().unwrap();
-        let _ = graph::index_conversation_analysis(
-            &conn,
-            conversation_id,
-            &effective_title,
-            &analysis,
-            turns,
-            &output.related_links,
-        );
+                tx.execute(
+                    "INSERT OR REPLACE INTO analyses (conversation_id, generated_at_ms, model, title, summary, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        analysis.conversation_id.to_string(),
+                        analysis.generated_at_ms,
+                        analysis.model,
+                        analysis.title,
+                        analysis.summary,
+                        payload_json
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                let existing_title: Option<String> = tx
+                    .query_row(
+                        "SELECT title FROM recordings WHERE id = ?1",
+                        params![conversation_id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let effective_title = if !analysis.title.trim().is_empty()
+                    && is_default_title(existing_title.as_deref())
+                {
+                    let new_title = analysis.title.trim().to_owned();
+                    tx.execute(
+                        "UPDATE recordings SET title = ?1 WHERE id = ?2",
+                        params![new_title, conversation_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    new_title
+                } else {
+                    existing_title.unwrap_or_else(|| "Запись".to_owned())
+                };
+                graph::index_conversation_analysis(
+                    &tx,
+                    conversation_id,
+                    &effective_title,
+                    &analysis,
+                    turns,
+                    &output.related_links,
+                )?;
+                tx.commit().map_err(|e| e.to_string())?;
+                true
+            }
+        };
+
+        if committed {
+            self.save_analysis_files(conversation_id, &analysis, &ui_lang)?;
+            self.invalidate_recordings_cache();
+        }
         Ok(())
     }
 
@@ -1328,6 +1578,9 @@ impl AppBackend {
             return Err("No AI templates configured in Settings".to_owned());
         }
 
+        if self.batch_progress.lock().unwrap().is_some() {
+            return Err("Batch analysis is already running".to_owned());
+        }
         {
             let mut slot = self.analyzing_id.lock().unwrap();
             if slot.is_some() {
@@ -1557,9 +1810,13 @@ impl AppBackend {
                 }
             }
 
+            let current_title = this
+                .get_recording_title(&conversation_id)
+                .unwrap_or(existing_title);
+
             if generated_any && !this.analysis_cancel.load(Ordering::Acquire) {
                 let matched_rule =
-                    ai::match_project_rule(&settings.ai.project_rules, &existing_title, &turns);
+                    ai::match_project_rule(&settings.ai.project_rules, &current_title, &turns);
                 let rule_export = matched_rule.filter(|r| r.auto_export).and_then(|r| {
                     r.export_folder
                         .as_deref()
@@ -1583,9 +1840,9 @@ impl AppBackend {
 
             if generated_any && !this.analysis_cancel.load(Ordering::Acquire) {
                 let (title, body) = if settings.ui_language == "en" {
-                    ("AI notes ready", existing_title)
+                    ("AI notes ready", current_title)
                 } else {
-                    ("Разбор ИИ готов", existing_title)
+                    ("Разбор ИИ готов", current_title)
                 };
                 this.emitter.notify_if_unfocused(title, &body);
             }
@@ -1732,15 +1989,7 @@ impl AppBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&settings.ui_language);
-        ai::build_external_config_prompt(&settings, lang)
-    }
-
-    pub fn preview_ai_config_patch(
-        &self,
-        raw_json: String,
-    ) -> Result<ai::AiConfigProposal, String> {
-        let settings = self.settings.lock().unwrap().clone();
-        ai::parse_config_patch_response(&settings, &raw_json, &settings.ui_language)
+        ai::build_external_config_prompt(lang)
     }
 
     fn spawn_auto_title(self: &Arc<Self>, conversation_id: String) {
@@ -1816,6 +2065,9 @@ impl AppBackend {
             return Err("No transcript turns available to analyze".to_owned());
         }
 
+        if self.batch_progress.lock().unwrap().is_some() {
+            return Err("Batch analysis is already running".to_owned());
+        }
         {
             let mut slot = self.analyzing_id.lock().unwrap();
             if slot.is_some() {
@@ -2123,7 +2375,9 @@ impl AppBackend {
                     let title = this
                         .get_recording_title(&conversation_id)
                         .unwrap_or_else(|| "Запись".to_owned());
-                    if let Err(err) = this.save_transcript_files(&conversation_id, &title, &turns) {
+                    if let Err(err) =
+                        this.save_transcript_files(&conversation_id, &title, &turns, true)
+                    {
                         let _ = this.update_recording_status(&conversation_id, "error", Some(&err));
                         *this.last_error.lock().unwrap() = Some(err);
                     } else {
@@ -2196,6 +2450,24 @@ impl AppBackend {
             .map_err(|e| e.to_string())?;
             let _ = graph::update_conversation_title(&conn, &conversation_id, &final_title);
         }
+        // Keep the leading `# Title` line in transcript.md synced with renames.
+        let md_path = self.recording_dir(&conversation_id).join("transcript.md");
+        if let Ok(existing_md) = fs::read_to_string(&md_path) {
+            let updated_md = if existing_md.starts_with("# ") {
+                if let Some(newline_pos) = existing_md.find('\n') {
+                    format!("# {final_title}{}", &existing_md[newline_pos..])
+                } else {
+                    format!("# {final_title}\n")
+                }
+            } else {
+                existing_md
+            };
+            let tmp = md_path.with_extension("md.part");
+            if fs::write(&tmp, updated_md).is_ok() {
+                let _ = fs::rename(&tmp, &md_path);
+            }
+        }
+        self.invalidate_recordings_cache();
         Ok(self.emit_current())
     }
 
@@ -2221,6 +2493,9 @@ impl AppBackend {
         }
         if self.analyzing_id.lock().unwrap().as_deref() == Some(conversation_id.as_str()) {
             return Err("Wait for AI analysis to finish before deleting".to_owned());
+        }
+        if self.batch_progress.lock().unwrap().is_some() {
+            return Err("Wait for batch AI analysis to finish before deleting".to_owned());
         }
         {
             let conn = self.db.lock().unwrap();
@@ -2260,6 +2535,7 @@ impl AppBackend {
                 .map(|r| r.conversation_id);
             *self.selected_id.lock().unwrap() = fallback;
         }
+        self.invalidate_recordings_cache();
         Ok(self.emit_current())
     }
 
@@ -2292,7 +2568,7 @@ impl AppBackend {
         let title = self
             .get_recording_title(&conversation_id)
             .unwrap_or_else(|| "Запись".to_owned());
-        self.save_transcript_files(&conversation_id, &title, &turns)?;
+        self.save_transcript_files(&conversation_id, &title, &turns, false)?;
         Ok(self.emit_current())
     }
 
@@ -2301,15 +2577,18 @@ impl AppBackend {
         if trimmed.is_empty() {
             return Err("Choose a .gguf model file first".to_owned());
         }
-        let server_path =
-            llama::find_llama_server_binary(&self.data_root, None).ok_or_else(|| {
-                "llama-server binary not found (install via Homebrew: brew install llama.cpp)"
-                    .to_owned()
-            })?;
+        let server_path = llama::find_llama_server_binary(&self.data_root).ok_or_else(|| {
+            "llama-server binary not found (install via Homebrew: brew install llama.cpp)"
+                .to_owned()
+        })?;
+        *self.cached_llama_bin.lock().unwrap() = Some(server_path.clone());
         let backend_mode = self.settings.lock().unwrap().backend;
-        let base_url = self
-            .llama_manager
-            .start(&server_path, Path::new(&trimmed), backend_mode)?;
+        let base_url = self.llama_manager.start_with_data_root(
+            &self.data_root,
+            &server_path,
+            Path::new(&trimmed),
+            backend_mode,
+        )?;
         let model_name = Path::new(&trimmed)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2330,20 +2609,23 @@ impl AppBackend {
     }
 
     pub fn download_llama_model(self: &Arc<Self>, model_id: String) -> Result<(), String> {
-        if self.download_progress.lock().unwrap().is_some() {
-            return Err("A download is already in progress".to_owned());
-        }
         let spec = llama::LLAMA_CATALOG
             .iter()
             .find(|m| m.id == model_id)
             .ok_or_else(|| format!("Unknown GGUF model id: {model_id}"))?;
 
-        self.download_cancel.store(false, Ordering::Release);
-        *self.download_progress.lock().unwrap() = Some(DownloadProgress {
-            item: spec.name.to_owned(),
-            received_bytes: 0,
-            total_bytes: spec.size_mb * 1024 * 1024,
-        });
+        {
+            let mut slot = self.download_progress.lock().unwrap();
+            if slot.is_some() {
+                return Err("A download is already in progress".to_owned());
+            }
+            self.download_cancel.store(false, Ordering::Release);
+            *slot = Some(DownloadProgress {
+                item: spec.name.to_owned(),
+                received_bytes: 0,
+                total_bytes: spec.size_mb * 1024 * 1024,
+            });
+        }
         self.emit_current();
 
         let data_root = self.data_root.clone();
@@ -2379,10 +2661,7 @@ impl AppBackend {
     pub fn update_settings(&self, new_settings: AppSettings) -> Result<DesktopViewState, String> {
         let _write_guard = self.settings_write_lock.lock().unwrap();
         let path = self.data_root.join(SETTINGS_FILE);
-        let serialized = serde_json::to_string_pretty(&new_settings).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.part");
-        fs::write(&tmp, serialized).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        save_settings_atomic(&self.data_root, &new_settings)?;
         *self.settings_mtime.lock().unwrap() = fs::metadata(&path).and_then(|m| m.modified()).ok();
         let preflight = self.assets.run_preflight(
             new_settings.asr_engine,
@@ -2390,6 +2669,7 @@ impl AppBackend {
             new_settings.custom_binary_path.as_deref(),
             new_settings.custom_sherpa_path.as_deref(),
         );
+        *self.cached_llama_bin.lock().unwrap() = llama::find_llama_server_binary(&self.data_root);
         self.universal_manager
             .set_unload_timeout_secs(new_settings.model_unload_timeout_secs);
         *self.settings.lock().unwrap() = new_settings;
@@ -2436,9 +2716,6 @@ impl AppBackend {
         if self.active_recording.lock().unwrap().is_some() {
             return Err("Stop recording before importing audio files".to_owned());
         }
-        if self.processing.lock().unwrap().is_some() {
-            return Err("Wait for current transcription to finish".to_owned());
-        }
         let clean_paths: Vec<PathBuf> = paths
             .into_iter()
             .map(|p| PathBuf::from(p.trim()))
@@ -2455,149 +2732,201 @@ impl AppBackend {
             );
         };
 
-        *self.last_error.lock().unwrap() = None;
         let first_id = ConversationId::new().to_string();
-        *self.processing.lock().unwrap() = Some(ProcessingStatusView {
-            conversation_id: first_id.clone(),
-            stage_label: "Importing audio...".to_owned(),
-            completed_segments: 0,
-            total_segments: clean_paths.len() as u32,
-            percent: 2,
-        });
+        {
+            let mut proc_slot = self.processing.lock().unwrap();
+            if proc_slot.is_some() {
+                return Err("Wait for current transcription to finish".to_owned());
+            }
+            *self.last_error.lock().unwrap() = None;
+            *proc_slot = Some(ProcessingStatusView {
+                conversation_id: first_id.clone(),
+                stage_label: "Importing audio...".to_owned(),
+                completed_segments: 0,
+                total_segments: clean_paths.len() as u32,
+                percent: 2,
+            });
+        }
         let initial_state = self.emit_current();
 
         let this = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("voxi-audio-import".to_owned())
-            .spawn(move || {
-                let total_files = clean_paths.len();
-                let mut last_imported_id: Option<String> = None;
-                let mut last_err: Option<String> = None;
+        let work = move || {
+            struct ClearProcessingGuard {
+                backend: Arc<AppBackend>,
+                last_imported_id: Option<String>,
+                last_err: Option<String>,
+                cleared: bool,
+            }
+            impl Drop for ClearProcessingGuard {
+                fn drop(&mut self) {
+                    if !self.cleared {
+                        *self.backend.processing.lock().unwrap() = None;
+                        if let Some(id) = self.last_imported_id.take() {
+                            *self.backend.selected_id.lock().unwrap() = Some(id);
+                        }
+                        if let Some(err) = self.last_err.take() {
+                            *self.backend.last_error.lock().unwrap() = Some(err);
+                        }
+                        self.backend.invalidate_recordings_cache();
+                        self.backend.emit_current();
+                    }
+                }
+            }
 
-                for (idx, path) in clean_paths.into_iter().enumerate() {
-                    let conv_id = if idx == 0 {
-                        ConversationId::parse(&first_id).unwrap_or_else(|_| ConversationId::new())
-                    } else {
-                        ConversationId::new()
-                    };
-                    let id_str = conv_id.to_string();
-                    let title = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Imported Audio")
-                        .to_owned();
+            let mut guard = ClearProcessingGuard {
+                backend: Arc::clone(&this),
+                last_imported_id: None,
+                last_err: None,
+                cleared: false,
+            };
+            let total_files = clean_paths.len();
+            let mut imported_for_ai: Vec<(String, Vec<TranscriptTurn>)> = Vec::new();
 
-                    *this.processing.lock().unwrap() = Some(ProcessingStatusView {
-                        conversation_id: id_str.clone(),
-                        stage_label: format!("Decoding ({}/{}) {title}...", idx + 1, total_files),
-                        completed_segments: 0,
-                        total_segments: 1,
-                        percent: 5,
-                    });
-                    this.emit_current();
+            for (idx, path) in clean_paths.into_iter().enumerate() {
+                let conv_id = if idx == 0 {
+                    ConversationId::parse(&first_id).unwrap_or_else(|_| ConversationId::new())
+                } else {
+                    ConversationId::new()
+                };
+                let id_str = conv_id.to_string();
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Imported Audio")
+                    .to_owned();
 
-                    let decoded = match decode_audio_file(&path) {
-                        Ok(d) => d,
-                        Err(err) => {
-                            last_err = Some(format!("{title}: {err}"));
+                *this.processing.lock().unwrap() = Some(ProcessingStatusView {
+                    conversation_id: id_str.clone(),
+                    stage_label: format!("Decoding ({}/{}) {title}...", idx + 1, total_files),
+                    completed_segments: 0,
+                    total_segments: 1,
+                    percent: 5,
+                });
+                this.emit_current();
+
+                let decoded = match decode_audio_file(&path) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        guard.last_err = Some(format!("{title}: {err}"));
+                        continue;
+                    }
+                };
+
+                let dir = this.recording_dir(&id_str);
+                if let Err(err) = fs::create_dir_all(&dir) {
+                    guard.last_err = Some(format!("{title}: {err}"));
+                    continue;
+                }
+                let sys_flac = dir.join("system.flac");
+                if let Err(err) = write_mono_48k_flac(&sys_flac, &decoded.pcm_48k_mono) {
+                    guard.last_err = Some(format!("{title}: {err}"));
+                    continue;
+                }
+                let storage_bytes = path_size_bytes(&dir);
+                let created_at_ms = now_unix_ms();
+                if let Err(err) = this.upsert_recording_row(
+                    &id_str,
+                    &title,
+                    created_at_ms,
+                    decoded.duration_ms,
+                    "processing",
+                    storage_bytes,
+                    None,
+                ) {
+                    guard.last_err = Some(format!("{title}: {err}"));
+                    continue;
+                }
+
+                let speaker = if settings.ui_language.eq_ignore_ascii_case("en") {
+                    "Audio"
+                } else {
+                    "Аудио"
+                };
+
+                let progress_backend = Arc::clone(&this);
+                let progress_id = id_str.clone();
+                let transcribed = transcribe_single_track_pcm(
+                    &this.server_manager,
+                    &decoded.pcm_16k_i16,
+                    speaker,
+                    &opts,
+                    move |prog| {
+                        let pct = prog
+                            .completed_segments
+                            .saturating_mul(90)
+                            .checked_div(prog.total_segments)
+                            .map(|v| (v.min(95) as u8) + 5)
+                            .unwrap_or(10);
+                        *progress_backend.processing.lock().unwrap() = Some(ProcessingStatusView {
+                            conversation_id: progress_id.clone(),
+                            stage_label: prog.stage_label,
+                            completed_segments: prog.completed_segments,
+                            total_segments: prog.total_segments,
+                            percent: pct,
+                        });
+                        progress_backend.emit_current();
+                    },
+                );
+
+                match transcribed {
+                    Ok(turns) => {
+                        if let Err(err) = this.save_transcript_files(&id_str, &title, &turns, true)
+                        {
+                            let _ = this.update_recording_status(&id_str, "error", Some(&err));
+                            guard.last_err = Some(err);
                             continue;
                         }
-                    };
-
-                    let dir = this.recording_dir(&id_str);
-                    if let Err(err) = fs::create_dir_all(&dir) {
-                        last_err = Some(format!("{title}: {err}"));
-                        continue;
-                    }
-                    let sys_flac = dir.join("system.flac");
-                    if let Err(err) = write_mono_48k_flac(&sys_flac, &decoded.pcm_48k_mono) {
-                        last_err = Some(format!("{title}: {err}"));
-                        continue;
-                    }
-                    let storage_bytes = path_size_bytes(&dir);
-                    let created_at_ms = now_unix_ms();
-                    if let Err(err) = this.upsert_recording_row(
-                        &id_str,
-                        &title,
-                        created_at_ms,
-                        decoded.duration_ms,
-                        "processing",
-                        storage_bytes,
-                        None,
-                    ) {
-                        last_err = Some(format!("{title}: {err}"));
-                        continue;
-                    }
-
-                    let speaker = if settings.ui_language.eq_ignore_ascii_case("en") {
-                        "Audio"
-                    } else {
-                        "Аудио"
-                    };
-
-                    let progress_backend = Arc::clone(&this);
-                    let progress_id = id_str.clone();
-                    let transcribed = transcribe_single_track_pcm(
-                        &this.server_manager,
-                        &decoded.pcm_16k_i16,
-                        speaker,
-                        &opts,
-                        move |prog| {
-                            let pct = prog
-                                .completed_segments
-                                .saturating_mul(90)
-                                .checked_div(prog.total_segments)
-                                .map(|v| (v.min(95) as u8) + 5)
-                                .unwrap_or(10);
-                            *progress_backend.processing.lock().unwrap() =
-                                Some(ProcessingStatusView {
-                                    conversation_id: progress_id.clone(),
-                                    stage_label: prog.stage_label,
-                                    completed_segments: prog.completed_segments,
-                                    total_segments: prog.total_segments,
-                                    percent: pct,
-                                });
-                            progress_backend.emit_current();
-                        },
-                    );
-
-                    match transcribed {
-                        Ok(turns) => {
-                            if let Err(err) = this.save_transcript_files(&id_str, &title, &turns) {
-                                let _ = this.update_recording_status(&id_str, "error", Some(&err));
-                                last_err = Some(err);
-                                continue;
-                            }
-                            let _ = this.update_recording_status(&id_str, "ready", None);
-                            this.refresh_recording_storage_bytes(&id_str);
-                            this.prewarm_audio(&id_str);
-                            this.maybe_trigger_post_transcription_ai(
-                                id_str.clone(),
-                                &turns,
-                                &settings,
-                            );
-                            last_imported_id = Some(id_str);
+                        let _ = this.update_recording_status(&id_str, "ready", None);
+                        this.refresh_recording_storage_bytes(&id_str);
+                        this.invalidate_recordings_cache();
+                        this.prewarm_audio(&id_str);
+                        if !turns.is_empty() && settings.ai.provider != AiProvider::Disabled {
+                            imported_for_ai.push((id_str.clone(), turns));
                         }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            let _ = this.update_recording_status(&id_str, "error", Some(&msg));
-                            last_err = Some(msg);
-                        }
+                        guard.last_imported_id = Some(id_str);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = this.update_recording_status(&id_str, "error", Some(&msg));
+                        this.invalidate_recordings_cache();
+                        guard.last_err = Some(msg);
                     }
                 }
+            }
 
-                *this.processing.lock().unwrap() = None;
-                if let Some(id) = last_imported_id {
-                    *this.selected_id.lock().unwrap() = Some(id);
+            *this.processing.lock().unwrap() = None;
+            if let Some(id) = guard.last_imported_id.take() {
+                *this.selected_id.lock().unwrap() = Some(id);
+            }
+            if let Some(err) = guard.last_err.take() {
+                *this.last_error.lock().unwrap() = Some(err);
+            }
+            guard.cleared = true;
+            this.invalidate_recordings_cache();
+            this.emit_current();
+
+            // Run post-transcription AI sequentially so files #2..N aren't dropped by `analyzing_id`.
+            for (conv_id, turns) in imported_for_ai {
+                this.maybe_trigger_post_transcription_ai(conv_id, &turns, &settings);
+                while this.analyzing_id.lock().unwrap().is_some() {
+                    if this.analysis_cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
                 }
-                if let Some(err) = last_err {
-                    *this.last_error.lock().unwrap() = Some(err);
-                }
-                this.emit_current();
-            })
-            .map_err(|e| format!("Failed to start audio import worker: {e}"))?;
+            }
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("voxi-audio-import".to_owned())
+                .spawn(work)
+                .map_err(|e| format!("Failed to start audio import worker: {e}"))?;
+        }
 
         Ok(initial_state)
     }
@@ -2606,15 +2935,18 @@ impl AppBackend {
         self: &Arc<Self>,
         model_id: ModelId,
     ) -> Result<DesktopViewState, String> {
-        if self.download_progress.lock().unwrap().is_some() {
-            return Err("A download is already in progress".to_owned());
+        {
+            let mut slot = self.download_progress.lock().unwrap();
+            if slot.is_some() {
+                return Err("A download is already in progress".to_owned());
+            }
+            self.download_cancel.store(false, Ordering::Release);
+            *slot = Some(DownloadProgress {
+                item: model_id.spec().display_name.to_owned(),
+                received_bytes: 0,
+                total_bytes: model_id.spec().size_mb * 1024 * 1024,
+            });
         }
-        self.download_cancel.store(false, Ordering::Release);
-        *self.download_progress.lock().unwrap() = Some(DownloadProgress {
-            item: model_id.spec().display_name.to_owned(),
-            received_bytes: 0,
-            total_bytes: model_id.spec().size_mb * 1024 * 1024,
-        });
         self.emit_current();
 
         let this = Arc::clone(self);
@@ -2643,16 +2975,19 @@ impl AppBackend {
         self: &Arc<Self>,
         kind: WindowsEngineKind,
     ) -> Result<DesktopViewState, String> {
-        if self.download_progress.lock().unwrap().is_some() {
-            return Err("A download is already in progress".to_owned());
-        }
-        self.download_cancel.store(false, Ordering::Release);
         let (label, _, size_mb) = kind.asset_info();
-        *self.download_progress.lock().unwrap() = Some(DownloadProgress {
-            item: label.to_owned(),
-            received_bytes: 0,
-            total_bytes: size_mb * 1024 * 1024,
-        });
+        {
+            let mut slot = self.download_progress.lock().unwrap();
+            if slot.is_some() {
+                return Err("A download is already in progress".to_owned());
+            }
+            self.download_cancel.store(false, Ordering::Release);
+            *slot = Some(DownloadProgress {
+                item: label.to_owned(),
+                received_bytes: 0,
+                total_bytes: size_mb * 1024 * 1024,
+            });
+        }
         self.emit_current();
 
         let this = Arc::clone(self);
@@ -2673,17 +3008,20 @@ impl AppBackend {
     }
 
     pub async fn download_sherpa_engine(self: &Arc<Self>) -> Result<DesktopViewState, String> {
-        if self.download_progress.lock().unwrap().is_some() {
-            return Err("A download is already in progress".to_owned());
-        }
         let asset = voxi_whisper::assets::sherpa_engine_asset()
             .ok_or_else(|| "sherpa-onnx prebuilt archive is unavailable for this OS".to_owned())?;
-        self.download_cancel.store(false, Ordering::Release);
-        *self.download_progress.lock().unwrap() = Some(DownloadProgress {
-            item: "sherpa-onnx (GigaAM)".to_owned(),
-            received_bytes: 0,
-            total_bytes: asset.size_mb * 1024 * 1024,
-        });
+        {
+            let mut slot = self.download_progress.lock().unwrap();
+            if slot.is_some() {
+                return Err("A download is already in progress".to_owned());
+            }
+            self.download_cancel.store(false, Ordering::Release);
+            *slot = Some(DownloadProgress {
+                item: "sherpa-onnx (GigaAM)".to_owned(),
+                received_bytes: 0,
+                total_bytes: asset.size_mb * 1024 * 1024,
+            });
+        }
         self.emit_current();
 
         let this = Arc::clone(self);
@@ -2722,22 +3060,17 @@ impl AppBackend {
         if !platform::is_allowed_release_url(&download_url) {
             return Err("Refusing update download from untrusted host".to_owned());
         }
-        if let Some(ref url) = sha256_url {
-            if !platform::is_allowed_release_url(url) {
-                return Err("Refusing checksum download from untrusted host".to_owned());
+        let sha256_url = match sha256_url {
+            Some(url) if platform::is_allowed_release_url(&url) => url,
+            Some(_) => return Err("Refusing checksum download from untrusted host".to_owned()),
+            None => {
+                return Err("Missing SHA-256 checksum URL for automatic update install".to_owned())
             }
-        }
-        let clean_name = Path::new(asset_name.trim())
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_os_string()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if clean_name.len() != 1 || asset_name.contains('/') || asset_name.contains('\\') {
+        };
+        let safe_file_name = asset_name.trim().to_owned();
+        if !platform::is_safe_asset_name(&safe_file_name) {
             return Err("Invalid update asset file name".to_owned());
         }
-        let safe_file_name = clean_name[0].to_string_lossy().into_owned();
 
         {
             let mut prog = self.download_progress.lock().unwrap();
@@ -2764,6 +3097,7 @@ impl AppBackend {
 
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(600))
+                .redirect(platform::release_download_redirect_policy())
                 .user_agent(format!("voxi-desktop/{}", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map_err(|e| format!("Update HTTP client failed: {e}"))?;
@@ -2815,24 +3149,22 @@ impl AppBackend {
             out.flush().map_err(|e| e.to_string())?;
             drop(out);
 
-            if let Some(ref url) = sha256_url {
-                let sha_resp = client
-                    .get(url)
-                    .send()
-                    .map_err(|e| format!("Failed to download SHA-256 checksum: {e}"))?;
-                if !sha_resp.status().is_success() {
-                    return Err(format!(
-                        "Checksum download returned HTTP {}",
-                        sha_resp.status()
-                    ));
-                }
-                let sha_text = sha_resp.text().unwrap_or_default();
-                let expected = platform::parse_sha256_text(&sha_text)
-                    .ok_or_else(|| "Invalid SHA-256 checksum file format".to_owned())?;
-                let actual = format!("{:x}", hasher.finalize());
-                if actual != expected {
-                    return Err("SHA-256 verification failed".to_owned());
-                }
+            let sha_resp = client
+                .get(&sha256_url)
+                .send()
+                .map_err(|e| format!("Failed to download SHA-256 checksum: {e}"))?;
+            if !sha_resp.status().is_success() {
+                return Err(format!(
+                    "Checksum download returned HTTP {}",
+                    sha_resp.status()
+                ));
+            }
+            let sha_text = sha_resp.text().unwrap_or_default();
+            let expected = platform::parse_sha256_text(&sha_text)
+                .ok_or_else(|| "Invalid SHA-256 checksum file format".to_owned())?;
+            let actual = format!("{:x}", hasher.finalize());
+            if actual != expected {
+                return Err("SHA-256 verification failed".to_owned());
             }
 
             fs::rename(&part_path, &staged_path).map_err(|e| e.to_string())?;
@@ -2963,8 +3295,10 @@ impl AppBackend {
         }
 
         self.server_manager.stop();
+        self.universal_manager.unload();
 
         let mut current_settings = self.settings.lock().unwrap().clone();
+        let mut settings_changed = false;
         let mut active_model_removed = false;
 
         for target in targets {
@@ -2973,6 +3307,10 @@ impl AppBackend {
                     self.assets
                         .remove_model(model)
                         .map_err(|e| format!("Failed to delete model {}: {e}", model.id_str()))?;
+                    current_settings
+                        .engine_models
+                        .retain(|_, selected| *selected != model);
+                    settings_changed = true;
                     if current_settings.model_id == model {
                         active_model_removed = true;
                     }
@@ -3012,6 +3350,20 @@ impl AppBackend {
                                 let _ = fs::remove_dir_all(&film);
                             }
                             if let Some(id_str) = entry.file_name().to_str() {
+                                if let Ok(conv_id) = ConversationId::parse(id_str) {
+                                    let mut shots = self.load_screenshots(id_str);
+                                    let mut touched = false;
+                                    for shot in &mut shots {
+                                        if shot.filmstrip_path.is_some() {
+                                            shot.filmstrip_path = None;
+                                            touched = true;
+                                        }
+                                    }
+                                    if touched {
+                                        let doc = ScreenshotsV1::new(conv_id, shots);
+                                        let _ = self.save_screenshots_doc(id_str, &doc);
+                                    }
+                                }
                                 self.refresh_recording_storage_bytes(id_str);
                             }
                         }
@@ -3029,20 +3381,30 @@ impl AppBackend {
             {
                 current_settings.model_id = fallback;
             }
+        }
+        if settings_changed {
             return self.update_settings(current_settings);
         }
 
         Ok(self.refresh_preflight())
     }
 
-    pub fn selected_transcript_markdown(&self) -> Result<String, String> {
-        let id = self
-            .selected_id
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "No recording selected".to_owned())?;
+    fn resolve_target_id(&self, conversation_id: Option<&str>) -> Result<String, String> {
+        let id = match conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => explicit.to_owned(),
+            None => self
+                .selected_id
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "No recording selected".to_owned())?,
+        };
         ConversationId::parse(&id).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn transcript_markdown_for(&self, conversation_id: Option<&str>) -> Result<String, String> {
+        let id = self.resolve_target_id(conversation_id)?;
         let md_path = self.recording_dir(&id).join("transcript.md");
         if md_path.exists() {
             return fs::read_to_string(md_path).map_err(|e| e.to_string());
@@ -3055,13 +3417,7 @@ impl AppBackend {
     }
 
     pub fn selected_analysis_markdown(&self) -> Result<String, String> {
-        let id = self
-            .selected_id
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "No recording selected".to_owned())?;
-        ConversationId::parse(&id).map_err(|e| e.to_string())?;
+        let id = self.resolve_target_id(None)?;
         let ui_lang = self.settings.lock().unwrap().ui_language.clone();
         if let Some(analysis) = self.load_analysis(&id) {
             return Ok(ai::render_analysis_markdown(&analysis, &ui_lang));
@@ -3070,17 +3426,14 @@ impl AppBackend {
         if md_path.exists() {
             return fs::read_to_string(md_path).map_err(|e| e.to_string());
         }
+        if let Some(primary) = self.load_notes(&id).into_iter().next() {
+            return Ok(primary.markdown);
+        }
         Err("No AI analysis exists for this recording yet".to_owned())
     }
 
     pub fn selected_full_note_markdown(&self) -> Result<String, String> {
-        let id = self
-            .selected_id
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "No recording selected".to_owned())?;
-        ConversationId::parse(&id).map_err(|e| e.to_string())?;
+        let id = self.resolve_target_id(None)?;
         let ui_lang = self.settings.lock().unwrap().ui_language.clone();
         let is_en = ui_lang.eq_ignore_ascii_case("en");
         let title = self
@@ -3094,10 +3447,11 @@ impl AppBackend {
             .or_else(|| {
                 let md_path = self.recording_dir(&id).join("analysis.md");
                 fs::read_to_string(md_path).ok()
-            });
+            })
+            .or_else(|| self.load_notes(&id).into_iter().next().map(|n| n.markdown));
 
         let Some(analysis_body) = analysis_md.filter(|s| !s.trim().is_empty()) else {
-            return self.selected_transcript_markdown();
+            return self.transcript_markdown_for(Some(&id));
         };
 
         let transcript_heading = if is_en {
@@ -3148,14 +3502,8 @@ impl AppBackend {
         Ok(target)
     }
 
-    pub fn selected_result_folder(&self) -> Result<PathBuf, String> {
-        let id = self
-            .selected_id
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "No recording selected".to_owned())?;
-        ConversationId::parse(&id).map_err(|e| e.to_string())?;
+    pub fn result_folder_for(&self, conversation_id: Option<&str>) -> Result<PathBuf, String> {
+        let id = self.resolve_target_id(conversation_id)?;
         let dir = self.recording_dir(&id);
         if !dir.exists() {
             return Err("Recording folder does not exist".to_owned());
@@ -3214,21 +3562,11 @@ impl AppBackend {
             Some(custom) => PathBuf::from(custom),
             None => self.data_root.join("obsidian-export"),
         };
-        let conn = self.db.lock().unwrap();
-        graph::export_obsidian_vault(
-            &conn,
-            &self.data_root.join(RECORDINGS_DIR),
-            &dir,
-            conversation_id.as_deref(),
-        )
-    }
-
-    pub fn open_directory(&self, path: String) -> Result<(), String> {
-        let dir = PathBuf::from(path.trim());
-        if !dir.is_dir() {
-            return Err("Folder does not exist".to_owned());
-        }
-        platform::reveal_folder(&dir)
+        let export_data = {
+            let conn = self.db.lock().unwrap();
+            graph::collect_obsidian_export_data(&conn, conversation_id.as_deref())?
+        };
+        graph::write_obsidian_export_data(export_data, &self.data_root.join(RECORDINGS_DIR), &dir)
     }
 
     pub fn diagnostics_report(&self) -> String {
@@ -3412,6 +3750,7 @@ impl AppBackend {
         id: &str,
         title: &str,
         turns: &[TranscriptTurn],
+        run_hook: bool,
     ) -> Result<(), String> {
         let conv_id = ConversationId::parse(id).map_err(|e| e.to_string())?;
         let dir = self.recording_dir(id);
@@ -3430,6 +3769,9 @@ impl AppBackend {
         {
             let conn = self.db.lock().unwrap();
             let _ = graph::index_conversation_transcript(&conn, id, title, turns);
+        }
+        if !run_hook {
+            return Ok(());
         }
         let (hook_enabled, hook_path) = {
             let s = self.settings.lock().unwrap();
@@ -3635,14 +3977,7 @@ impl AppBackend {
 
         let rec_dir = self.recording_dir(&conversation_id);
         let remove_rel = |rel: &str| {
-            let rel_path = Path::new(rel);
-            let is_safe = !rel.is_empty()
-                && !rel_path.is_absolute()
-                && rel_path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)));
-            if is_safe {
-                let target = rec_dir.join(rel_path);
+            if let Ok(target) = resolve_safe_recording_path(&rec_dir, rel) {
                 if target.is_file() {
                     let _ = fs::remove_file(&target);
                 }
@@ -3670,9 +4005,8 @@ impl AppBackend {
             .into_iter()
             .find(|s| s.id == screenshot_id)
             .ok_or_else(|| "Screenshot not found".to_owned())?;
-        let img_path = self
-            .recording_dir(conversation_id)
-            .join(&entry.relative_path);
+        let rec_dir = self.recording_dir(conversation_id);
+        let img_path = resolve_safe_recording_path(&rec_dir, &entry.relative_path)?;
         let bytes = fs::read(&img_path).map_err(|e| format!("Read screenshot image: {e}"))?;
         flatten_annotated_image(&bytes, &entry.annotations, None)
     }
@@ -3703,13 +4037,13 @@ impl AppBackend {
         let mut settings = self.settings.lock().unwrap().clone();
         self.ensure_managed_llama_running(&mut settings.ai, settings.backend)?;
 
-        let mut entries = self.load_screenshots(&conversation_id);
-        let Some(entry) = entries.iter().find(|s| s.id == screenshot_id) else {
-            return Err("Screenshot not found".to_owned());
-        };
-        let img_path = self
-            .recording_dir(&conversation_id)
-            .join(&entry.relative_path);
+        let rec_dir = self.recording_dir(&conversation_id);
+        let entry = self
+            .load_screenshots(&conversation_id)
+            .into_iter()
+            .find(|s| s.id == screenshot_id)
+            .ok_or_else(|| "Screenshot not found".to_owned())?;
+        let img_path = resolve_safe_recording_path(&rec_dir, &entry.relative_path)?;
         let raw_bytes = fs::read(&img_path).map_err(|e| format!("Read screenshot image: {e}"))?;
         // Always bake destructive redactions + annotations before any VLM upload.
         let flattened = flatten_annotated_jpeg(&raw_bytes, &entry.annotations, Some(1024), 82)?;
@@ -3730,15 +4064,31 @@ impl AppBackend {
             &settings.ui_language,
         )?;
 
-        if let Some(target) = entries.iter_mut().find(|s| s.id == screenshot_id) {
+        // Re-check recording existence and reload screenshots.json after VLM I/O
+        // so concurrent annotations/status edits are preserved.
+        let still_exists: bool = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM recordings WHERE id = ?1)",
+                params![conversation_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !still_exists {
+            return Ok(self.emit_current());
+        }
+        let mut fresh_entries = self.load_screenshots(&conversation_id);
+        if let Some(target) = fresh_entries.iter_mut().find(|s| s.id == screenshot_id) {
             target.caption = Some(description);
             target.pinned = true;
             if target.status != ScreenshotStatus::Promoted {
                 self.promote_entry_file(&conversation_id, target)?;
             }
+            let doc = ScreenshotsV1::new(conv_id, fresh_entries);
+            self.save_screenshots_doc(&conversation_id, &doc)?;
         }
-        let doc = ScreenshotsV1::new(conv_id, entries);
-        self.save_screenshots_doc(&conversation_id, &doc)?;
         Ok(self.emit_current())
     }
 
@@ -3795,7 +4145,7 @@ impl AppBackend {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}.jpg", entry.id));
         let dst = shots_dir.join(&file_name);
-        let src = rec_dir.join(&entry.relative_path);
+        let src = resolve_safe_recording_path(&rec_dir, &entry.relative_path)?;
         if src != dst && src.is_file() && !dst.is_file() {
             fs::copy(&src, &dst).map_err(|e| e.to_string())?;
         }
@@ -3979,27 +4329,6 @@ impl AppBackend {
         Ok(())
     }
 
-    fn upsert_analysis_row(&self, analysis: &AnalysisV1) -> Result<(), String> {
-        let payload_json = serde_json::to_string(analysis).map_err(|e| e.to_string())?;
-        self.db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR REPLACE INTO analyses (conversation_id, generated_at_ms, model, title, summary, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    analysis.conversation_id.to_string(),
-                    analysis.generated_at_ms,
-                    analysis.model,
-                    analysis.title,
-                    analysis.summary,
-                    payload_json
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     fn load_notes(&self, id: &str) -> Vec<AnalysisNoteV1> {
         if ConversationId::parse(id).is_err() {
             return Vec::new();
@@ -4168,7 +4497,9 @@ impl AppBackend {
             .map(|row| {
                 let dir = self.recording_dir(&row.id);
                 let has_transcript = dir.join("transcript.json").exists();
-                let has_analysis_file = row.has_analysis || dir.join("analysis.json").exists();
+                let has_analysis_file = row.has_analysis
+                    || dir.join("analysis.json").exists()
+                    || notes_json_has_entries(&dir);
                 RecordingSummary {
                     conversation_id: row.id,
                     title: row.title.unwrap_or_else(|| "Запись".to_owned()),
@@ -4235,34 +4566,42 @@ impl AppBackend {
                 .unwrap_or(false);
             if already_recorded || item.state == voxi_storage::RecoveryState::Empty {
                 let _ = fs::remove_dir_all(&item.root);
+                let _ = fs::remove_dir_all(self.data_root.join(SPOOL_VISUAL_DIR).join(&id_str));
                 continue;
             }
-            let manifest_path = item.root.join("manifest.json");
-            let manifest = fs::read(&manifest_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<voxi_domain::ManifestV1>(&bytes).ok());
-            let Some(manifest) = manifest else {
+            let Ok(storage_sealed) = voxi_storage::seal_recovered(&item) else {
                 continue;
             };
             let sealed = voxi_recorder::SealedConversation {
                 conversation_id: item.conversation_id,
-                root: item.root.clone(),
-                manifest,
+                root: storage_sealed.root,
+                manifest: storage_sealed.manifest,
             };
+            let earliest_ms = sealed
+                .manifest
+                .artifacts
+                .iter()
+                .filter_map(|art| fs::metadata(item.root.join(&art.relative_path)).ok())
+                .filter_map(|m| m.modified().ok())
+                .filter_map(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .min()
+                .unwrap_or_else(now_unix_ms);
             if let Ok(materialized) = materialize_dual_track(&sealed, &recordings_root) {
-                let created_ms = now_unix_ms();
-                let title = self.default_recording_title(created_ms, &ui_lang);
+                let title = self.default_recording_title(earliest_ms, &ui_lang);
                 let storage_bytes = materialized.microphone.bytes + materialized.system.bytes;
                 let _ = self.upsert_recording_row(
                     &id_str,
                     &title,
-                    created_ms,
+                    earliest_ms,
                     materialized.duration_ms,
                     "recorded",
                     storage_bytes,
                     None,
                 );
                 let _ = fs::remove_dir_all(&item.root);
+                let _ = fs::remove_dir_all(self.data_root.join(SPOOL_VISUAL_DIR).join(&id_str));
+                self.invalidate_recordings_cache();
             }
         }
     }
@@ -4343,9 +4682,9 @@ pub(crate) fn write_notes_export_dir(
             let out_path = dest_dir.join(&fname);
             let content = format!(
                 "---\ntitle: \"{}\"\nmeeting: \"{}\"\nmodel: \"{}\"\n---\n\n{}\n",
-                note.title.replace('"', "\\\""),
-                title.replace('"', "\\\""),
-                note.model.replace('"', "\\\""),
+                graph::escape_yaml_quoted(&note.title),
+                graph::escape_yaml_quoted(title),
+                graph::escape_yaml_quoted(&note.model),
                 note.markdown.trim()
             );
             fs::write(&out_path, content)
@@ -4361,19 +4700,7 @@ pub(crate) fn write_notes_export_dir(
 }
 
 pub(crate) fn format_ymd_utc(unix_ms: i64) -> String {
-    let days = (unix_ms / 1_000).div_euclid(86_400);
-    // Howard Hinnant's civil_from_days algorithm (UTC YYYY-MM-DD)
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02}")
+    graph::format_date_iso(unix_ms)
 }
 
 fn sanitize_folder_segment(raw: &str) -> String {
@@ -4481,7 +4808,9 @@ mod tests {
                 text: "Привет, обсудим план".to_owned(),
             },
         ];
-        backend.save_transcript_files(&id, "Синк", &turns).unwrap();
+        backend
+            .save_transcript_files(&id, "Синк", &turns, false)
+            .unwrap();
         backend
             .rename_speaker(id.clone(), "Собеседник 1".to_owned(), "Алексей".to_owned())
             .unwrap();

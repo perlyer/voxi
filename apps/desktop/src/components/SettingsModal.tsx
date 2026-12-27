@@ -28,8 +28,8 @@ import {
 export { AI_PRESETS, aiProfileKey, findAiPreset, recordRecentModel, type AiPreset };
 import { getStrings } from "../i18n";
 import {
+  APP_VERSION,
   ASR_MODELS,
-  DEFAULT_AI_TEMPLATES,
   DEFAULT_SCREEN_CAPTURE_SETTINGS,
   DEFAULT_SHORTCUTS_SETTINGS,
   defaultAiTemplatesForLang,
@@ -87,6 +87,7 @@ import {
 } from "./icons";
 import { AiModelPicker } from "./AiModelPicker";
 import { SelectMenu } from "./SelectMenu";
+import { MicSelectors, sherpaEstimatedSizeMb } from "./settingsShared";
 
 export type SettingsCategory =
   | "speech"
@@ -160,12 +161,6 @@ function KeyCombo({ keys }: { keys: readonly string[] }) {
 const CUSTOM_AI_MODEL_VALUE = "__voxi_custom_model__";
 const VOXI_GITHUB_URL = "https://github.com/perlyer/Voxi";
 
-function sherpaEstimatedSizeMb(platform: string): number {
-  if (platform === "windows") return 30;
-  if (platform === "linux") return 27;
-  return 20;
-}
-
 export interface SettingsModalProps {
   view: DesktopViewState;
   pendingDownload: boolean;
@@ -214,7 +209,7 @@ export function SettingsModal({
   }, [initialCategory]);
   const [draft, setDraft] = useState<AppSettings>(() => ({
     ...view.settings,
-    asr_engine: view.settings.asr_engine ?? "whisper",
+    asr_engine: view.settings.asr_engine ?? "universal",
     screen_capture: {
       ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
       ...(view.settings.screen_capture ?? {}),
@@ -229,6 +224,22 @@ export function SettingsModal({
       DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
   );
   const [excludedAppInput, setExcludedAppInput] = useState("");
+  const [diskBudgetText, setDiskBudgetText] = useState(() =>
+    String(view.settings.screen_capture?.disk_budget_mb ?? 500),
+  );
+  const [retentionDaysText, setRetentionDaysText] = useState(() =>
+    String(view.settings.screen_capture?.filmstrip_retention_days ?? 14),
+  );
+  const [ruleKeywordsText, setRuleKeywordsText] = useState<Record<string, string>>(
+    () => {
+      const map: Record<string, string> = {};
+      for (const rule of view.settings.ai.project_rules ?? []) {
+        map[rule.id] = rule.match_keywords.join(", ");
+      }
+      return map;
+    },
+  );
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [aiCheck, setAiCheck] = useState<AiConnectionCheck | null>(null);
   const [testingAi, setTestingAi] = useState(false);
   const [startingLlama, setStartingLlama] = useState(false);
@@ -247,7 +258,7 @@ export function SettingsModal({
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     () =>
       (view.settings.ai.templates && view.settings.ai.templates[0]?.id) ??
-      DEFAULT_AI_TEMPLATES[0].id,
+      defaultAiTemplatesForLang(view.settings.ui_language)[0].id,
   );
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(
     () => view.settings.ai.project_rules?.[0]?.id ?? null,
@@ -350,6 +361,15 @@ export function SettingsModal({
       next.screen_capture?.excluded_apps ??
         DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
     );
+    setDiskBudgetText(String(next.screen_capture?.disk_budget_mb ?? 500));
+    setRetentionDaysText(
+      String(next.screen_capture?.filmstrip_retention_days ?? 14),
+    );
+    const nextKeywordsMap: Record<string, string> = {};
+    for (const rule of next.ai.project_rules ?? []) {
+      nextKeywordsMap[rule.id] = rule.match_keywords.join(", ");
+    }
+    setRuleKeywordsText(nextKeywordsMap);
     if (next.ai.templates && next.ai.templates.length > 0) {
       setSelectedTemplateId(next.ai.templates[next.ai.templates.length - 1].id);
     }
@@ -442,6 +462,7 @@ export function SettingsModal({
   const [deletingStorage, setDeletingStorage] = useState(false);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const cleanupDialogRef = useRef<HTMLDivElement>(null);
   const aiTestSeqRef = useRef(0);
   const autoFetchTimerRef = useRef<number | null>(null);
   const probedLocalUrlsRef = useRef<Set<string>>(new Set());
@@ -450,12 +471,12 @@ export function SettingsModal({
   draftAiRef.current = draft.ai;
   const prevSyncedRef = useRef({
     model_id: view.settings.model_id,
-    asr_engine: view.settings.asr_engine ?? "whisper",
+    asr_engine: view.settings.asr_engine ?? "universal",
     managed_gguf_path: view.settings.ai.managed_gguf_path,
   });
 
   useEffect(() => {
-    const nextEngine = view.settings.asr_engine ?? "whisper";
+    const nextEngine = view.settings.asr_engine ?? "universal";
     const prev = prevSyncedRef.current;
     const modelChanged = view.settings.model_id !== prev.model_id;
     const engineChanged = nextEngine !== prev.asr_engine;
@@ -565,7 +586,7 @@ export function SettingsModal({
   };
 
   const selectAsrEngine = (nextEngine: AsrEngine) => {
-    const currentEngine: AsrEngine = draft.asr_engine ?? "whisper";
+    const currentEngine: AsrEngine = draft.asr_engine ?? "universal";
     if (currentEngine === nextEngine) return;
     const savedForNext = draft.engine_models?.[nextEngine];
     const savedInstalled =
@@ -738,6 +759,7 @@ export function SettingsModal({
                   : probe.models[0],
               api_key: existing?.api_key ?? "",
               cached_models: probe.models,
+              verified: true,
             };
           }
           return {
@@ -803,9 +825,12 @@ export function SettingsModal({
         probedLocalUrlsRef.current.delete(
           nextBaseUrl.replace(/\/+$/, "").toLowerCase(),
         );
+        const filename = effectiveGgufPath.split(/[/\\]/).pop() ?? "";
+        const inferredModel = filename.replace(/\.gguf$/i, "").trim();
         updateAi({
           provider: "local",
           base_url: nextBaseUrl,
+          model: draft.ai.model.trim() || inferredModel || "local-model",
           managed_gguf_path: effectiveGgufPath,
         });
       }
@@ -961,6 +986,59 @@ export function SettingsModal({
     setExcludedApps((prev) => prev.filter((item) => item !== appName));
   };
 
+  const clampInt = (raw: string, min: number, max: number, fallback: number) => {
+    const parsed = Math.round(Number(raw.trim()));
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(max, Math.max(min, parsed));
+  };
+
+  const parseKeywords = (raw: string): string[] =>
+    raw
+      .split(",")
+      .map((k) => k.trim())
+      .filter((k) => k.length > 0);
+
+  const initialSnapshotRef = useRef<string | null>(null);
+  if (initialSnapshotRef.current === null) {
+    initialSnapshotRef.current = JSON.stringify({
+      draft,
+      vocabText: view.settings.custom_vocabulary.join(", "),
+      excludedApps:
+        view.settings.screen_capture?.excluded_apps ??
+        DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
+      excludedAppInput: "",
+      diskBudgetText: String(view.settings.screen_capture?.disk_budget_mb ?? 500),
+      retentionDaysText: String(
+        view.settings.screen_capture?.filmstrip_retention_days ?? 14,
+      ),
+      ruleKeywordsText: Object.fromEntries(
+        (view.settings.ai.project_rules ?? []).map((r) => [
+          r.id,
+          r.match_keywords.join(", "),
+        ]),
+      ),
+    });
+  }
+
+  const currentSnapshot = JSON.stringify({
+    draft,
+    vocabText,
+    excludedApps,
+    excludedAppInput,
+    diskBudgetText,
+    retentionDaysText,
+    ruleKeywordsText,
+  });
+  const hasChanges = currentSnapshot !== initialSnapshotRef.current;
+
+  const requestClose = () => {
+    if (hasChanges) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onClose();
+  };
+
   const saveAndClose = async () => {
     const custom_vocabulary = vocabText
       .split(/[\n,;]+/)
@@ -968,9 +1046,15 @@ export function SettingsModal({
       .filter((item) => item.length > 0);
     const pendingExcluded = parseExcludedTokens(excludedAppInput);
     const excluded_apps = mergeExcludedApps(excludedApps, pendingExcluded);
-    const currentEngine: AsrEngine = draft.asr_engine ?? "whisper";
+    const currentEngine: AsrEngine = draft.asr_engine ?? "universal";
+    const resolvedRules = (draft.ai.project_rules ?? []).map((rule) =>
+      rule.id in ruleKeywordsText
+        ? { ...rule, match_keywords: parseKeywords(ruleKeywordsText[rule.id]) }
+        : rule,
+    );
     const finalAi: AiSettings = {
       ...draft.ai,
+      project_rules: resolvedRules,
       profiles: withSnapshottedProfile(draft.ai, aiCheck?.models),
       recent_models:
         draft.ai.provider !== "disabled"
@@ -981,6 +1065,8 @@ export function SettingsModal({
       ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
       ...(draft.screen_capture ?? {}),
       excluded_apps,
+      disk_budget_mb: clampInt(diskBudgetText, 50, 10000, 500),
+      filmstrip_retention_days: clampInt(retentionDaysText, 1, 365, 14),
     };
     const autoCheckUpdates = draft.auto_check_updates ?? true;
     const autoInstallUpdates = autoCheckUpdates
@@ -1002,6 +1088,7 @@ export function SettingsModal({
         custom_vocabulary,
       });
       if (ok !== false) {
+        setConfirmDiscardOpen(false);
         onClose();
       }
     } catch {
@@ -1037,19 +1124,32 @@ export function SettingsModal({
           }
           return;
         }
+        if (confirmDiscardOpen) {
+          setConfirmDiscardOpen(false);
+          return;
+        }
+        if (hasChanges) {
+          setConfirmDiscardOpen(true);
+          return;
+        }
         onClose();
         return;
       }
-      if (event.key === "Tab" && !cleanupOpen && dialogRef.current) {
+      if (event.key === "Tab") {
+        const container = cleanupOpen ? cleanupDialogRef.current : dialogRef.current;
+        if (!container) return;
         const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
+          container.querySelectorAll<HTMLElement>(
             'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
           ),
         ).filter((el) => el.offsetParent !== null);
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (event.shiftKey && document.activeElement === first) {
+        if (!container.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && document.activeElement === first) {
           event.preventDefault();
           last.focus();
         } else if (!event.shiftKey && document.activeElement === last) {
@@ -1060,7 +1160,7 @@ export function SettingsModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, cleanupOpen, deletingStorage]);
+  }, [onClose, cleanupOpen, deletingStorage, confirmDiscardOpen, hasChanges]);
 
   const backendOptions: Array<{ value: BackendMode; label: string }> =
     view.engine.platform === "macos"
@@ -1199,7 +1299,7 @@ export function SettingsModal({
     { id: "assistant", label: s.categories.assistant, icon: <IconCpu /> },
   ];
 
-  const currentVersion = updateInfo?.current_version ?? "0.5.0";
+  const currentVersion = updateInfo?.current_version ?? APP_VERSION;
 
   return (
     <div
@@ -1208,7 +1308,7 @@ export function SettingsModal({
       aria-modal="true"
       aria-label={s.dialogLabel}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !cleanupOpen) onClose();
+        if (e.target === e.currentTarget && !cleanupOpen) requestClose();
       }}
     >
       <div className="modal-card modal-card--settings" ref={dialogRef}>
@@ -1219,7 +1319,7 @@ export function SettingsModal({
             className="modal-close-btn"
             aria-label={s.closeLabel}
             title={s.closeTitle}
-            onClick={onClose}
+            onClick={requestClose}
           >
             <IconClose />
           </button>
@@ -1579,6 +1679,7 @@ export function SettingsModal({
                                     setDraft({
                                       ...draft,
                                       model_id: m.id,
+                                      custom_gguf_model_path: null,
                                       engine_models: {
                                         ...(draft.engine_models ?? {}),
                                         [activeEngine]: m.id,
@@ -1700,56 +1801,23 @@ export function SettingsModal({
                 {audioInputs.length > 0 && (
                   <section className="settings-card">
                     <h3>{s.micHeading}</h3>
-                    <div className="settings-grid-2">
-                      <div className="settings-field">
-                        <span>{s.micPreferredLabel}</span>
-                        <SelectMenu
-                          ariaLabel={s.micPreferredLabel}
-                          value={draft.preferred_microphone ?? ""}
-                          options={[
-                            { value: "", label: s.micSystemDefault },
-                            ...audioInputs.map((d) => ({
-                              value: d.id,
-                              label: d.is_bluetooth ? `${d.name} (Bluetooth)` : d.name,
-                            })),
-                          ]}
-                          onChange={(val) =>
-                            setDraft({
-                              ...draft,
-                              preferred_microphone: val || null,
-                            })
-                          }
-                        />
-                      </div>
-
-                      {view.engine.platform === "macos" && (
-                        <div className="settings-field">
-                          <span>{s.micClamshellLabel}</span>
-                          <SelectMenu
-                            ariaLabel={s.micClamshellLabel}
-                            value={draft.clamshell_microphone ?? ""}
-                            options={[
-                              { value: "", label: s.micSystemDefault },
-                              ...audioInputs.map((d) => ({
-                                value: d.id,
-                                label: d.is_bluetooth ? `${d.name} (Bluetooth)` : d.name,
-                              })),
-                            ]}
-                            onChange={(val) =>
-                              setDraft({
-                                ...draft,
-                                clamshell_microphone: val || null,
-                              })
-                            }
-                          />
-                        </div>
-                      )}
-                    </div>
-                    {activeMicIsBluetooth && (
-                      <p className="settings-ai-status is-warn" role="status">
-                        {s.micBluetoothWarning}
-                      </p>
-                    )}
+                    <MicSelectors
+                      audioInputs={audioInputs}
+                      platform={view.engine.platform}
+                      preferredMicrophone={draft.preferred_microphone}
+                      clamshellMicrophone={draft.clamshell_microphone}
+                      preferredLabel={s.micPreferredLabel}
+                      clamshellLabel={s.micClamshellLabel}
+                      systemDefaultLabel={s.micSystemDefault}
+                      bluetoothWarning={s.micBluetoothWarning}
+                      showBluetoothWarning={activeMicIsBluetooth}
+                      onChangePreferred={(val) =>
+                        setDraft({ ...draft, preferred_microphone: val })
+                      }
+                      onChangeClamshell={(val) =>
+                        setDraft({ ...draft, clamshell_microphone: val })
+                      }
+                    />
                   </section>
                 )}
               </>
@@ -2030,9 +2098,7 @@ export function SettingsModal({
                                   ? s.aiTesting
                                   : aiCheck?.ok
                                     ? aiCheck.message
-                                    : draft.ui_language === "en"
-                                      ? "Connection error"
-                                      : "Ошибка подключения"}
+                                    : s.aiConnectionError}
                               </span>
                             </span>
                           )}
@@ -2082,9 +2148,7 @@ export function SettingsModal({
                                   ? s.aiTesting
                                   : aiCheck?.ok
                                     ? aiCheck.message
-                                    : draft.ui_language === "en"
-                                      ? "Connection error"
-                                      : "Ошибка подключения"}
+                                    : s.aiConnectionError}
                               </span>
                             </span>
                           )}
@@ -2299,7 +2363,9 @@ export function SettingsModal({
               const templates: AiTemplate[] =
                 draft.ai.templates && draft.ai.templates.length > 0
                   ? draft.ai.templates
-                  : DEFAULT_AI_TEMPLATES.map((t) => ({ ...t }));
+                  : defaultAiTemplatesForLang(draft.ui_language).map((t) => ({
+                      ...t,
+                    }));
               const activeTpl =
                 templates.find((t) => t.id === selectedTemplateId) ??
                 templates[0];
@@ -2545,6 +2611,10 @@ export function SettingsModal({
                               auto_export: true,
                             };
                             updateRules([...projectRules, created]);
+                            setRuleKeywordsText((prev) => ({
+                              ...prev,
+                              [id]: "",
+                            }));
                             setSelectedRuleId(id);
                           }}
                         >
@@ -2625,18 +2695,46 @@ export function SettingsModal({
                                 <input
                                   type="text"
                                   placeholder={s.aiRuleKeywordsPlaceholder}
-                                  value={activeRule.match_keywords.join(", ")}
-                                  onChange={(e) =>
-                                    patchActiveRule({
-                                      match_keywords: e.target.value
-                                        .split(",")
-                                        .map((k) => k.trim())
-                                        .filter((k) => k.length > 0),
-                                    })
+                                  value={
+                                    ruleKeywordsText[activeRule.id] ??
+                                    activeRule.match_keywords.join(", ")
                                   }
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    setRuleKeywordsText((prev) => ({
+                                      ...prev,
+                                      [activeRule.id]: raw,
+                                    }));
+                                  }}
+                                  onBlur={(e) => {
+                                    const parsed = parseKeywords(e.target.value);
+                                    setRuleKeywordsText((prev) => ({
+                                      ...prev,
+                                      [activeRule.id]: parsed.join(", "),
+                                    }));
+                                    patchActiveRule({
+                                      match_keywords: parsed,
+                                    });
+                                  }}
                                 />
                               </label>
                             </div>
+
+                            <label className="settings-toggle">
+                              <span>
+                                <strong>{s.aiRuleEnabledLabel}</strong>
+                              </span>
+                              <input
+                                type="checkbox"
+                                className="settings-switch"
+                                checked={activeRule.enabled}
+                                onChange={(e) =>
+                                  patchActiveRule({
+                                    enabled: e.target.checked,
+                                  })
+                                }
+                              />
+                            </label>
 
                             <div className="settings-field">
                               <span>{s.aiRuleTemplatesLabel}</span>
@@ -3172,17 +3270,20 @@ export function SettingsModal({
                           type="number"
                           min={50}
                           max={10000}
-                          value={draft.screen_capture?.disk_budget_mb ?? 500}
-                          onChange={(e) =>
+                          value={diskBudgetText}
+                          onChange={(e) => setDiskBudgetText(e.target.value)}
+                          onBlur={(e) => {
+                            const next = clampInt(e.target.value, 50, 10000, 500);
+                            setDiskBudgetText(String(next));
                             setDraft((prev) => ({
                               ...prev,
                               screen_capture: {
                                 ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
                                 ...(prev.screen_capture ?? {}),
-                                disk_budget_mb: Math.max(50, Number(e.target.value) || 500),
+                                disk_budget_mb: next,
                               },
-                            }))
-                          }
+                            }));
+                          }}
                         />
                       </label>
                       <label className="settings-field">
@@ -3191,20 +3292,20 @@ export function SettingsModal({
                           type="number"
                           min={1}
                           max={365}
-                          value={draft.screen_capture?.filmstrip_retention_days ?? 14}
-                          onChange={(e) =>
+                          value={retentionDaysText}
+                          onChange={(e) => setRetentionDaysText(e.target.value)}
+                          onBlur={(e) => {
+                            const next = clampInt(e.target.value, 1, 365, 14);
+                            setRetentionDaysText(String(next));
                             setDraft((prev) => ({
                               ...prev,
                               screen_capture: {
                                 ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
                                 ...(prev.screen_capture ?? {}),
-                                filmstrip_retention_days: Math.max(
-                                  1,
-                                  Number(e.target.value) || 14,
-                                ),
+                                filmstrip_retention_days: next,
                               },
-                            }))
-                          }
+                            }));
+                          }}
                         />
                       </label>
                     </div>
@@ -3271,6 +3372,16 @@ export function SettingsModal({
                 { label: s.shortcutActions.redoMarkup, keys: [mod, shift, "Z"] },
               ];
 
+              const comboCounts = new Map<string, number>();
+              for (const row of globalRows) {
+                const norm = (shortcutsCfg[row.field] ?? "").trim().toLowerCase();
+                if (!norm) continue;
+                comboCounts.set(norm, (comboCounts.get(norm) ?? 0) + 1);
+              }
+              const duplicateCombo = Array.from(comboCounts.entries()).find(
+                ([, count]) => count > 1,
+              )?.[0];
+
               return (
                 <>
                   <section className="settings-card">
@@ -3312,8 +3423,16 @@ export function SettingsModal({
                     >
                       {globalRows.map((row) => {
                         const isRecordingThis = recordingShortcutKey === row.field;
+                        const norm = (shortcutsCfg[row.field] ?? "")
+                          .trim()
+                          .toLowerCase();
+                        const isDuplicate =
+                          norm !== "" && (comboCounts.get(norm) ?? 0) > 1;
                         return (
-                          <li key={row.field} className="shortcut-row">
+                          <li
+                            key={row.field}
+                            className={`shortcut-row${isDuplicate ? " is-duplicate" : ""}`}
+                          >
                             <span className="shortcut-row__label">
                               <span>{row.label}</span>
                               {row.requiresScreen && screenOff && (
@@ -3351,6 +3470,13 @@ export function SettingsModal({
                         );
                       })}
                     </ul>
+                    {duplicateCombo && (
+                      <p className="settings-ai-status is-warn" role="alert">
+                        {s.duplicateShortcutWarning(
+                          formatShortcutKeys(duplicateCombo, isMac).join(" + "),
+                        )}
+                      </p>
+                    )}
                   </section>
 
                   <section className="settings-card">
@@ -3800,6 +3926,38 @@ export function SettingsModal({
           </div>
         </div>
 
+        {confirmDiscardOpen && (
+          <div className="settings-unsaved-bar" role="alert">
+            <span>{s.unsavedTitle}</span>
+            <div className="settings-unsaved-bar__actions">
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={() => setConfirmDiscardOpen(false)}
+              >
+                {s.keepEditingBtn}
+              </button>
+              <button
+                type="button"
+                className="btn btn--danger btn--compact"
+                onClick={() => {
+                  setConfirmDiscardOpen(false);
+                  onClose();
+                }}
+              >
+                {s.discardBtn}
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary btn--compact"
+                onClick={() => void saveAndClose()}
+              >
+                {s.save}
+              </button>
+            </div>
+          </div>
+        )}
+
         <footer className="modal-footer modal-footer--split">
           <div className="modal-footer__meta">
             <span className="modal-version">
@@ -3826,7 +3984,7 @@ export function SettingsModal({
             <button
               type="button"
               className="btn btn--ghost"
-              onClick={onClose}
+              onClick={requestClose}
             >
               <span>{s.cancel}</span>
             </button>
@@ -3853,7 +4011,7 @@ export function SettingsModal({
               }
             }}
           >
-            <div className="cleanup-dialog">
+            <div className="cleanup-dialog" ref={cleanupDialogRef}>
               <header className="cleanup-dialog__head">
                 <div>
                   <h3>{s.cleanupTitle}</h3>

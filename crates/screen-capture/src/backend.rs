@@ -304,7 +304,7 @@ mod windows_capture {
                     rgbReserved: 0,
                 }],
             };
-            unsafe {
+            let dib_ok = unsafe {
                 GetDIBits(
                     hdc_mem,
                     hbmp,
@@ -313,7 +313,18 @@ mod windows_capture {
                     bgra.as_mut_ptr().cast(),
                     &mut bmi,
                     DIB_RGB_COLORS,
-                );
+                )
+            };
+            if dib_ok == 0 {
+                unsafe {
+                    SelectObject(hdc_mem, old);
+                    DeleteObject(hbmp);
+                    DeleteDC(hdc_mem);
+                    ReleaseDC(desktop, hdc_screen);
+                }
+                return Err(CaptureFrameError::Unavailable(
+                    "Windows GetDIBits failed".to_owned(),
+                ));
             }
         }
         unsafe {

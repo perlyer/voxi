@@ -44,7 +44,7 @@ public func voxiAppleIntelligenceGenerateImpl(
         let outcome = AppleAiOutcome()
         let sem = DispatchSemaphore(value: 0)
 
-        Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             defer { sem.signal() }
             do {
                 let session = LanguageModelSession(instructions: sysPrompt)
@@ -59,6 +59,7 @@ public func voxiAppleIntelligenceGenerateImpl(
 
         let waitRes = sem.wait(timeout: .now() + .seconds(90))
         if waitRes == .timedOut {
+            task.cancel()
             outError?.pointee = strdup("Apple Intelligence request timed out.")
             return -3
         }

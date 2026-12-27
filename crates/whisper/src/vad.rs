@@ -291,9 +291,10 @@ pub fn segment_speech(pcm_16k: &[i16], config: VadConfig) -> Vec<SpeechSegment> 
         })
         .collect();
 
-    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+    let mut raw_spans: Vec<(usize, usize, bool, bool)> = Vec::new();
     let mut in_speech = false;
     let mut speech_start = 0_usize;
+    let mut continued_from_cut = false;
     let mut silence_run = 0_usize;
 
     for (idx, &is_active) in active.iter().enumerate() {
@@ -306,17 +307,19 @@ pub fn segment_speech(pcm_16k: &[i16], config: VadConfig) -> Vec<SpeechSegment> 
         } else if is_active {
             silence_run = 0;
             if idx - speech_start + 1 >= max_segment_frames {
-                raw_spans.push((speech_start, idx + 1));
+                raw_spans.push((speech_start, idx + 1, continued_from_cut, true));
                 in_speech = false;
+                continued_from_cut = true;
             }
         } else {
             silence_run += 1;
             if silence_run >= min_silence_frames {
                 let end = idx + 1 - silence_run;
-                if end.saturating_sub(speech_start) >= min_speech_frames {
-                    raw_spans.push((speech_start, end));
+                if continued_from_cut || end.saturating_sub(speech_start) >= min_speech_frames {
+                    raw_spans.push((speech_start, end, continued_from_cut, false));
                 }
                 in_speech = false;
+                continued_from_cut = false;
                 silence_run = 0;
             }
         }
@@ -324,15 +327,23 @@ pub fn segment_speech(pcm_16k: &[i16], config: VadConfig) -> Vec<SpeechSegment> 
 
     if in_speech {
         let end = total_frames - silence_run;
-        if end.saturating_sub(speech_start) >= min_speech_frames {
-            raw_spans.push((speech_start, end));
+        if continued_from_cut || end.saturating_sub(speech_start) >= min_speech_frames {
+            raw_spans.push((speech_start, end, continued_from_cut, false));
         }
     }
 
     let mut segments = Vec::with_capacity(raw_spans.len());
-    for (start_frame, end_frame) in raw_spans {
-        let padded_start = start_frame.saturating_sub(pad_frames);
-        let padded_end = (end_frame + pad_frames).min(total_frames);
+    for (start_frame, end_frame, cut_start, cut_end) in raw_spans {
+        let padded_start = if cut_start {
+            start_frame
+        } else {
+            start_frame.saturating_sub(pad_frames)
+        };
+        let padded_end = if cut_end {
+            end_frame
+        } else {
+            (end_frame + pad_frames).min(total_frames)
+        };
         let start_sample = padded_start * FRAME_SAMPLES_16K;
         let end_sample = (padded_end * FRAME_SAMPLES_16K).min(pcm_16k.len());
         segments.push(SpeechSegment {
@@ -350,7 +361,7 @@ pub struct LiveVadTracker {
     carry_48k: Vec<f32>,
     pending_pcm: Vec<i16>,
     processed_frames: usize,
-    pre_roll: Vec<Vec<i16>>,
+    pre_roll: std::collections::VecDeque<Vec<i16>>,
     utterance_frames: Vec<i16>,
     utterance_start_frame: usize,
     active_speech_frames: usize,
@@ -365,7 +376,7 @@ impl LiveVadTracker {
             carry_48k: Vec::new(),
             pending_pcm: Vec::new(),
             processed_frames: 0,
-            pre_roll: Vec::new(),
+            pre_roll: std::collections::VecDeque::new(),
             utterance_frames: Vec::new(),
             utterance_start_frame: 0,
             active_speech_frames: 0,
@@ -417,9 +428,9 @@ impl LiveVadTracker {
                     self.utterance_frames.extend_from_slice(frame);
                 } else {
                     if self.pre_roll.len() >= pad_frames {
-                        self.pre_roll.remove(0);
+                        self.pre_roll.pop_front();
                     }
-                    self.pre_roll.push(frame.to_vec());
+                    self.pre_roll.push_back(frame.to_vec());
                 }
             } else {
                 self.utterance_frames.extend_from_slice(frame);

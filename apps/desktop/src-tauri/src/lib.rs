@@ -86,6 +86,7 @@ pub struct TrayController {
     quit_item: MenuItem<Wry>,
     idle_icon: Option<Image<'static>>,
     recording_icon: Option<Image<'static>>,
+    last_recording_icon: std::sync::atomic::AtomicBool,
     last_key: Mutex<Option<TrayRenderKey>>,
 }
 
@@ -333,12 +334,17 @@ pub fn sync_tray_and_window(app: &AppHandle, view: &DesktopViewState) {
         .set_text(if is_en { "Quit" } else { "Выйти" });
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if is_recording {
-            if let Some(icon) = ctrl.recording_icon.as_ref() {
-                let _ = tray.set_icon(Some(icon.clone()));
+        let prev_rec = ctrl
+            .last_recording_icon
+            .swap(is_recording, std::sync::atomic::Ordering::AcqRel);
+        if prev_rec != is_recording {
+            if is_recording {
+                if let Some(icon) = ctrl.recording_icon.as_ref() {
+                    let _ = tray.set_icon(Some(icon.clone()));
+                }
+            } else if let Some(icon) = ctrl.idle_icon.as_ref() {
+                let _ = tray.set_icon_templated(Some(icon.clone()));
             }
-        } else if let Some(icon) = ctrl.idle_icon.as_ref() {
-            let _ = tray.set_icon_templated(Some(icon.clone()));
         }
         let _ = tray.set_title(if tray_title.is_empty() {
             None::<&str>
@@ -390,21 +396,57 @@ pub fn spawn_quick_annotate_window(
     conv_id: &str,
     shot_id: &str,
 ) -> Result<(), String> {
+    static QUICK_ANNOTATE_OPENING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if QUICK_ANNOTATE_OPENING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        if let Some(existing) = app.get_webview_window("quick-annotate") {
+            let _ = existing.set_focus();
+        }
+        return Ok(());
+    }
+    struct ResetOpening;
+    impl Drop for ResetOpening {
+        fn drop(&mut self) {
+            QUICK_ANNOTATE_OPENING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _guard = ResetOpening;
+
     if let Some(existing) = app.get_webview_window("quick-annotate") {
         let _ = existing.destroy();
     }
     let url = format!("index.html?quickAnnotate=1&conv={conv_id}&shot={shot_id}");
-    let win =
-        tauri::WebviewWindowBuilder::new(app, "quick-annotate", tauri::WebviewUrl::App(url.into()))
-            .title("Voxi — Quick Annotate")
-            .inner_size(960.0, 640.0)
-            .min_inner_size(640.0, 440.0)
-            .center()
-            .decorations(false)
-            .always_on_top(true)
-            .focused(true)
-            .build()
-            .map_err(|e| format!("Failed to open quick-annotate HUD: {e}"))?;
+    let win = match tauri::WebviewWindowBuilder::new(
+        app,
+        "quick-annotate",
+        tauri::WebviewUrl::App(url.into()),
+    )
+    .title("Voxi — Quick Annotate")
+    .inner_size(960.0, 640.0)
+    .min_inner_size(640.0, 440.0)
+    .center()
+    .decorations(false)
+    .always_on_top(true)
+    .focused(true)
+    .build()
+    {
+        Ok(win) => win,
+        Err(err) => {
+            if let Some(existing) = app.get_webview_window("quick-annotate") {
+                let _ = existing.set_focus();
+                return Ok(());
+            }
+            return Err(format!("Failed to open quick-annotate HUD: {err}"));
+        }
+    };
     let _ = win.set_focus();
     Ok(())
 }
@@ -431,7 +473,7 @@ fn quit_gracefully(app: &AppHandle) {
             tauri::async_runtime::spawn(async move {
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(8),
-                    backend.stop_recording(),
+                    backend.stop_recording_for_shutdown(),
                 )
                 .await;
                 handle.exit(0);
@@ -549,6 +591,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let window_state_path = data_root.join("window_state.json");
             let emitter = Arc::new(TauriEmitter(app.handle().clone()));
             let backend = AppBackend::open(data_root, emitter).map_err(std::io::Error::other)?;
+            AppBackend::start_idle_reaper(&backend);
             let initial_view = backend.snapshot();
             let shortcut_enabled = initial_view.settings.global_shortcut_enabled;
             let shortcuts_cfg = initial_view.settings.shortcuts.clone();
@@ -678,6 +721,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 quit_item,
                 idle_icon,
                 recording_icon,
+                last_recording_icon: std::sync::atomic::AtomicBool::new(false),
                 last_key: Mutex::new(None),
             });
             sync_tray_and_window(app.handle(), &initial_view);
@@ -722,7 +766,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::export_ai_notes,
             commands::propose_ai_config,
             commands::get_ai_config_prompt,
-            commands::preview_ai_config_patch,
             commands::get_mcp_config_snippet,
             commands::pick_export_folder,
             commands::pick_template_markdown,
@@ -762,7 +805,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_knowledge_graph,
             commands::ask_voxi,
             commands::export_obsidian,
-            commands::open_directory,
             commands::check_updates,
             commands::install_update,
             commands::open_external_url,

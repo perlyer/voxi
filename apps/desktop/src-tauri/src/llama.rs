@@ -108,11 +108,27 @@ impl LlamaServerManager {
         Self::default()
     }
 
-    pub fn start(
+    pub fn start_with_data_root(
+        &self,
+        data_root: &Path,
+        server_path: &Path,
+        model_path: &Path,
+        backend: BackendMode,
+    ) -> Result<String, String> {
+        let log_path = data_root.join("llama").join("llama-server.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        self.shutdown_flag.store(false, Ordering::Release);
+        self.start_inner(server_path, model_path, backend, log_path)
+    }
+
+    fn start_inner(
         &self,
         server_path: &Path,
         model_path: &Path,
         backend: BackendMode,
+        log_path: PathBuf,
     ) -> Result<String, String> {
         if !server_path.is_file() {
             return Err(format!(
@@ -125,7 +141,9 @@ impl LlamaServerManager {
         }
 
         let _start_guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.shutdown_flag.store(false, Ordering::Release);
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return Err("llama-server is shutting down".to_owned());
+        }
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,11 +162,6 @@ impl LlamaServerManager {
             .build()
             .map_err(|e| e.to_string())?;
 
-        let log_path = model_path
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("llama-server.log"))
-            .unwrap_or_else(|| std::env::temp_dir().join("voxi-llama-server.log"));
         if let Some(parent) = log_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -265,18 +278,6 @@ impl LlamaServerManager {
         self.stop();
     }
 
-    pub fn running_base_url(&self) -> Option<String> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.running.as_mut()?;
-        match active.child.try_wait() {
-            Ok(None) => Some(active.base_url.clone()),
-            _ => {
-                guard.running = None;
-                None
-            }
-        }
-    }
-
     pub fn running_base_url_for(&self, expected_model: &Path) -> Option<String> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.running.as_mut()?;
@@ -296,7 +297,7 @@ impl LlamaServerManager {
         extra_gguf: Option<&str>,
         server_path: Option<&Path>,
     ) -> LlamaStatusView {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = guard.running.as_mut() {
             match active.child.try_wait() {
                 Ok(None) => {}
@@ -346,19 +347,12 @@ pub fn llama_models_dir(data_root: &Path) -> PathBuf {
     data_root.join("llama").join("models")
 }
 
-pub fn find_llama_server_binary(data_root: &Path, custom_path: Option<&str>) -> Option<PathBuf> {
+pub fn find_llama_server_binary(data_root: &Path) -> Option<PathBuf> {
     let bin = if cfg!(windows) {
         "llama-server.exe"
     } else {
         "llama-server"
     };
-
-    if let Some(custom) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(custom);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
 
     let local_bin = data_root.join("llama").join(bin);
     if local_bin.is_file() {
@@ -466,6 +460,7 @@ where
 
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(1800))
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
@@ -575,12 +570,10 @@ fn read_log_tail(path: &Path) -> String {
 }
 
 fn is_valid_gguf(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        && fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        && voxi_whisper::is_valid_gguf_file(path)
 }
 
 fn pick_free_port() -> std::io::Result<u16> {
@@ -603,11 +596,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let models_dir = llama_models_dir(tmp.path());
         fs::create_dir_all(&models_dir).unwrap();
-        fs::write(models_dir.join("Qwen3-4B-Q4_K_M.gguf"), b"gguf-bytes").unwrap();
+        fs::write(models_dir.join("Qwen3-4B-Q4_K_M.gguf"), b"GGUF-bytes").unwrap();
         fs::write(models_dir.join("notes.txt"), b"ignored").unwrap();
 
         let extra = tmp.path().join("custom.gguf");
-        fs::write(&extra, b"custom-gguf").unwrap();
+        fs::write(&extra, b"GGUF-custom").unwrap();
 
         let listed = list_installed_gguf_models(tmp.path(), Some(extra.to_str().unwrap()));
         assert_eq!(listed.len(), 2);
@@ -616,7 +609,7 @@ mod tests {
 
         let mgr = LlamaServerManager::new();
         mgr.stop();
-        assert!(mgr.running_base_url().is_none());
+        assert!(mgr.running_base_url_for(&extra).is_none());
         let st = mgr.status(tmp.path(), None, None);
         assert!(!st.running);
         assert_eq!(st.installed_models.len(), 1);

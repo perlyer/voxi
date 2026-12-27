@@ -87,6 +87,10 @@ describe("model helpers", () => {
     expect(
       engineBadgeLabel(
         sampleState({
+          engine: {
+            ...sampleState().engine,
+            sherpa_found: true,
+          },
           settings: {
             ...sampleState().settings,
             asr_engine: "giga_am",

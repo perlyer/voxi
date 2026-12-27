@@ -27,9 +27,6 @@ import { ReadyView } from "./components/ReadyView";
 import { RecordingView } from "./components/RecordingView";
 import { ScreenshotAnnotator } from "./components/ScreenshotAnnotator";
 import {
-  aiProfileKey,
-  findAiPreset,
-  recordRecentModel,
   SettingsModal,
   type SettingsCategory,
 } from "./components/SettingsModal";
@@ -41,7 +38,8 @@ import { getDemoPreset } from "./demo";
 import { useDesktopState } from "./hooks/useDesktopState";
 import { getStrings, resolveUiLang } from "./i18n";
 import {
-  DEFAULT_AI_TEMPLATES,
+  APP_VERSION,
+  defaultAiTemplatesForLang,
   isActiveEngineFound,
   type DesktopViewState,
   type SidebarView,
@@ -50,7 +48,6 @@ import {
 
 const ONBOARDING_DONE_KEY = "voxi.onboarding_completed";
 const UI_LANG_KEY = "voxi.ui_language";
-const CURRENT_APP_VERSION = "0.5.0";
 const IMPORTABLE_AUDIO_EXTENSIONS = new Set([
   "mp3",
   "m4a",
@@ -179,7 +176,9 @@ function Stage({
         onComplete={onCompleteOnboarding}
         onStartRecording={onStartFromOnboarding}
         onImportAudio={onImportAudio}
-        onUpdateSettings={desktop.updateSettings}
+        onUpdateSettings={(settings) =>
+          desktop.updateSettings(settings, { silent: true })
+        }
         onDownloadModel={desktop.downloadModel}
         onDownloadEngine={desktop.downloadEngine}
         onDownloadSherpaEngine={desktop.downloadSherpaEngine}
@@ -199,6 +198,7 @@ function Stage({
         pending={desktop.pending === "stop"}
         uiLanguage={view.settings.ui_language}
         platform={view.engine.platform}
+        shortcuts={view.settings.shortcuts}
         onStop={desktop.stopRecording}
         onCaptureScreenshot={() => void desktop.captureScreenshotNow()}
         onQuickAnnotate={desktop.openQuickAnnotateHud}
@@ -272,30 +272,6 @@ function Stage({
     );
     const canTranscribe =
       isActiveEngineFound(view) && view.engine.active_model_installed;
-    const profileKey = aiProfileKey(
-      view.settings.ai.provider,
-      view.settings.ai.base_url,
-    );
-    const activePreset = findAiPreset(
-      view.settings.ai.provider,
-      view.settings.ai.base_url,
-    );
-    const cachedModels =
-      view.settings.ai.profiles?.[profileKey]?.cached_models ?? [];
-    const pool = new Set<string>([
-      ...cachedModels,
-      ...(activePreset?.recommendedModels ?? []),
-    ]);
-    const aiModelChoices = Array.from(
-      new Set([
-        ...(view.settings.ai.recent_models ?? []).filter(
-          (m) => pool.size === 0 || pool.has(m),
-        ),
-        ...cachedModels,
-        view.settings.ai.model,
-        ...(activePreset?.recommendedModels ?? []),
-      ].filter((m) => m.trim() !== "")),
-    );
 
     return (
       <TranscriptView
@@ -305,7 +281,10 @@ function Stage({
         turns={view.turns}
         analysis={view.analysis}
         notes={view.notes ?? []}
-        aiTemplates={view.settings.ai.templates ?? DEFAULT_AI_TEMPLATES}
+        aiTemplates={
+          view.settings.ai.templates ??
+          defaultAiTemplatesForLang(view.settings.ui_language)
+        }
         aiProjectRules={view.settings.ai.project_rules ?? []}
         aiExportFolder={view.settings.ai.export_folder ?? null}
         screenshots={view.screenshots ?? []}
@@ -320,7 +299,6 @@ function Stage({
         aiSettings={view.settings.ai}
         appleIntelligenceAvailable={view.engine.apple_intelligence_available}
         aiModel={view.settings.ai.model}
-        aiModelChoices={aiModelChoices}
         defaultAnalysisPreset={view.settings.ai.analysis_preset ?? "auto"}
         initialTab={getDemoPreset() === "visuals" ? "visuals" : "transcript"}
         analyzing={
@@ -360,40 +338,6 @@ function Stage({
           void desktop.updateSettings({
             ...view.settings,
             ai: nextAi,
-          });
-        }}
-        onChangeAiModel={(model) => {
-          if (!model.trim() || model === view.settings.ai.model) return;
-          const nextProfiles = {
-            ...(view.settings.ai.profiles ?? {}),
-            [profileKey]: {
-              base_url: view.settings.ai.base_url,
-              model,
-              api_key: view.settings.ai.api_key,
-              cached_models: cachedModels,
-            },
-          };
-          void desktop.updateSettings({
-            ...view.settings,
-            ai: {
-              ...view.settings.ai,
-              model,
-              profiles: nextProfiles,
-              recent_models: recordRecentModel(
-                view.settings.ai.recent_models,
-                model,
-              ),
-            },
-          });
-        }}
-        onChangeDefaultPreset={(preset) => {
-          if (preset === (view.settings.ai.analysis_preset ?? "auto")) return;
-          void desktop.updateSettings({
-            ...view.settings,
-            ai: {
-              ...view.settings.ai,
-              analysis_preset: preset,
-            },
           });
         }}
         onCancelAnalyze={desktop.cancelAnalysis}
@@ -673,8 +617,13 @@ function MainApp() {
   }, []);
 
   useEffect(() => {
-    if (desktop.view === null) return;
-    writeUiLanguage(desktop.view.settings.ui_language);
+    if (desktop.view === null) {
+      document.documentElement.lang = resolveUiLang(readInitialUiLanguage());
+      return;
+    }
+    const resolvedLang = resolveUiLang(desktop.view.settings.ui_language);
+    document.documentElement.lang = resolvedLang;
+    writeUiLanguage(resolvedLang);
 
     const prevStage = prevStageRef.current;
     const nextStage = desktop.view.stage;
@@ -713,11 +662,14 @@ function MainApp() {
       if (s.show_whats_new_on_update !== false) {
         const seen = s.last_seen_version ?? "";
         if (seen === "" && desktop.view.recordings.length === 0) {
-          void desktop.updateSettings({
-            ...s,
-            last_seen_version: CURRENT_APP_VERSION,
-          });
-        } else if (seen !== CURRENT_APP_VERSION) {
+          void desktop.updateSettings(
+            {
+              ...s,
+              last_seen_version: APP_VERSION,
+            },
+            { silent: true },
+          );
+        } else if (seen !== APP_VERSION) {
           setWhatsNewOpen(true);
         }
       }
@@ -744,16 +696,26 @@ function MainApp() {
               setDraggingAudio(false);
             } else if (kind === "drop") {
               setDraggingAudio(false);
-              const paths = (event.payload.paths ?? []).filter(
-                isImportableAudioPath,
-              );
-              if (paths.length === 0) return;
+              const allPaths = event.payload.paths ?? [];
+              const paths = allPaths.filter(isImportableAudioPath);
+              const skipped = allPaths.length - paths.length;
               const str = getStrings(latestUiLangRef.current);
+              if (paths.length === 0) {
+                if (allPaths.length > 0) {
+                  notifyLocalRef.current(
+                    str.audioImport.unsupportedFiles(allPaths.length),
+                    true,
+                  );
+                }
+                return;
+              }
               void importAudioFiles(paths)
                 .then(() => {
-                  notifyLocalRef.current(
-                    str.audioImport.imported(paths.length),
-                  );
+                  const message =
+                    skipped > 0
+                      ? `${str.audioImport.imported(paths.length)} (${str.audioImport.unsupportedFiles(skipped)})`
+                      : str.audioImport.imported(paths.length);
+                  notifyLocalRef.current(message);
                 })
                 .catch((err) => {
                   notifyLocalRef.current(
@@ -805,22 +767,24 @@ function MainApp() {
       const ctx = shortcutCtxRef.current;
       if (!ctx.view) return;
 
-      if (e.key === ",") {
+      const modalOpen =
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+
+      if (e.code === "Comma" || e.key === ",") {
+        if (ctx.onboardingOpen || (modalOpen && !ctx.settingsOpen)) {
+          return;
+        }
         e.preventDefault();
         setSettingsCategory((cur) => (cur === null ? "speech" : null));
         return;
       }
 
-      if (
-        ctx.settingsOpen ||
-        ctx.onboardingOpen ||
-        document.querySelector('[role="dialog"][aria-modal="true"]') !== null
-      ) {
+      if (ctx.settingsOpen || ctx.onboardingOpen || modalOpen) {
         return;
       }
 
       const lower = e.key.toLowerCase();
-      if (e.shiftKey && lower === "c") {
+      if (e.shiftKey && (e.code === "KeyC" || lower === "c")) {
         if (
           ctx.activeView === "library" &&
           ctx.view.stage === "result_ready" &&
@@ -832,7 +796,7 @@ function MainApp() {
         return;
       }
 
-      if (!e.shiftKey && lower === "k") {
+      if (!e.shiftKey && (e.code === "KeyK" || lower === "k")) {
         if (sidebarSearchRef.current) {
           e.preventDefault();
           sidebarSearchRef.current.focus();
@@ -841,7 +805,7 @@ function MainApp() {
         return;
       }
 
-      if (!e.shiftKey && lower === "f") {
+      if (!e.shiftKey && (e.code === "KeyF" || lower === "f")) {
         if (
           ctx.activeView === "library" &&
           ctx.view.stage === "result_ready" &&
@@ -915,20 +879,12 @@ function MainApp() {
   };
   notifyLocalRef.current = notifyLocal;
 
-  const handleCopyTranscriptFor = async (conversationId: string) => {
-    if (desktop.view?.selected_conversation_id !== conversationId) {
-      const ok = await desktop.selectRecording(conversationId);
-      if (!ok) return;
-    }
-    desktop.copyTranscript();
+  const handleCopyTranscriptFor = (conversationId: string) => {
+    desktop.copyTranscript(conversationId);
   };
 
-  const handleOpenFolderFor = async (conversationId: string) => {
-    if (desktop.view?.selected_conversation_id !== conversationId) {
-      const ok = await desktop.selectRecording(conversationId);
-      if (!ok) return;
-    }
-    desktop.openResultFolder();
+  const handleOpenFolderFor = (conversationId: string) => {
+    desktop.openResultFolder(conversationId);
   };
 
   const toast =
@@ -1003,10 +959,12 @@ function MainApp() {
       writeOnboardingDone();
       setOnboardingOpen(false);
     }
+    const prevCount = desktop.view?.recordings.length ?? 0;
     void pickAndImportAudioFiles()
       .then((nextView) => {
         if (nextView !== null) {
-          notifyLocal(appStrings.audioImport.imported(1));
+          const added = Math.max(1, nextView.recordings.length - prevCount);
+          notifyLocal(appStrings.audioImport.imported(added));
         }
       })
       .catch((err) => {
@@ -1022,10 +980,13 @@ function MainApp() {
   const closeWhatsNew = () => {
     setWhatsNewOpen(false);
     if (desktop.view) {
-      void desktop.updateSettings({
-        ...desktop.view.settings,
-        last_seen_version: CURRENT_APP_VERSION,
-      });
+      void desktop.updateSettings(
+        {
+          ...desktop.view.settings,
+          last_seen_version: APP_VERSION,
+        },
+        { silent: true },
+      );
     }
   };
 
@@ -1107,7 +1068,7 @@ function MainApp() {
 
       {whatsNewOpen && !showOnboarding && (
         <WhatsNewModal
-          version={CURRENT_APP_VERSION}
+          version={APP_VERSION}
           uiLanguage={desktop.view.settings.ui_language}
           onClose={closeWhatsNew}
         />

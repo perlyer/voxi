@@ -53,8 +53,11 @@ export function CopyPathMenu({
   const choiceRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const menuId = useId();
 
+  const initialFlashRef = useRef(flashKey);
+
   useEffect(() => {
-    if (flashKey <= 0) return;
+    if (flashKey <= 0 || flashKey === initialFlashRef.current) return;
+    initialFlashRef.current = flashKey;
     setCopied(true);
     const timer = window.setTimeout(() => setCopied(false), 1_600);
     return () => window.clearTimeout(timer);

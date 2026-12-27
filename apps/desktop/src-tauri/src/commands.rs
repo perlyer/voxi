@@ -37,7 +37,10 @@ pub async fn re_transcribe(
     backend: Backend<'_>,
     conversation_id: String,
 ) -> Result<DesktopViewState, String> {
-    backend.re_transcribe(conversation_id)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.re_transcribe(conversation_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -46,7 +49,10 @@ pub async fn analyze_recording(
     conversation_id: String,
     preset: Option<AnalysisPreset>,
 ) -> Result<DesktopViewState, String> {
-    backend.analyze_recording(conversation_id, preset)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.analyze_recording(conversation_id, preset))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -110,14 +116,6 @@ pub async fn get_ai_config_prompt(
 }
 
 #[tauri::command]
-pub async fn preview_ai_config_patch(
-    backend: Backend<'_>,
-    raw_json: String,
-) -> Result<AiConfigProposal, String> {
-    backend.preview_ai_config_patch(raw_json)
-}
-
-#[tauri::command]
 pub async fn get_mcp_config_snippet() -> Result<String, String> {
     Ok(crate::mcp::build_mcp_client_config_json())
 }
@@ -158,18 +156,29 @@ pub async fn pick_template_markdown(
     let Some(path) = rx.await.map_err(|_| "File picker canceled".to_owned())? else {
         return Ok(None);
     };
-    let content = std::fs::read_to_string(&path).map_err(|e| format!("Read template file: {e}"))?;
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("template")
-        .to_owned();
-    let filename = crate::ai::sanitize_template_filename(&stem, "template");
-    Ok(Some(ImportedTemplateFile {
-        name: stem,
-        filename,
-        content,
-    }))
+    const MAX_TEMPLATE_BYTES: u64 = 512 * 1024;
+    let imported = tokio::task::spawn_blocking(move || -> Result<ImportedTemplateFile, String> {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Stat template file: {e}"))?;
+        if meta.len() > MAX_TEMPLATE_BYTES {
+            return Err("Template file exceeds maximum size (512 KB)".to_owned());
+        }
+        let content =
+            std::fs::read_to_string(&path).map_err(|e| format!("Read template file: {e}"))?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("template")
+            .to_owned();
+        let filename = crate::ai::sanitize_template_filename(&stem, "template");
+        Ok(ImportedTemplateFile {
+            name: stem,
+            filename,
+            content,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(Some(imported))
 }
 
 #[tauri::command]
@@ -182,7 +191,10 @@ pub async fn batch_analyze_unanalyzed(
     backend: Backend<'_>,
     preset: Option<AnalysisPreset>,
 ) -> Result<DesktopViewState, String> {
-    backend.batch_analyze_unanalyzed(preset)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.batch_analyze_unanalyzed(preset))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -197,7 +209,12 @@ pub async fn rename_speaker(
     old_speaker: String,
     new_speaker: String,
 ) -> Result<DesktopViewState, String> {
-    backend.rename_speaker(conversation_id, old_speaker, new_speaker)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || {
+        backend.rename_speaker(conversation_id, old_speaker, new_speaker)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -284,7 +301,8 @@ pub async fn pick_and_import_audio_files(
         .add_filter(
             "Audio & Video",
             &[
-                "mp3", "m4a", "mp4", "wav", "flac", "ogg", "aiff", "aac", "mov",
+                "mp3", "m4a", "mp4", "wav", "flac", "ogg", "aiff", "aif", "aac", "mov", "webm",
+                "opus",
             ],
         )
         .pick_files(move |files| {
@@ -342,7 +360,10 @@ pub async fn select_recording(
     backend: Backend<'_>,
     conversation_id: String,
 ) -> Result<DesktopViewState, String> {
-    backend.select_recording(conversation_id)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.select_recording(conversation_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -351,7 +372,10 @@ pub async fn rename_recording(
     conversation_id: String,
     title: Option<String>,
 ) -> Result<DesktopViewState, String> {
-    backend.rename_recording(conversation_id, title)
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.rename_recording(conversation_id, title))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -366,20 +390,35 @@ pub async fn delete_recording(
 }
 
 #[tauri::command]
-pub async fn copy_transcript(app: AppHandle, backend: Backend<'_>) -> Result<(), String> {
-    let text = backend.selected_transcript_markdown()?;
+pub async fn copy_transcript(
+    app: AppHandle,
+    backend: Backend<'_>,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    let backend = Arc::clone(backend.inner());
+    let text = tokio::task::spawn_blocking(move || {
+        backend.transcript_markdown_for(conversation_id.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     copy_on_main_if_macos(&app, text).await
 }
 
 #[tauri::command]
 pub async fn copy_analysis(app: AppHandle, backend: Backend<'_>) -> Result<(), String> {
-    let text = backend.selected_analysis_markdown()?;
+    let backend = Arc::clone(backend.inner());
+    let text = tokio::task::spawn_blocking(move || backend.selected_analysis_markdown())
+        .await
+        .map_err(|e| e.to_string())??;
     copy_on_main_if_macos(&app, text).await
 }
 
 #[tauri::command]
 pub async fn copy_full_note(app: AppHandle, backend: Backend<'_>) -> Result<(), String> {
-    let text = backend.selected_full_note_markdown()?;
+    let backend = Arc::clone(backend.inner());
+    let text = tokio::task::spawn_blocking(move || backend.selected_full_note_markdown())
+        .await
+        .map_err(|e| e.to_string())??;
     copy_on_main_if_macos(&app, text).await
 }
 
@@ -394,8 +433,15 @@ pub async fn copy_result_path(
 }
 
 #[tauri::command]
-pub async fn open_result_folder(backend: Backend<'_>) -> Result<(), String> {
-    let dir = backend.selected_result_folder()?;
+pub async fn open_result_folder(
+    backend: Backend<'_>,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    let backend = Arc::clone(backend.inner());
+    let dir =
+        tokio::task::spawn_blocking(move || backend.result_folder_for(conversation_id.as_deref()))
+            .await
+            .map_err(|e| e.to_string())??;
     tokio::task::spawn_blocking(move || platform::reveal_folder(&dir))
         .await
         .map_err(|e| e.to_string())?
@@ -681,14 +727,6 @@ pub async fn export_obsidian(
 ) -> Result<ObsidianExportResult, String> {
     let backend = Arc::clone(backend.inner());
     tokio::task::spawn_blocking(move || backend.export_obsidian(target_dir, conversation_id))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn open_directory(backend: Backend<'_>, path: String) -> Result<(), String> {
-    let backend = Arc::clone(backend.inner());
-    tokio::task::spawn_blocking(move || backend.open_directory(path))
         .await
         .map_err(|e| e.to_string())?
 }

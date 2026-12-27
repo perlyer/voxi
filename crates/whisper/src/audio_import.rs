@@ -39,7 +39,12 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudioImport, String> {
 
     let mut format = probed.format;
     let track = format
-        .default_track()
+        .tracks()
+        .iter()
+        .find(|t| {
+            t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL
+                && t.codec_params.sample_rate.is_some()
+        })
         .ok_or_else(|| "No audio track found in file".to_owned())?;
     let track_id = track.id;
     let sample_rate = track
@@ -147,6 +152,9 @@ fn resample_mono(input: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>
             .process_partial(Some(&wave_in), None)
             .map_err(|e| format!("Resample tail failed: {e}"))?;
         output.extend_from_slice(&wave_out[0]);
+    }
+    if let Ok(flushed) = resampler.process_partial::<&[f32]>(None, None) {
+        output.extend_from_slice(&flushed[0]);
     }
 
     Ok(output)

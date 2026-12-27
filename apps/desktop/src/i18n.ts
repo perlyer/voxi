@@ -105,6 +105,7 @@ export interface UiStrings {
     statusAnalyzing: string;
     statusError: string;
     statusUntranscribed: string;
+    moreActions: string;
   };
   ready: {
     screenLabel: string;
@@ -164,6 +165,7 @@ export interface UiStrings {
     dropTitle: string;
     dropHint: string;
     imported: (count: number) => string;
+    unsupportedFiles: (count: number) => string;
     failed: (err: string) => string;
   };
   recording: {
@@ -304,8 +306,10 @@ export interface UiStrings {
     templatesRegenerateNote: string;
     templatesEmptyHint: string;
     renameSpeakerHint: string;
+    renameSpeakerInlineHint: string;
     renameSpeakerSave: string;
     renameSpeakerCancel: string;
+    copyFailed: string;
     analyzeTooltipReady: string;
     analyzeTooltipSetup: string;
     analyzingTitle: string;
@@ -415,6 +419,7 @@ export interface UiStrings {
     appleAiUnavailable: string;
     shortcutRecordPrompt: string;
     shortcutResetBtn: string;
+    duplicateShortcutWarning: (combo: string) => string;
     shortcutToggleRec: string;
     shortcutQuickSnap: string;
     shortcutQuickAnnotate: string;
@@ -485,7 +490,12 @@ export interface UiStrings {
     aiRuleFolderEmpty: string;
     aiRuleAutoExportLabel: string;
     aiRuleAutoExportHint: string;
+    aiRuleEnabledLabel: string;
     aiRuleDeleteBtn: string;
+    unsavedTitle: string;
+    discardBtn: string;
+    keepEditingBtn: string;
+    aiConnectionError: string;
     aiConfigOpenBtn: string;
     aiConfigTitle: string;
     aiConfigDesc: string;
@@ -740,6 +750,7 @@ const RU: UiStrings = {
     statusAnalyzing: "Идёт ИИ-разбор",
     statusError: "Ошибка обработки",
     statusUntranscribed: "Без расшифровки",
+    moreActions: "Действия с записью",
   },
   ready: {
     screenLabel: "Готов к записи",
@@ -805,10 +816,10 @@ const RU: UiStrings = {
   whatsNew: {
     title: (version) => `Что нового в Voxi v${version}`,
     items: [
-      "Встроенный универсальный GGUF-движок: 15 моделей (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo, Canary, Cohere) без установки внешних серверов.",
-      "Импорт и расшифровка готовых аудио/видеофайлов (.mp3, .m4a, .mp4, .wav, .flac, .ogg) по кнопке или перетаскиванием.",
-      "Выбор микрофона, отдельный микрофон при закрытой крышке MacBook и предупреждение для Bluetooth/AirPods.",
-      "Переназначаемые глобальные шорткаты, Apple Intelligence (macOS 26+), автовыгрузка модели из RAM, удаление слов-паразитов, скрытие графа и обновлённый онбординг.",
+      "Надёжность и безопасность: исправлена гонка и UAF в захвате macOS, обход приватности Incognito/Private Browsing, строгая проверка обновлений (allowlist + SHA-256) и защита origin локального стримера.",
+      "Честный RFC 9639 FLAC с фиксированным блоком 4096 и улучшенное восстановление оборванных записей с очисткой временных кадров.",
+      "Закреплённая панель разметки в редакторе скриншотов, HiDPI Canvas фон онбординга (вместо 1 600+ SVG-узлов) и плавный rAF-индикатор в аудиоплеере.",
+      "Шорткаты независимо от раскладки, подтверждение при несохранённых изменениях и проверка дублей клавиш в настройках, адаптация под 760×520 и импорт .webm/.opus.",
     ],
     closeBtn: "Понятно",
   },
@@ -819,6 +830,10 @@ const RU: UiStrings = {
       count > 1
         ? `Импортировано файлов: ${count}. Идёт расшифровка…`
         : "Аудио импортировано. Идёт расшифровка…",
+    unsupportedFiles: (count) =>
+      count > 1
+        ? `Формат не поддерживается (${count} файл.)`
+        : "Этот формат файла не поддерживается",
     failed: (err) => `Не удалось импортировать файл: ${err}`,
   },
   recording: {
@@ -979,8 +994,10 @@ const RU: UiStrings = {
     templatesEmptyHint:
       "Выберите один или несколько шаблонов (например, Саммари + Таск-лист + Roadmap) или напишите свой запрос.",
     renameSpeakerHint: "Нажмите на имя спикера, чтобы переименовать во всей записи",
+    renameSpeakerInlineHint: "Enter — сохранить · Esc — отмена",
     renameSpeakerSave: "Сохранить имя",
     renameSpeakerCancel: "Отмена",
+    copyFailed: "Не удалось скопировать в буфер обмена",
     analyzeTooltipReady: "Сформировать выжимку и задачи через ИИ",
     analyzeTooltipSetup: "Настроить локальный или облачный ИИ",
     analyzingTitle: "ИИ анализирует разговор…",
@@ -1139,6 +1156,7 @@ const RU: UiStrings = {
     appleAiUnavailable: "Недоступен (нужен Apple Silicon + macOS 26+)",
     shortcutRecordPrompt: "Нажмите клавиши…",
     shortcutResetBtn: "Сбросить стандартные",
+    duplicateShortcutWarning: (combo) => `Комбинация ${combo} уже используется для другого действия`,
     shortcutToggleRec: "Старт / Стоп записи",
     shortcutQuickSnap: "Быстрый скриншот",
     shortcutQuickAnnotate: "Скриншот и разметка",
@@ -1217,7 +1235,12 @@ const RU: UiStrings = {
     aiRuleFolderEmpty: "Общая папка экспорта",
     aiRuleAutoExportLabel: "Автосохранять .md в эту папку",
     aiRuleAutoExportHint: "Сразу класть готовые заметки в папку проекта после разбора",
+    aiRuleEnabledLabel: "Правило включено",
     aiRuleDeleteBtn: "Удалить правило",
+    unsavedTitle: "Есть несохранённые изменения",
+    discardBtn: "Не сохранять",
+    keepEditingBtn: "Продолжить",
+    aiConnectionError: "Ошибка подключения",
     aiConfigOpenBtn: "Настроить с ИИ",
     aiConfigTitle: "Встроенный ИИ Voxi",
     aiConfigDesc:
@@ -1510,6 +1533,7 @@ const EN: UiStrings = {
     statusAnalyzing: "AI analysis running",
     statusError: "Processing error",
     statusUntranscribed: "Not transcribed yet",
+    moreActions: "Recording actions",
   },
   ready: {
     screenLabel: "Ready to record",
@@ -1576,10 +1600,10 @@ const EN: UiStrings = {
   whatsNew: {
     title: (version) => `What's new in Voxi v${version}`,
     items: [
-      "Built-in universal GGUF engine with 15 curated models (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo, Canary, Cohere) and zero external binaries.",
-      "Import & transcribe audio/video files (.mp3, .m4a, .mp4, .wav, .flac, .ogg) via button or drag-and-drop.",
-      "Microphone & clamshell-lid picker with Bluetooth/AirPods audio quality notice.",
-      "Customizable global shortcuts, Apple Intelligence (macOS 26+), idle RAM model unloading, filler removal, Hide Graph toggle, and upgraded Onboarding.",
+      "Reliability & security: fixed macOS capture race/UAF and Incognito Display-mode privacy bypass, hardened auto-updater (allowlist + required SHA-256), and strict audio streamer origin checks.",
+      "RFC 9639 bit-exact fixed-4096 FLAC finalization and cleaner crash recovery with visual spool cleanup.",
+      "Docked screenshot markup bar, HiDPI Canvas onboarding wave backdrop (replacing 1,600+ SVG nodes), and smoother rAF audio playhead.",
+      "Layout-independent shortcuts, unsaved-changes guard and duplicate shortcut warnings in Settings, refined 760×520 layout, and .webm/.opus import support.",
     ],
     closeBtn: "Got it",
   },
@@ -1590,6 +1614,10 @@ const EN: UiStrings = {
       count > 1
         ? `Imported ${count} files. Transcribing…`
         : "Audio imported. Transcribing…",
+    unsupportedFiles: (count) =>
+      count > 1
+        ? `Unsupported file format (${count} files)`
+        : "This file format is not supported",
     failed: (err) => `Failed to import audio: ${err}`,
   },
   recording: {
@@ -1750,8 +1778,10 @@ const EN: UiStrings = {
     templatesEmptyHint:
       "Pick one or more templates (e.g. Summary + Tasks + Roadmap) or write a custom prompt.",
     renameSpeakerHint: "Click a speaker name to rename across this recording",
+    renameSpeakerInlineHint: "Enter to save · Esc to cancel",
     renameSpeakerSave: "Save name",
     renameSpeakerCancel: "Cancel",
+    copyFailed: "Could not copy to clipboard",
     analyzeTooltipReady: "Generate structured summary, key points & tasks",
     analyzeTooltipSetup: "Configure local or cloud AI provider",
     analyzingTitle: "AI is analyzing the conversation…",
@@ -1910,6 +1940,7 @@ const EN: UiStrings = {
     appleAiUnavailable: "Unavailable (requires Apple Silicon + macOS 26+)",
     shortcutRecordPrompt: "Press keys…",
     shortcutResetBtn: "Reset defaults",
+    duplicateShortcutWarning: (combo) => `Shortcut ${combo} is already assigned to another action`,
     shortcutToggleRec: "Start / Stop recording",
     shortcutQuickSnap: "Quick screenshot",
     shortcutQuickAnnotate: "Snap & Quick Annotate",
@@ -1988,7 +2019,12 @@ const EN: UiStrings = {
     aiRuleFolderEmpty: "Use global export folder",
     aiRuleAutoExportLabel: "Auto-export .md into this folder",
     aiRuleAutoExportHint: "Automatically write generated notes after analysis",
+    aiRuleEnabledLabel: "Rule enabled",
     aiRuleDeleteBtn: "Delete rule",
+    unsavedTitle: "You have unsaved changes",
+    discardBtn: "Discard",
+    keepEditingBtn: "Keep editing",
+    aiConnectionError: "Connection error",
     aiConfigOpenBtn: "Configure with AI",
     aiConfigTitle: "Built-in Voxi AI",
     aiConfigDesc:

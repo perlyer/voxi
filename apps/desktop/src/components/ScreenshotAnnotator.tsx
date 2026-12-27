@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { getStrings } from "../i18n";
 import {
@@ -63,8 +64,14 @@ function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v));
 }
 
-function polylineToSvgPoints(points: readonly [number, number][]): string {
-  return points.map(([x, y]) => `${(x * 1000).toFixed(1)},${(y * 1000).toFixed(1)}`).join(" ");
+function polylineToSvgPoints(
+  points: readonly [number, number][],
+  imgW: number,
+  imgH: number,
+): string {
+  return points
+    .map(([x, y]) => `${(x * imgW).toFixed(1)},${(y * imgH).toFixed(1)}`)
+    .join(" ");
 }
 
 function normBox(x: number, y: number, w: number, h: number) {
@@ -99,11 +106,18 @@ export function ScreenshotAnnotator({
   const [tool, setTool] = useState<AnnotatorTool>(() => (quickMode ? "arrow" : "select"));
   const activeTool: AnnotatorTool = markupOpen ? tool : "select";
   const [color, setColor] = useState<string>(PALETTE[0]);
-  const [items, setItems] = useState<AnnotationItem[]>(
-    () => screenshot.annotations?.items ?? [],
-  );
-  const [history, setHistory] = useState<AnnotationItem[][]>([]);
-  const [redoStack, setRedoStack] = useState<AnnotationItem[][]>([]);
+  const [editorState, setEditorState] = useState<{
+    items: AnnotationItem[];
+    past: AnnotationItem[][];
+    future: AnnotationItem[][];
+  }>(() => ({
+    items: screenshot.annotations?.items ?? [],
+    past: [],
+    future: [],
+  }));
+  const items = editorState.items;
+  const history = editorState.past;
+  const redoStack = editorState.future;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draftItem, setDraftItem] = useState<AnnotationItem | null>(null);
   const [caption, setCaption] = useState<string>(screenshot.caption ?? "");
@@ -111,6 +125,8 @@ export function ScreenshotAnnotator({
     null,
   );
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [describing, setDescribing] = useState(false);
   const [armedDelete, setArmedDelete] = useState(false);
   const [zoom, setZoom] = useState(1);
@@ -128,6 +144,10 @@ export function ScreenshotAnnotator({
   const pixelCanvasRef = useRef<HTMLCanvasElement>(null);
   const activeThumbRef = useRef<HTMLButtonElement>(null);
   const dragStartRef = useRef<[number, number] | null>(null);
+  const draftItemRef = useRef<AnnotationItem | null>(null);
+  const sourceCanvasCacheRef = useRef<{ url: string; canvas: HTMLCanvasElement } | null>(
+    null,
+  );
   const panDragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -175,13 +195,18 @@ export function ScreenshotAnnotator({
   // Full editor reset ONLY when switching to a different screenshot ID.
   // Background voxi://state pushes for the same screenshot ID must not wipe unsaved markup.
   useEffect(() => {
-    setItems(screenshot.annotations?.items ?? []);
+    setEditorState({
+      items: screenshot.annotations?.items ?? [],
+      past: [],
+      future: [],
+    });
     setCaption(screenshot.caption ?? "");
-    setHistory([]);
-    setRedoStack([]);
     setSelectedId(null);
     setDraftItem(null);
+    draftItemRef.current = null;
     setTextDraft(null);
+    setSaveError(false);
+    setConfirmDiscard(false);
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setIsPanning(false);
@@ -210,34 +235,50 @@ export function ScreenshotAnnotator({
 
   const commitNewItems = useCallback((next: AnnotationItem[]) => {
     isDirtyRef.current = true;
-    setHistory((prev) => [...prev.slice(-30), itemsRef.current]);
-    setRedoStack([]);
-    setItems(next);
+    setSaveError(false);
+    setEditorState((prev) => ({
+      items: next,
+      past: [...prev.past.slice(-30), prev.items],
+      future: [],
+    }));
   }, []);
 
   const handleUndo = useCallback(() => {
-    setHistory((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
+    setEditorState((prev) => {
+      if (prev.past.length === 0) return prev;
+      const last = prev.past[prev.past.length - 1];
       isDirtyRef.current = true;
-      setRedoStack((r) => [...r, itemsRef.current]);
-      setItems(last);
-      setSelectedId(null);
-      return prev.slice(0, -1);
+      return {
+        items: last,
+        past: prev.past.slice(0, -1),
+        future: [...prev.future, prev.items],
+      };
     });
+    setSelectedId(null);
   }, []);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev[prev.length - 1];
+    setEditorState((prev) => {
+      if (prev.future.length === 0) return prev;
+      const next = prev.future[prev.future.length - 1];
       isDirtyRef.current = true;
-      setHistory((h) => [...h, itemsRef.current]);
-      setItems(next);
-      setSelectedId(null);
-      return prev.slice(0, -1);
+      return {
+        items: next,
+        past: [...prev.past, prev.items],
+        future: prev.future.slice(0, -1),
+      };
     });
+    setSelectedId(null);
   }, []);
+
+  const handleRequestClose = useCallback(() => {
+    if (!quickMode && isDirtyRef.current && !confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
+    }
+    setConfirmDiscard(false);
+    onClose();
+  }, [confirmDiscard, onClose, quickMode]);
 
   const handleDeleteSelected = useCallback(() => {
     if (!selectedId) return;
@@ -265,21 +306,31 @@ export function ScreenshotAnnotator({
     );
     if (redacts.length === 0) return;
 
-    const tmpCanvas = document.createElement("canvas");
-    tmpCanvas.width = w;
-    tmpCanvas.height = h;
-    const tctx = tmpCanvas.getContext("2d");
-    if (!tctx) return;
-    try {
-      tctx.drawImage(img, 0, 0, w, h);
-    } catch {
-      // If canvas is tainted in dev/demo, fall back to solid dark mask.
-      for (const r of redacts) {
-        const box = normBox(r.x, r.y, r.w, r.h);
-        ctx.fillStyle = "#0a0a0c";
-        ctx.fillRect(box.x * w, box.y * h, box.w * w, box.h * h);
+    let tctx: CanvasRenderingContext2D | null = null;
+    const cacheKey = imgUrl ?? img.currentSrc;
+    let cached = sourceCanvasCacheRef.current;
+    if (!cached || cached.url !== cacheKey || cached.canvas.width !== w || cached.canvas.height !== h) {
+      const tmpCanvas = document.createElement("canvas");
+      tmpCanvas.width = w;
+      tmpCanvas.height = h;
+      tctx = tmpCanvas.getContext("2d");
+      if (!tctx) return;
+      try {
+        tctx.drawImage(img, 0, 0, w, h);
+        cached = { url: cacheKey, canvas: tmpCanvas };
+        sourceCanvasCacheRef.current = cached;
+      } catch {
+        // If canvas is tainted in dev/demo, fall back to solid dark mask.
+        for (const r of redacts) {
+          const box = normBox(r.x, r.y, r.w, r.h);
+          ctx.fillStyle = "#0a0a0c";
+          ctx.fillRect(box.x * w, box.y * h, box.w * w, box.h * h);
+        }
+        return;
       }
-      return;
+    } else {
+      tctx = cached.canvas.getContext("2d");
+      if (!tctx) return;
     }
 
     for (const r of redacts) {
@@ -324,17 +375,23 @@ export function ScreenshotAnnotator({
   const saveAndOptionallyClose = useCallback(
     async (closeAfter: boolean) => {
       setSaving(true);
+      setSaveError(false);
       try {
         const res = await onSave(
           { schema_version: 1, items: itemsRef.current },
           caption.trim() || null,
         );
-        if (res !== false) {
-          isDirtyRef.current = false;
+        if (res === false) {
+          setSaveError(true);
+          return;
         }
+        isDirtyRef.current = false;
+        setConfirmDiscard(false);
         if (closeAfter) {
           onClose();
         }
+      } catch {
+        setSaveError(true);
       } finally {
         setSaving(false);
       }
@@ -503,7 +560,7 @@ export function ScreenshotAnnotator({
 
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        handleRequestClose();
         return;
       }
       if (quickMode && e.key === "Enter" && !e.shiftKey) {
@@ -511,7 +568,7 @@ export function ScreenshotAnnotator({
         void saveAndOptionallyClose(true);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      if (!inInput && (e.metaKey || e.ctrlKey) && (e.code === "KeyZ" || e.key.toLowerCase() === "z")) {
         e.preventDefault();
         if (e.shiftKey) {
           handleRedo();
@@ -574,7 +631,7 @@ export function ScreenshotAnnotator({
   }, [
     textDraft,
     quickMode,
-    onClose,
+    handleRequestClose,
     saveAndOptionallyClose,
     handleUndo,
     handleRedo,
@@ -599,7 +656,7 @@ export function ScreenshotAnnotator({
 
   const handleBodyPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input, .annotator-markup-overlay")) return;
+    if (target?.closest("button, input, .annotator-markup-bar")) return;
     const shouldPan =
       e.button === 1 ||
       (e.button === 0 && zoomRef.current > MIN_ZOOM && (spacePressed || activeTool === "select"));
@@ -637,7 +694,7 @@ export function ScreenshotAnnotator({
 
   const handleBodyDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input, .annotator-markup-overlay")) return;
+    if (target?.closest("button, input, .annotator-markup-bar")) return;
     if (activeTool !== "select") return;
     if (zoomRef.current > 1.05) {
       applyZoom(MIN_ZOOM);
@@ -662,8 +719,9 @@ export function ScreenshotAnnotator({
     e.currentTarget.setPointerCapture?.(e.pointerId);
     dragStartRef.current = [x, y];
     const id = nextId();
+    let initial: AnnotationItem | null = null;
     if (activeTool === "arrow") {
-      setDraftItem({
+      initial = {
         kind: "arrow",
         id,
         x1: x,
@@ -672,9 +730,9 @@ export function ScreenshotAnnotator({
         y2: y,
         color,
         stroke_width: 0.005,
-      });
+      };
     } else if (activeTool === "rect") {
-      setDraftItem({
+      initial = {
         kind: "rect",
         id,
         x,
@@ -683,25 +741,25 @@ export function ScreenshotAnnotator({
         h: 0,
         color,
         stroke_width: 0.004,
-      });
+      };
     } else if (activeTool === "pen") {
-      setDraftItem({
+      initial = {
         kind: "pen",
         id,
         points: [[x, y]],
         color,
         stroke_width: 0.004,
-      });
+      };
     } else if (activeTool === "highlight") {
-      setDraftItem({
+      initial = {
         kind: "highlight",
         id,
         points: [[x, y]],
         color,
         stroke_width: 0.018,
-      });
+      };
     } else if (activeTool === "redact_pixel" || activeTool === "redact_solid") {
-      setDraftItem({
+      initial = {
         kind: "redact",
         id,
         x,
@@ -709,44 +767,54 @@ export function ScreenshotAnnotator({
         w: 0,
         h: 0,
         style: activeTool === "redact_pixel" ? "pixelate" : "solid",
-      });
+      };
     }
+    draftItemRef.current = initial;
+    setDraftItem(initial);
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!draftItem || !dragStartRef.current) return;
+    const cur = draftItemRef.current;
+    if (!cur || !dragStartRef.current) return;
     const [x, y] = toNormPoint(e.clientX, e.clientY);
     const [sx, sy] = dragStartRef.current;
 
-    if (draftItem.kind === "arrow") {
-      setDraftItem({ ...draftItem, x2: x, y2: y });
-    } else if (draftItem.kind === "rect" || draftItem.kind === "redact") {
-      setDraftItem({ ...draftItem, w: x - sx, h: y - sy });
-    } else if (draftItem.kind === "pen" || draftItem.kind === "highlight") {
-      const prev = draftItem.points[draftItem.points.length - 1];
+    let updated: AnnotationItem = cur;
+    if (cur.kind === "arrow") {
+      updated = { ...cur, x2: x, y2: y };
+    } else if (cur.kind === "rect" || cur.kind === "redact") {
+      updated = { ...cur, w: x - sx, h: y - sy };
+    } else if (cur.kind === "pen" || cur.kind === "highlight") {
+      const prev = cur.points[cur.points.length - 1];
       if (!prev || Math.hypot(x - prev[0], y - prev[1]) >= 0.003) {
-        setDraftItem({ ...draftItem, points: [...draftItem.points, [x, y]] });
+        updated = { ...cur, points: [...cur.points, [x, y]] };
+      } else {
+        return;
       }
     }
+    draftItemRef.current = updated;
+    setDraftItem(updated);
   };
 
   const finishDrag = () => {
-    if (!draftItem) return;
+    const cur = draftItemRef.current;
+    if (!cur) return;
     let valid = true;
-    let finalized = draftItem;
-    if (draftItem.kind === "arrow") {
-      valid = Math.hypot(draftItem.x2 - draftItem.x1, draftItem.y2 - draftItem.y1) > 0.01;
-    } else if (draftItem.kind === "rect" || draftItem.kind === "redact") {
-      const box = normBox(draftItem.x, draftItem.y, draftItem.w, draftItem.h);
+    let finalized = cur;
+    if (cur.kind === "arrow") {
+      valid = Math.hypot(cur.x2 - cur.x1, cur.y2 - cur.y1) > 0.01;
+    } else if (cur.kind === "rect" || cur.kind === "redact") {
+      const box = normBox(cur.x, cur.y, cur.w, cur.h);
       valid = box.w > 0.01 && box.h > 0.01;
-      finalized = { ...draftItem, ...box };
-    } else if (draftItem.kind === "pen" || draftItem.kind === "highlight") {
-      valid = draftItem.points.length >= 2;
+      finalized = { ...cur, ...box };
+    } else if (cur.kind === "pen" || cur.kind === "highlight") {
+      valid = cur.points.length >= 2;
     }
     if (valid) {
-      commitNewItems([...items, finalized]);
+      commitNewItems([...itemsRef.current, finalized]);
       setSelectedId(finalized.id);
     }
+    draftItemRef.current = null;
     setDraftItem(null);
     dragStartRef.current = null;
   };
@@ -783,7 +851,7 @@ export function ScreenshotAnnotator({
     { id: "redact_solid", label: s.annotatorToolRedactSolid },
   ];
 
-  return (
+  const dialogNode = (
     <div
       className={quickMode ? "annotator-hud" : "annotator-overlay"}
       role="dialog"
@@ -791,7 +859,7 @@ export function ScreenshotAnnotator({
       aria-label={s.annotatorTitle}
       onClick={(e) => {
         if (!quickMode && e.target === e.currentTarget) {
-          onClose();
+          handleRequestClose();
         }
       }}
     >
@@ -884,6 +952,7 @@ export function ScreenshotAnnotator({
                     await ensureSavedBeforeAction();
                     await onDescribeAi(screenshot.id);
                   } finally {
+                    awaitingAiCaptionRef.current = false;
                     setDescribing(false);
                   }
                 }}
@@ -951,12 +1020,128 @@ export function ScreenshotAnnotator({
               className="modal-close-btn annotator-close-btn"
               aria-label={s.annotatorClose}
               title={s.annotatorClose}
-              onClick={onClose}
+              onClick={handleRequestClose}
             >
               <IconClose />
             </button>
           </div>
         </header>
+
+        {confirmDiscard && (
+          <div className="annotator-confirm-bar" role="alert">
+            <span>{uiLanguage === "en" ? "Discard unsaved changes?" : "Закрыть без сохранения правок?"}</span>
+            <div className="annotator-confirm-bar__btns">
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={() => setConfirmDiscard(false)}
+              >
+                <span>{uiLanguage === "en" ? "Cancel" : "Отмена"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--danger-inline btn--compact"
+                onClick={() => {
+                  isDirtyRef.current = false;
+                  setConfirmDiscard(false);
+                  onClose();
+                }}
+              >
+                <span>{uiLanguage === "en" ? "Discard" : "Закрыть"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary btn--compact"
+                disabled={saving}
+                onClick={() => void saveAndOptionallyClose(true)}
+              >
+                <span>{s.annotatorSave}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {saveError && (
+          <div className="annotator-error-bar" role="alert">
+            <span>
+              {uiLanguage === "en"
+                ? "Failed to save annotations. Please try again."
+                : "Не удалось сохранить пометки. Попробуйте ещё раз."}
+            </span>
+          </div>
+        )}
+
+        {markupOpen && (
+          <div
+            className="annotator-markup-bar"
+            role="toolbar"
+            aria-label={s.annotatorMarkupToggle}
+            onPointerDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
+            <div className="annotator-tools">
+              {tools.map((t) => (
+                <span key={t.id} style={{ display: "contents" }}>
+                  {t.id === "redact_pixel" && <span className="annotator-sep" aria-hidden="true" />}
+                  <button
+                    type="button"
+                    className={`annotator-tool-btn${tool === t.id ? " is-active" : ""}`}
+                    onClick={() => setTool(t.id)}
+                  >
+                    <span>{t.label}</span>
+                  </button>
+                </span>
+              ))}
+            </div>
+            <span className="annotator-sep" aria-hidden="true" />
+            <div className="annotator-colors">
+              {PALETTE.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  className={`annotator-swatch${color === hex ? " is-active" : ""}`}
+                  style={{ background: hex }}
+                  aria-label={hex}
+                  onClick={() => setColor(hex)}
+                />
+              ))}
+            </div>
+            <span className="annotator-sep" aria-hidden="true" />
+            <div className="annotator-history">
+              <button
+                type="button"
+                className="annotator-tool-icon-btn"
+                aria-label={s.annotatorUndo}
+                title={s.annotatorUndo}
+                disabled={history.length === 0}
+                onClick={handleUndo}
+              >
+                <IconUndo />
+              </button>
+              <button
+                type="button"
+                className="annotator-tool-icon-btn"
+                aria-label={s.annotatorRedo}
+                title={s.annotatorRedo}
+                disabled={redoStack.length === 0}
+                onClick={handleRedo}
+              >
+                <IconRedo />
+              </button>
+              {selectedId && (
+                <button
+                  type="button"
+                  className="annotator-tool-icon-btn"
+                  onClick={handleDeleteSelected}
+                  aria-label={s.annotatorDelete}
+                  title={s.annotatorDelete}
+                >
+                  <IconTrash />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <div
           ref={bodyRef}
@@ -967,77 +1152,6 @@ export function ScreenshotAnnotator({
           onPointerCancel={handleBodyPointerUp}
           onDoubleClick={handleBodyDoubleClick}
         >
-          {markupOpen && (
-            <div
-              className="annotator-markup-overlay"
-              role="toolbar"
-              aria-label={s.annotatorMarkupToggle}
-              onPointerDown={(e) => e.stopPropagation()}
-              onDoubleClick={(e) => e.stopPropagation()}
-            >
-              <div className="annotator-tools">
-                {tools.map((t) => (
-                  <span key={t.id} style={{ display: "contents" }}>
-                    {t.id === "redact_pixel" && <span className="annotator-sep" aria-hidden="true" />}
-                    <button
-                      type="button"
-                      className={`annotator-tool-btn${tool === t.id ? " is-active" : ""}`}
-                      onClick={() => setTool(t.id)}
-                    >
-                      <span>{t.label}</span>
-                    </button>
-                  </span>
-                ))}
-              </div>
-              <span className="annotator-sep" aria-hidden="true" />
-              <div className="annotator-colors">
-                {PALETTE.map((hex) => (
-                  <button
-                    key={hex}
-                    type="button"
-                    className={`annotator-swatch${color === hex ? " is-active" : ""}`}
-                    style={{ background: hex }}
-                    aria-label={hex}
-                    onClick={() => setColor(hex)}
-                  />
-                ))}
-              </div>
-              <span className="annotator-sep" aria-hidden="true" />
-              <div className="annotator-history">
-                <button
-                  type="button"
-                  className="annotator-tool-icon-btn"
-                  aria-label={s.annotatorUndo}
-                  title={s.annotatorUndo}
-                  disabled={history.length === 0}
-                  onClick={handleUndo}
-                >
-                  <IconUndo />
-                </button>
-                <button
-                  type="button"
-                  className="annotator-tool-icon-btn"
-                  aria-label={s.annotatorRedo}
-                  title={s.annotatorRedo}
-                  disabled={redoStack.length === 0}
-                  onClick={handleRedo}
-                >
-                  <IconRedo />
-                </button>
-                {selectedId && (
-                  <button
-                    type="button"
-                    className="annotator-tool-icon-btn"
-                    onClick={handleDeleteSelected}
-                    aria-label={s.annotatorDelete}
-                    title={s.annotatorDelete}
-                  >
-                    <IconTrash />
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
           <div
             ref={stageRef}
             className="annotator-stage"
@@ -1061,8 +1175,7 @@ export function ScreenshotAnnotator({
             <canvas ref={pixelCanvasRef} className="annotator-redact-canvas" />
             <svg
               className={`annotator-svg${activeTool === "select" ? " is-select" : ""}${spacePressed ? " is-pan-override" : ""}`}
-              viewBox="0 0 1000 1000"
-              preserveAspectRatio="none"
+              viewBox={`0 0 ${imgW} ${imgH}`}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={finishDrag}
@@ -1087,11 +1200,12 @@ export function ScreenshotAnnotator({
               {renderedItems.map((item) => {
                 const isSel = item.id === selectedId;
                 const onSelect = (e: React.PointerEvent) => {
-                  if (tool === "select") {
+                  if (activeTool === "select" && markupOpen) {
                     e.stopPropagation();
                     setSelectedId(item.id);
                   }
                 };
+                const baseDim = Math.max(imgW, imgH);
                 if (item.kind === "arrow") {
                   const markerHex = PALETTE.includes(item.color as (typeof PALETTE)[number])
                     ? item.color.slice(1)
@@ -1099,12 +1213,12 @@ export function ScreenshotAnnotator({
                   return (
                     <line
                       key={item.id}
-                      x1={item.x1 * 1000}
-                      y1={item.y1 * 1000}
-                      x2={item.x2 * 1000}
-                      y2={item.y2 * 1000}
+                      x1={item.x1 * imgW}
+                      y1={item.y1 * imgH}
+                      x2={item.x2 * imgW}
+                      y2={item.y2 * imgH}
                       stroke={item.color}
-                      strokeWidth={Math.max(3, item.stroke_width * 1000)}
+                      strokeWidth={Math.max(3, item.stroke_width * baseDim)}
                       strokeLinecap="round"
                       markerEnd={`url(#${arrowMarkerId}-${markerHex})`}
                       className={isSel ? "is-selected" : undefined}
@@ -1117,13 +1231,13 @@ export function ScreenshotAnnotator({
                   return (
                     <rect
                       key={item.id}
-                      x={box.x * 1000}
-                      y={box.y * 1000}
-                      width={box.w * 1000}
-                      height={box.h * 1000}
+                      x={box.x * imgW}
+                      y={box.y * imgH}
+                      width={box.w * imgW}
+                      height={box.h * imgH}
                       fill="none"
                       stroke={item.color}
-                      strokeWidth={Math.max(2.5, item.stroke_width * 1000)}
+                      strokeWidth={Math.max(2.5, item.stroke_width * baseDim)}
                       className={isSel ? "is-selected" : undefined}
                       onPointerDown={onSelect}
                     />
@@ -1137,10 +1251,10 @@ export function ScreenshotAnnotator({
                       fill="none"
                       stroke={item.color}
                       strokeOpacity={isHi ? 0.38 : 1}
-                      strokeWidth={Math.max(isHi ? 14 : 3, item.stroke_width * 1000)}
+                      strokeWidth={Math.max(isHi ? 14 : 3, item.stroke_width * baseDim)}
                       strokeLinecap="round"
                       strokeLinejoin="round"
-                      points={polylineToSvgPoints(item.points)}
+                      points={polylineToSvgPoints(item.points, imgW, imgH)}
                       className={isSel ? "is-selected" : undefined}
                       onPointerDown={onSelect}
                     />
@@ -1151,19 +1265,20 @@ export function ScreenshotAnnotator({
                   return (
                     <rect
                       key={item.id}
-                      x={box.x * 1000}
-                      y={box.y * 1000}
-                      width={box.w * 1000}
-                      height={box.h * 1000}
+                      x={box.x * imgW}
+                      y={box.y * imgH}
+                      width={box.w * imgW}
+                      height={box.h * imgH}
                       fill="transparent"
                       stroke={isSel ? "#ff6b00" : "rgba(255,255,255,0.35)"}
                       strokeDasharray="6 4"
-                      strokeWidth={1.5}
+                      strokeWidth={Math.max(1.5, baseDim * 0.0015)}
                       onPointerDown={onSelect}
                     />
                   );
                 }
                 if (item.kind === "text") {
+                  const fontSize = Math.max(16, item.font_size * baseDim);
                   return (
                     <g
                       key={item.id}
@@ -1171,20 +1286,20 @@ export function ScreenshotAnnotator({
                       onPointerDown={onSelect}
                     >
                       <rect
-                        x={item.x * 1000 - 4}
-                        y={item.y * 1000 - 18}
-                        width={Math.max(40, item.text.length * 13 + 12)}
-                        height={26}
+                        x={item.x * imgW - 4}
+                        y={item.y * imgH - fontSize * 1.1}
+                        width={Math.max(fontSize * 2.5, item.text.length * fontSize * 0.65 + 12)}
+                        height={fontSize * 1.5}
                         rx={3}
                         fill="rgba(10,10,12,0.88)"
                         stroke={item.color}
-                        strokeWidth={1.5}
+                        strokeWidth={Math.max(1.5, baseDim * 0.0015)}
                       />
                       <text
-                        x={item.x * 1000 + 4}
-                        y={item.y * 1000}
+                        x={item.x * imgW + 4}
+                        y={item.y * imgH}
                         fill={item.color}
-                        fontSize={Math.max(16, item.font_size * 1000)}
+                        fontSize={fontSize}
                         fontFamily="JetBrains Mono, SF Mono, monospace"
                       >
                         {item.text}
@@ -1380,4 +1495,9 @@ export function ScreenshotAnnotator({
       </div>
     </div>
   );
+
+  if (!quickMode && typeof document !== "undefined") {
+    return createPortal(dialogNode, document.body);
+  }
+  return dialogNode;
 }

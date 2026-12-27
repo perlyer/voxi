@@ -136,10 +136,10 @@ export function MarkdownView({ markdown, onJumpTimestamp }: MarkdownViewProps) {
       continue;
     }
 
-    if (trimmed.startsWith("> ")) {
+    if (/^>\s+/.test(trimmed)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith("> ")) {
-        quoteLines.push(lines[i].trim().slice(2));
+      while (i < lines.length && /^>\s+/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s+/, ""));
         i++;
       }
       blocks.push(
@@ -211,6 +211,10 @@ export function MarkdownView({ markdown, onJumpTimestamp }: MarkdownViewProps) {
       !/^(#{1,4}\s+|[-*+]\s+|\d+\.\s+|>\s+|```|[-*_]{3,}$)/.test(lines[i].trim())
     ) {
       paraLines.push(lines[i].trim());
+      i++;
+    }
+    if (paraLines.length === 0) {
+      paraLines.push(trimmed);
       i++;
     }
     blocks.push(

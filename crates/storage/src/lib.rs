@@ -7,9 +7,9 @@ mod seal;
 mod segment;
 
 pub use disk_budget::{DiskBudget, DiskBudgetState, FreeSpaceProvider, GIB, MIB};
-pub use recovery::{recover_all, RecoveredConversation, RecoveryState};
+pub use recovery::{recover_all, seal_recovered, RecoveredConversation, RecoveryState};
 pub use seal::SealedConversation;
 pub use segment::{
-    AudioGap, CanonicalPcmBuffer, DurableFs, SegmentBoundary, SpoolStore, StdDurableFs,
-    StorageError,
+    sync_directory, sync_file, AudioGap, CanonicalPcmBuffer, DurableFs, SegmentBoundary,
+    SpoolStore, StdDurableFs, StorageError,
 };

@@ -39,5 +39,16 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=ImageIO");
     println!("cargo:rustc-link-lib=framework=Vision");
-    println!("cargo:rerun-if-changed={}", package.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        package.join("Package.swift").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        package.join("Sources").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        package.join("include").display()
+    );
 }

@@ -62,9 +62,14 @@ fn call_apple_intelligence(system_prompt: &str, messages: &[Value]) -> Result<St
 }
 
 pub(crate) fn append_ai_log(log_path: Option<&Path>, entry: &str) {
+    static LOG_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     let Some(path) = log_path else {
         return;
     };
+    let _guard = LOG_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -84,6 +89,54 @@ pub(crate) fn append_ai_log(log_path: Option<&Path>, entry: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let sanitized = entry.replace(['\r', '\n'], " ");
         let _ = writeln!(file, "[{secs}] {sanitized}");
+    }
+}
+
+struct ResolvedAiRuntime {
+    base_url: String,
+    model: String,
+    api_key: String,
+}
+
+fn resolve_ai_runtime(
+    settings: &AiSettings,
+    allow_apple_intelligence: bool,
+    require_model: bool,
+) -> Result<ResolvedAiRuntime, String> {
+    match settings.provider {
+        AiProvider::Disabled => Err("AI provider is disabled in Settings".to_owned()),
+        AiProvider::AppleIntelligence => {
+            if !allow_apple_intelligence {
+                return Err("Apple Intelligence on-device model is text-only; use a vision-capable local or cloud model to describe screenshots.".to_owned());
+            }
+            if !is_apple_intelligence_available() {
+                return Err("Apple Intelligence is not available on this device".to_owned());
+            }
+            Ok(ResolvedAiRuntime {
+                base_url: APPLE_INTELLIGENCE_SENTINEL.to_owned(),
+                model: "apple-intelligence".to_owned(),
+                api_key: String::new(),
+            })
+        }
+        AiProvider::Local | AiProvider::Cloud => {
+            let base_url = normalize_base_url(&settings.base_url)?;
+            let model = settings.model.trim().to_owned();
+            if require_model && model.is_empty() {
+                return Err("AI model name is required".to_owned());
+            }
+            let api_key = settings.api_key.trim().to_owned();
+            if settings.provider == AiProvider::Cloud
+                && api_key.is_empty()
+                && !is_local_url(&base_url)
+            {
+                return Err("API key is required for Cloud AI provider".to_owned());
+            }
+            Ok(ResolvedAiRuntime {
+                base_url,
+                model,
+                api_key,
+            })
+        }
     }
 }
 
@@ -537,27 +590,52 @@ fn build_client(timeout: Duration) -> Result<Client, String> {
 }
 
 fn is_local_url(base_url: &str) -> bool {
-    let lower = base_url.to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    parsed.host_str().is_some_and(|h| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        )
+    })
 }
 
 fn is_openai_reasoning_model(base_url: &str, model: &str) -> bool {
-    let lower_url = base_url.to_ascii_lowercase();
-    if !lower_url.contains("openai.com") && !lower_url.contains("azure.com") {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let is_openai_host = parsed.host_str().is_some_and(|h| {
+        let hl = h.to_ascii_lowercase();
+        hl == "api.openai.com" || hl.ends_with(".openai.com") || hl.ends_with(".openai.azure.com")
+    });
+    if !is_openai_host {
         return false;
     }
     let m = model.trim().to_ascii_lowercase();
     let short = m.rsplit('/').next().unwrap_or(&m);
-    short.starts_with("o1")
-        || short.starts_with("o3")
-        || short.starts_with("o4")
-        || short.starts_with("gpt-5")
+    short == "o1"
+        || short.starts_with("o1-")
+        || short == "o3"
+        || short.starts_with("o3-")
+        || short == "o4"
+        || short.starts_with("o4-")
+        || short == "gpt-5"
+        || short.starts_with("gpt-5-")
+        || short.starts_with("gpt-5.")
 }
 
 pub fn is_anthropic_url(base_url: &str) -> bool {
-    base_url.to_ascii_lowercase().contains("anthropic.com")
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    parsed.host_str().is_some_and(|h| {
+        let hl = h.to_ascii_lowercase();
+        hl == "api.anthropic.com" || hl.ends_with(".anthropic.com")
+    })
 }
 
 fn normalize_listed_model_id(raw: &str) -> Option<String> {
@@ -583,24 +661,18 @@ pub fn test_connection(settings: &AiSettings) -> AiConnectionCheck {
         };
     }
 
-    let base_url = match normalize_base_url(&settings.base_url) {
-        Ok(url) => url,
+    let runtime = match resolve_ai_runtime(settings, false, false) {
+        Ok(r) => r,
         Err(err) => {
             return AiConnectionCheck {
                 ok: false,
                 message: err,
                 models: Vec::new(),
-            }
+            };
         }
     };
-
-    if settings.provider == AiProvider::Cloud && settings.api_key.trim().is_empty() {
-        return AiConnectionCheck {
-            ok: false,
-            message: "API key is required for Cloud provider".to_owned(),
-            models: Vec::new(),
-        };
-    }
+    let base_url = runtime.base_url;
+    let api_key = runtime.api_key;
 
     let client = match build_client(CONNECTION_TIMEOUT) {
         Ok(c) => c,
@@ -615,7 +687,7 @@ pub fn test_connection(settings: &AiSettings) -> AiConnectionCheck {
 
     let url = format!("{base_url}/models");
     let mut req = client.get(&url).header("connection", "close");
-    let key = settings.api_key.trim();
+    let key = api_key.as_str();
     if is_anthropic_url(&base_url) {
         req = req.header("anthropic-version", "2023-06-01");
         if !key.is_empty() {
@@ -810,21 +882,10 @@ pub fn analyze_screenshot_image(
     context_hint: &str,
     ui_language: &str,
 ) -> Result<String, String> {
-    if settings.provider == AiProvider::Disabled {
-        return Err("AI provider is disabled in Settings".to_owned());
-    }
-    if settings.provider == AiProvider::AppleIntelligence {
-        return Err("Apple Intelligence on-device model is text-only; use a vision-capable local or cloud model to describe screenshots.".to_owned());
-    }
-    let base_url = normalize_base_url(&settings.base_url)?;
-    let model = settings.model.trim();
-    if model.is_empty() {
-        return Err("AI model name is required".to_owned());
-    }
-    let api_key = settings.api_key.trim();
-    if settings.provider == AiProvider::Cloud && api_key.is_empty() {
-        return Err("API key is required for Cloud AI provider".to_owned());
-    }
+    let runtime = resolve_ai_runtime(settings, false, true)?;
+    let base_url = runtime.base_url;
+    let model = runtime.model.as_str();
+    let api_key = runtime.api_key.as_str();
 
     let b64 = encode_base64(jpeg_bytes);
     let client = build_client(INFERENCE_TIMEOUT)?;
@@ -895,29 +956,6 @@ pub fn analyze_screenshot_image(
     }
 }
 
-pub fn analyze_transcript(
-    conversation_id: ConversationId,
-    generated_at_ms: i64,
-    turns: &[TranscriptTurn],
-    settings: &AiSettings,
-    ui_language: &str,
-    existing_title: Option<&str>,
-    memory: &AiMemoryContext,
-) -> Result<AnalysisOutput, String> {
-    analyze_transcript_with_controls(
-        conversation_id,
-        generated_at_ms,
-        turns,
-        settings,
-        ui_language,
-        existing_title,
-        memory,
-        None,
-        None,
-        None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_transcript_with_controls(
     conversation_id: ConversationId,
@@ -931,30 +969,10 @@ pub fn analyze_transcript_with_controls(
     on_stage: Option<&dyn Fn(String)>,
     log_path: Option<&Path>,
 ) -> Result<AnalysisOutput, String> {
-    if settings.provider == AiProvider::Disabled {
-        return Err("AI analysis is disabled in Settings".to_owned());
-    }
-    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
-        if !is_apple_intelligence_available() {
-            return Err("Apple Intelligence is not available on this device".to_owned());
-        }
-        (
-            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
-            "apple-intelligence",
-            "",
-        )
-    } else {
-        let base_url = normalize_base_url(&settings.base_url)?;
-        let model = settings.model.trim();
-        if model.is_empty() {
-            return Err("AI model name is required".to_owned());
-        }
-        let api_key = settings.api_key.trim();
-        if settings.provider == AiProvider::Cloud && api_key.is_empty() {
-            return Err("API key is required for Cloud AI provider".to_owned());
-        }
-        (base_url, model, api_key)
-    };
+    let runtime = resolve_ai_runtime(settings, true, true)?;
+    let base_url = runtime.base_url;
+    let model = runtime.model.as_str();
+    let api_key = runtime.api_key.as_str();
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("AI_ANALYSIS_CANCELED".to_owned());
     }
@@ -1159,28 +1177,10 @@ pub fn generate_call_title(
     ui_language: &str,
     log_path: Option<&Path>,
 ) -> Result<String, String> {
-    if settings.provider == AiProvider::Disabled {
-        return Err("AI analysis is disabled in Settings".to_owned());
-    }
-    let (base_url, model) = if settings.provider == AiProvider::AppleIntelligence {
-        if !is_apple_intelligence_available() {
-            return Err("Apple Intelligence is not available on this device".to_owned());
-        }
-        (APPLE_INTELLIGENCE_SENTINEL.to_owned(), "apple-intelligence")
-    } else {
-        let model = settings.model.trim();
-        if model.is_empty() {
-            return Err("AI model name is empty".to_owned());
-        }
-        let base_url = normalize_base_url(&settings.base_url)?;
-        if settings.provider == AiProvider::Cloud
-            && settings.api_key.trim().is_empty()
-            && !is_local_url(&base_url)
-        {
-            return Err("API key is required for cloud AI provider".to_owned());
-        }
-        (base_url, model)
-    };
+    let runtime = resolve_ai_runtime(settings, true, true)?;
+    let base_url = runtime.base_url;
+    let model = runtime.model.as_str();
+    let api_key = runtime.api_key.as_str();
 
     let full_text = format_transcript_lines(turns).join("\n");
     if full_text.trim().is_empty() {
@@ -1203,7 +1203,7 @@ Output plain text only: no quotes, no markdown, no bullets, no prefixes like \"T
     let raw = chat_completion_messages_with_budget(
         &client,
         &base_url,
-        settings.api_key.trim(),
+        api_key,
         model,
         &system_prompt,
         &messages,
@@ -1476,11 +1476,13 @@ fn chat_completion_messages_with_budget(
     let execute_compatible = |disable_thinking: bool, token_budget: u32| -> Result<Value, String> {
         let (mut status, mut body_text) =
             send_once(json_mode, !json_mode, disable_thinking, token_budget)?;
+        let had_optional_params = disable_thinking || !json_mode;
         // If optional params (frequency_penalty / chat_template_kwargs) are rejected, keep response_format first.
-        if (status.as_u16() == 400 || status.as_u16() == 422) && json_mode {
+        if (status.as_u16() == 400 || status.as_u16() == 422) && json_mode && disable_thinking {
             (status, body_text) = send_once(true, false, false, token_budget)?;
         }
-        if status.as_u16() == 400 || status.as_u16() == 422 {
+        if (status.as_u16() == 400 || status.as_u16() == 422) && (json_mode || had_optional_params)
+        {
             (status, body_text) = send_once(false, false, false, token_budget)?;
         }
 
@@ -2252,27 +2254,10 @@ pub fn answer_question(
         return Err("No recordings available to search yet.".to_owned());
     }
 
-    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
-        if !is_apple_intelligence_available() {
-            return Err("Apple Intelligence is not available on this device.".to_owned());
-        }
-        (
-            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
-            "apple-intelligence",
-            "",
-        )
-    } else {
-        let base_url = normalize_base_url(&settings.base_url)?;
-        let model = settings.model.trim();
-        if model.is_empty() {
-            return Err("AI model is empty. Select a model in Settings.".to_owned());
-        }
-        let api_key = settings.api_key.trim();
-        if settings.provider == AiProvider::Cloud && api_key.is_empty() {
-            return Err("API key is required for cloud AI provider.".to_owned());
-        }
-        (base_url, model, api_key)
-    };
+    let runtime = resolve_ai_runtime(settings, true, true)?;
+    let base_url = runtime.base_url;
+    let model = runtime.model.as_str();
+    let api_key = runtime.api_key.as_str();
 
     let lang_instruction = if ui_language.eq_ignore_ascii_case("en") {
         "Respond strictly in English."
@@ -2318,7 +2303,7 @@ pub fn answer_question(
         }
     }
 
-    let mut messages = Vec::new();
+    let mut normalized_history: Vec<(&'static str, String)> = Vec::new();
     if !history.is_empty() {
         let start = history.len().saturating_sub(4);
         for turn in &history[start..] {
@@ -2328,15 +2313,37 @@ pub fn answer_question(
                 "user"
             };
             let content = cap_text(&turn.content, 500);
-            if !content.is_empty() {
-                messages.push(json!({ "role": role, "content": content }));
+            if content.is_empty() {
+                continue;
             }
+            if normalized_history.is_empty() && role == "assistant" {
+                continue;
+            }
+            if let Some(last) = normalized_history.last_mut() {
+                if last.0 == role {
+                    last.1.push_str("\n\n");
+                    last.1.push_str(&content);
+                    continue;
+                }
+            }
+            normalized_history.push((role, content));
         }
     }
-    messages.push(json!({
-        "role": "user",
-        "content": format!("{prompt}\n=== QUESTION ===\n{clean_question}")
-    }));
+    let question_content = format!("{prompt}\n=== QUESTION ===\n{clean_question}");
+    if let Some(last) = normalized_history.last_mut() {
+        if last.0 == "user" {
+            last.1.push_str("\n\n");
+            last.1.push_str(&question_content);
+        } else {
+            normalized_history.push(("user", question_content));
+        }
+    } else {
+        normalized_history.push(("user", question_content));
+    }
+    let messages: Vec<Value> = normalized_history
+        .into_iter()
+        .map(|(role, content)| json!({ "role": role, "content": content }))
+        .collect();
 
     let client = build_client(INFERENCE_TIMEOUT)?;
     let raw = chat_completion_messages(
@@ -2497,23 +2504,10 @@ pub fn generate_template_markdown(
         return Err("Transcript is empty — transcribe the recording first".to_owned());
     }
 
-    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
-        if !is_apple_intelligence_available() {
-            return Err("Apple Intelligence is not available on this device.".to_owned());
-        }
-        (
-            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
-            "apple-intelligence".to_owned(),
-            String::new(),
-        )
-    } else {
-        let base = normalize_base_url(&settings.base_url)?;
-        let m = settings.model.trim().to_owned();
-        if m.is_empty() {
-            return Err("AI model is empty in Settings".to_owned());
-        }
-        (base, m, settings.api_key.trim().to_owned())
-    };
+    let runtime = resolve_ai_runtime(settings, true, true)?;
+    let base_url = runtime.base_url;
+    let model = runtime.model;
+    let api_key = runtime.api_key;
 
     let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
     let client = build_client(Duration::from_secs(if is_local { 300 } else { 120 }))?;
@@ -2583,7 +2577,10 @@ pub fn generate_template_markdown(
         log_path,
     )?;
 
-    let cleaned = strip_markdown_outer_fence(&raw);
+    let mut stripped = raw;
+    strip_tag_block(&mut stripped, "<think>", "</think>");
+    strip_tag_block(&mut stripped, "<thought>", "</thought>");
+    let cleaned = strip_markdown_outer_fence(&stripped);
     if cleaned.is_empty() {
         return Err("AI returned an empty response".to_owned());
     }
@@ -2665,23 +2662,10 @@ pub fn generate_templates_batch_markdown(
         return Err("Transcript is empty — transcribe the recording first".to_owned());
     }
 
-    let (base_url, model, api_key) = if settings.provider == AiProvider::AppleIntelligence {
-        if !is_apple_intelligence_available() {
-            return Err("Apple Intelligence is not available on this device.".to_owned());
-        }
-        (
-            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
-            "apple-intelligence".to_owned(),
-            String::new(),
-        )
-    } else {
-        let base = normalize_base_url(&settings.base_url)?;
-        let m = settings.model.trim().to_owned();
-        if m.is_empty() {
-            return Err("AI model is empty in Settings".to_owned());
-        }
-        (base, m, settings.api_key.trim().to_owned())
-    };
+    let runtime = resolve_ai_runtime(settings, true, true)?;
+    let base_url = runtime.base_url;
+    let model = runtime.model;
+    let api_key = runtime.api_key;
 
     let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
     let client = build_client(Duration::from_secs(if is_local { 360 } else { 150 }))?;
@@ -2896,6 +2880,7 @@ pub fn apply_config_actions(
     if next.ai.templates.is_empty() {
         next.ai.templates = default_ai_templates();
     }
+    let mut is_en = next.ui_language.eq_ignore_ascii_case("en");
     let mut changes = Vec::new();
 
     for action in actions {
@@ -2928,8 +2913,15 @@ pub fn apply_config_actions(
                     if let Some(def) = run_by_default {
                         existing.run_by_default = *def;
                     }
-                    changes.push(format!("Обновлён шаблон «{clean_name}» ({fname})"));
+                    changes.push(if is_en {
+                        format!("Updated template \"{clean_name}\" ({fname})")
+                    } else {
+                        format!("Обновлён шаблон «{clean_name}» ({fname})")
+                    });
                 } else {
+                    if prompt.trim().is_empty() {
+                        continue;
+                    }
                     next.ai.templates.push(AiTemplate {
                         id: tpl_id,
                         name: clean_name.to_owned(),
@@ -2937,7 +2929,11 @@ pub fn apply_config_actions(
                         prompt: prompt.trim().to_owned(),
                         run_by_default: run_by_default.unwrap_or(false),
                     });
-                    changes.push(format!("Добавлен шаблон «{clean_name}» ({fname})"));
+                    changes.push(if is_en {
+                        format!("Added template \"{clean_name}\" ({fname})")
+                    } else {
+                        format!("Добавлен шаблон «{clean_name}» ({fname})")
+                    });
                 }
             }
             ConfigAction::DeleteTemplate { id } => {
@@ -2945,7 +2941,11 @@ pub fn apply_config_actions(
                     let before = next.ai.templates.len();
                     next.ai.templates.retain(|t| t.id != *id);
                     if next.ai.templates.len() < before {
-                        changes.push(format!("Удалён шаблон «{id}»"));
+                        changes.push(if is_en {
+                            format!("Deleted template \"{id}\"")
+                        } else {
+                            format!("Удалён шаблон «{id}»")
+                        });
                     }
                 }
             }
@@ -3002,30 +3002,57 @@ pub fn apply_config_actions(
                     export_folder: folder.clone(),
                     auto_export: auto_export.unwrap_or(folder.is_some()),
                 };
-                let verb = if let Some(existing) =
-                    next.ai.project_rules.iter_mut().find(|r| r.id == rule_id)
-                {
-                    *existing = rule;
-                    "Обновлено"
-                } else {
-                    next.ai.project_rules.push(rule);
-                    "Создано"
-                };
+                let existed = next
+                    .ai
+                    .project_rules
+                    .iter_mut()
+                    .find(|r| r.id == rule_id)
+                    .map(|existing| *existing = rule)
+                    .is_some();
+                if !existed {
+                    next.ai.project_rules.push(AiProjectRule {
+                        id: rule_id,
+                        name: clean_name.to_owned(),
+                        enabled: enabled.unwrap_or(true),
+                        match_keywords: clean_keywords.clone(),
+                        template_ids: resolved_tpls.clone(),
+                        export_folder: folder.clone(),
+                        auto_export: auto_export.unwrap_or(folder.is_some()),
+                    });
+                }
                 let folder_part = folder
                     .as_deref()
                     .map(|f| format!(" → {f}"))
                     .unwrap_or_default();
-                changes.push(format!(
-                    "{verb} правило «{clean_name}» (ключи: {}; шаблоны: {}){folder_part}",
-                    clean_keywords.join(", "),
-                    resolved_tpls.join(", ")
-                ));
+                changes.push(if is_en {
+                    format!(
+                        "{} rule \"{clean_name}\" (keywords: {}; templates: {}){folder_part}",
+                        if existed { "Updated" } else { "Created" },
+                        clean_keywords.join(", "),
+                        resolved_tpls.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{} правило «{clean_name}» (ключи: {}; шаблоны: {}){folder_part}",
+                        if existed {
+                            "Обновлено"
+                        } else {
+                            "Создано"
+                        },
+                        clean_keywords.join(", "),
+                        resolved_tpls.join(", ")
+                    )
+                });
             }
             ConfigAction::DeleteProjectRule { id } => {
                 let before = next.ai.project_rules.len();
                 next.ai.project_rules.retain(|r| r.id != *id);
                 if next.ai.project_rules.len() < before {
-                    changes.push(format!("Удалено правило проекта «{id}»"));
+                    changes.push(if is_en {
+                        format!("Deleted project rule \"{id}\"")
+                    } else {
+                        format!("Удалено правило проекта «{id}»")
+                    });
                 }
             }
             ConfigAction::SetGeneral {
@@ -3039,37 +3066,60 @@ pub fn apply_config_actions(
             } => {
                 if let Some(v) = show_graph {
                     next.show_graph = *v;
-                    changes.push(format!(
-                        "Граф знаний: {}",
-                        if *v { "включён" } else { "скрыт" }
-                    ));
+                    changes.push(if is_en {
+                        format!("Knowledge graph: {}", if *v { "on" } else { "hidden" })
+                    } else {
+                        format!("Граф знаний: {}", if *v { "включён" } else { "скрыт" })
+                    });
                 }
                 if let Some(v) = audio_feedback_enabled {
                     next.audio_feedback_enabled = *v;
-                    changes.push(format!("Звуки записи: {}", if *v { "вкл" } else { "выкл" }));
+                    changes.push(if is_en {
+                        format!("Recording sounds: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!("Звуки записи: {}", if *v { "вкл" } else { "выкл" })
+                    });
                 }
                 if let Some(v) = autostart_enabled {
                     next.autostart_enabled = *v;
-                    changes.push(format!("Автозапуск: {}", if *v { "вкл" } else { "выкл" }));
+                    changes.push(if is_en {
+                        format!("Autostart: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!("Автозапуск: {}", if *v { "вкл" } else { "выкл" })
+                    });
                 }
                 if let Some(v) = start_hidden {
                     next.start_hidden = *v;
-                    changes.push(format!(
-                        "Запуск свёрнутым: {}",
-                        if *v { "вкл" } else { "выкл" }
-                    ));
+                    changes.push(if is_en {
+                        format!("Start hidden: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!("Запуск свёрнутым: {}", if *v { "вкл" } else { "выкл" })
+                    });
                 }
                 if *clear_retention == Some(true) {
                     next.retention_days = None;
-                    changes.push("Автоочистка записей отключена".to_owned());
+                    changes.push(if is_en {
+                        "Recording auto-cleanup disabled".to_owned()
+                    } else {
+                        "Автоочистка записей отключена".to_owned()
+                    });
                 } else if let Some(days) = retention_days {
                     next.retention_days = Some((*days).clamp(1, 3650));
-                    changes.push(format!("Автоочистка записей: {days} дн."));
+                    changes.push(if is_en {
+                        format!("Recording auto-cleanup: {days} d.")
+                    } else {
+                        format!("Автоочистка записей: {days} дн.")
+                    });
                 }
                 if let Some(lang) = ui_language.as_deref() {
                     if lang == "ru" || lang == "en" {
                         next.ui_language = lang.to_owned();
-                        changes.push(format!("Язык интерфейса: {lang}"));
+                        is_en = lang.eq_ignore_ascii_case("en");
+                        changes.push(if is_en {
+                            format!("Interface language: {lang}")
+                        } else {
+                            format!("Язык интерфейса: {lang}")
+                        });
                     }
                 }
             }
@@ -3082,18 +3132,30 @@ pub fn apply_config_actions(
             } => {
                 if let Some(v) = remove_filler_words {
                     next.remove_filler_words = *v;
-                    changes.push(format!(
-                        "Удаление слов-паразитов: {}",
-                        if *v { "вкл" } else { "выкл" }
-                    ));
+                    changes.push(if is_en {
+                        format!("Filler removal: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!(
+                            "Удаление слов-паразитов: {}",
+                            if *v { "вкл" } else { "выкл" }
+                        )
+                    });
                 }
                 if let Some(secs) = model_unload_timeout_secs {
                     next.model_unload_timeout_secs = *secs;
-                    changes.push(format!("Автовыгрузка модели из RAM: {secs} сек."));
+                    changes.push(if is_en {
+                        format!("Auto-unload model from RAM: {secs}s")
+                    } else {
+                        format!("Автовыгрузка модели из RAM: {secs} сек.")
+                    });
                 }
                 if let Some(lang) = language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     next.language = lang.to_owned();
-                    changes.push(format!("Язык распознавания: {lang}"));
+                    changes.push(if is_en {
+                        format!("Transcription language: {lang}")
+                    } else {
+                        format!("Язык распознавания: {lang}")
+                    });
                 }
                 if let Some(words) = add_vocabulary {
                     let mut added = Vec::new();
@@ -3110,7 +3172,11 @@ pub fn apply_config_actions(
                         }
                     }
                     if !added.is_empty() {
-                        changes.push(format!("Словарь: +{}", added.join(", ")));
+                        changes.push(if is_en {
+                            format!("Vocabulary: +{}", added.join(", "))
+                        } else {
+                            format!("Словарь: +{}", added.join(", "))
+                        });
                     }
                 }
                 if let Some(words) = remove_vocabulary {
@@ -3118,10 +3184,12 @@ pub fn apply_config_actions(
                     next.custom_vocabulary
                         .retain(|e| !words.iter().any(|w| w.trim().eq_ignore_ascii_case(e)));
                     if next.custom_vocabulary.len() < before {
-                        changes.push(format!(
-                            "Словарь: удалено {}",
-                            before - next.custom_vocabulary.len()
-                        ));
+                        let removed = before - next.custom_vocabulary.len();
+                        changes.push(if is_en {
+                            format!("Vocabulary: removed {removed}")
+                        } else {
+                            format!("Словарь: удалено {removed}")
+                        });
                     }
                 }
             }
@@ -3143,7 +3211,11 @@ pub fn apply_config_actions(
                     };
                     if let Some(pm) = parsed {
                         next.screen_capture.mode = pm;
-                        changes.push(format!("Захват экрана: {m}"));
+                        changes.push(if is_en {
+                            format!("Screen capture: {m}")
+                        } else {
+                            format!("Захват экрана: {m}")
+                        });
                     }
                 }
                 if let Some(sc) = scope.as_deref() {
@@ -3154,25 +3226,47 @@ pub fn apply_config_actions(
                     };
                     if let Some(ps) = parsed {
                         next.screen_capture.scope = ps;
-                        changes.push(format!("Область экрана: {sc}"));
+                        changes.push(if is_en {
+                            format!("Capture scope: {sc}")
+                        } else {
+                            format!("Область экрана: {sc}")
+                        });
                     }
                 }
                 if let Some(dim) = max_dimension {
                     if matches!(*dim, 1920 | 2560 | 3840) {
                         next.screen_capture.max_dimension = *dim;
-                        changes.push(format!("Разрешение скриншотов: {dim}px"));
+                        changes.push(if is_en {
+                            format!("Screenshot resolution: {dim}px")
+                        } else {
+                            format!("Разрешение скриншотов: {dim}px")
+                        });
                     }
                 }
                 if let Some(v) = ocr_enabled {
                     next.screen_capture.ocr_enabled = *v;
-                    changes.push(format!("OCR: {}", if *v { "вкл" } else { "выкл" }));
+                    changes.push(format!(
+                        "OCR: {}",
+                        if *v {
+                            if is_en {
+                                "on"
+                            } else {
+                                "вкл"
+                            }
+                        } else if is_en {
+                            "off"
+                        } else {
+                            "выкл"
+                        }
+                    ));
                 }
                 if let Some(v) = auto_link_ai {
                     next.screen_capture.auto_link_ai = *v;
-                    changes.push(format!(
-                        "Контекст экрана в ИИ: {}",
-                        if *v { "вкл" } else { "выкл" }
-                    ));
+                    changes.push(if is_en {
+                        format!("Screen context in AI: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!("Контекст экрана в ИИ: {}", if *v { "вкл" } else { "выкл" })
+                    });
                 }
                 if let Some(apps) = add_excluded_apps {
                     let mut added = Vec::new();
@@ -3190,7 +3284,11 @@ pub fn apply_config_actions(
                         }
                     }
                     if !added.is_empty() {
-                        changes.push(format!("Исключённые приложения: +{}", added.join(", ")));
+                        changes.push(if is_en {
+                            format!("Excluded apps: +{}", added.join(", "))
+                        } else {
+                            format!("Исключённые приложения: +{}", added.join(", "))
+                        });
                     }
                 }
                 if let Some(apps) = remove_excluded_apps {
@@ -3199,10 +3297,12 @@ pub fn apply_config_actions(
                         .excluded_apps
                         .retain(|e| !apps.iter().any(|a| a.trim().eq_ignore_ascii_case(e)));
                     if next.screen_capture.excluded_apps.len() < before {
-                        changes.push(format!(
-                            "Исключённые приложения: удалено {}",
-                            before - next.screen_capture.excluded_apps.len()
-                        ));
+                        let removed = before - next.screen_capture.excluded_apps.len();
+                        changes.push(if is_en {
+                            format!("Excluded apps: removed {removed}")
+                        } else {
+                            format!("Исключённые приложения: удалено {removed}")
+                        });
                     }
                 }
             }
@@ -3214,33 +3314,44 @@ pub fn apply_config_actions(
             } => {
                 if let Some(v) = auto_analyze {
                     next.ai.auto_analyze = *v;
-                    changes.push(format!(
-                        "Авто-разбор ИИ: {}",
-                        if *v { "вкл" } else { "выкл" }
-                    ));
+                    changes.push(if is_en {
+                        format!("Auto AI analysis: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!("Авто-разбор ИИ: {}", if *v { "вкл" } else { "выкл" })
+                    });
                 }
                 if let Some(v) = auto_title {
                     next.ai.auto_title = *v;
-                    changes.push(format!(
-                        "Автозаголовок: {}",
-                        if *v { "вкл" } else { "выкл" }
-                    ));
+                    changes.push(if is_en {
+                        format!("Auto-title: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!("Автозаголовок: {}", if *v { "вкл" } else { "выкл" })
+                    });
                 }
                 if let Some(folder) = export_folder.as_deref().map(str::trim) {
                     if folder.is_empty() {
                         next.ai.export_folder = None;
-                        changes.push("Папка экспорта по умолчанию очищена".to_owned());
+                        changes.push(if is_en {
+                            "Default export folder cleared".to_owned()
+                        } else {
+                            "Папка экспорта по умолчанию очищена".to_owned()
+                        });
                     } else {
                         next.ai.export_folder = Some(folder.to_owned());
-                        changes.push(format!("Папка экспорта: {folder}"));
+                        changes.push(if is_en {
+                            format!("Export folder: {folder}")
+                        } else {
+                            format!("Папка экспорта: {folder}")
+                        });
                     }
                 }
                 if let Some(v) = auto_export_notes {
                     next.ai.auto_export_notes = *v;
-                    changes.push(format!(
-                        "Автоэкспорт .md: {}",
-                        if *v { "вкл" } else { "выкл" }
-                    ));
+                    changes.push(if is_en {
+                        format!("Auto-export .md: {}", if *v { "on" } else { "off" })
+                    } else {
+                        format!("Автоэкспорт .md: {}", if *v { "вкл" } else { "выкл" })
+                    });
                 }
             }
         }
@@ -3313,10 +3424,7 @@ fn build_config_schema_instructions(ui_language: &str) -> String {
 /// Builds a localized handoff prompt for external local coding agents
 /// (Codex, Claude Code, Cursor, Antigravity) so they configure Voxi directly
 /// via `Voxi --mcp` instead of using computer use / GUI clicking.
-pub fn build_external_config_prompt(
-    _current: &crate::state::AppSettings,
-    ui_language: &str,
-) -> String {
+pub fn build_external_config_prompt(ui_language: &str) -> String {
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
@@ -3456,23 +3564,10 @@ pub fn propose_settings_patch(
         return Err("Instruction is empty".to_owned());
     }
 
-    let (base_url, model, api_key) = if current.ai.provider == AiProvider::AppleIntelligence {
-        if !is_apple_intelligence_available() {
-            return Err("Apple Intelligence is not available on this device.".to_owned());
-        }
-        (
-            APPLE_INTELLIGENCE_SENTINEL.to_owned(),
-            "apple-intelligence".to_owned(),
-            String::new(),
-        )
-    } else {
-        let base = normalize_base_url(&current.ai.base_url)?;
-        let m = current.ai.model.trim().to_owned();
-        if m.is_empty() {
-            return Err("AI model is empty in Settings".to_owned());
-        }
-        (base, m, current.ai.api_key.trim().to_owned())
-    };
+    let runtime = resolve_ai_runtime(&current.ai, true, true)?;
+    let base_url = runtime.base_url;
+    let model = runtime.model;
+    let api_key = runtime.api_key;
 
     let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
     let client = build_client(Duration::from_secs(if is_local { 180 } else { 90 }))?;

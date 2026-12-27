@@ -19,6 +19,7 @@ export type PendingAction =
   | "stop"
   | "re_transcribe"
   | "analyze"
+  | "delete_ai_note"
   | "batch"
   | "rename_speaker"
   | "llama"
@@ -34,6 +35,9 @@ export type PendingAction =
   | "preflight"
   | "diagnostics"
   | "screenshot"
+  | "screenshot_capture"
+  | "screenshot_edit"
+  | "screenshot_ai"
   | null;
 
 export interface UseDesktopStateResult {
@@ -64,12 +68,12 @@ export interface UseDesktopStateResult {
   selectRecording: (conversationId: string) => Promise<boolean>;
   renameRecording: (conversationId: string, title: string | null) => void;
   deleteRecording: (conversationId: string) => void;
-  copyTranscript: () => void;
+  copyTranscript: (conversationId?: string) => void;
   copyAnalysis: () => void;
   copyFullNote: () => void;
   copyResultPath: (kind: ResultPathKind) => void;
-  openResultFolder: () => void;
-  updateSettings: (settings: AppSettings) => Promise<boolean>;
+  openResultFolder: (conversationId?: string) => void;
+  updateSettings: (settings: AppSettings, options?: { silent?: boolean }) => Promise<boolean>;
   downloadModel: (modelId: ModelId) => void;
   downloadEngine: (kind: WindowsEngineKind) => void;
   downloadSherpaEngine: () => void;
@@ -117,14 +121,23 @@ export function useDesktopState(): UseDesktopStateResult {
   const [view, setView] = useState<DesktopViewState | null>(null);
   const [pending, setPending] = useState<PendingAction>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeState, setNoticeState] = useState<{ message: string; seq: number } | null>(
+    null,
+  );
   const [copyFlashKey, setCopyFlashKey] = useState(0);
   const [pathCopyFlashKey, setPathCopyFlashKey] = useState(0);
 
   const pendingSetRef = useRef<Set<Exclude<PendingAction, null>>>(new Set());
   const revisionRef = useRef<number>(-1);
+  const selectSeqRef = useRef<number>(0);
+  const noticeSeqRef = useRef<number>(0);
   const langRef = useRef<string>("ru");
   const lastViewErrorRef = useRef<string | null>(null);
+
+  const showNotice = useCallback((message: string) => {
+    noticeSeqRef.current += 1;
+    setNoticeState({ message, seq: noticeSeqRef.current });
+  }, []);
 
   const applyRaw = useCallback((raw: unknown) => {
     const parsed = parseDesktopViewState(raw);
@@ -196,10 +209,10 @@ export function useDesktopState(): UseDesktopStateResult {
   }, [applyRaw]);
 
   useEffect(() => {
-    if (notice === null) return;
-    const t = window.setTimeout(() => setNotice(null), 2400);
+    if (noticeState === null) return;
+    const t = window.setTimeout(() => setNoticeState(null), 2400);
     return () => window.clearTimeout(t);
-  }, [notice]);
+  }, [noticeState]);
 
   const runAction = useCallback(
     async <T,>(
@@ -210,9 +223,10 @@ export function useDesktopState(): UseDesktopStateResult {
       const active = pendingSetRef.current;
       // Only guard same-action re-entry or mutually exclusive recording transitions.
       if (
-        active.has(action) ||
-        ((action === "start" || action === "stop") &&
-          (active.has("start") || active.has("stop")))
+        action !== "select_recording" &&
+        (active.has(action) ||
+          ((action === "start" || action === "stop") &&
+            (active.has("start") || active.has("stop"))))
       ) {
         return false;
       }
@@ -245,7 +259,7 @@ export function useDesktopState(): UseDesktopStateResult {
     view,
     pending,
     actionError,
-    notice,
+    notice: noticeState?.message ?? null,
     copyFlashKey,
     pathCopyFlashKey,
     startRecording: () => void runAction("start", api.startRecording, applyRaw),
@@ -268,7 +282,7 @@ export function useDesktopState(): UseDesktopStateResult {
         applyRaw,
       ),
     deleteAiNote: (id, noteId) =>
-      runAction("analyze", () => api.deleteAiNote(id, noteId), applyRaw),
+      runAction("delete_ai_note", () => api.deleteAiNote(id, noteId), applyRaw),
     cancelAnalysis: () => {
       void api.cancelAnalysis().then(applyRaw).catch(reportAsyncError);
     },
@@ -289,51 +303,60 @@ export function useDesktopState(): UseDesktopStateResult {
     downloadLlamaModel: (modelId) =>
       void runAction("download", () => api.downloadLlamaModel(modelId), (res) => {
         applyRaw(res);
-        setNotice(getStrings(langRef.current).notices.modelDownloaded);
+        showNotice(getStrings(langRef.current).notices.modelDownloaded);
       }),
-    selectRecording: (id) =>
-      runAction("select_recording", () => api.selectRecording(id), applyRaw),
+    selectRecording: (id) => {
+      const seq = ++selectSeqRef.current;
+      return runAction("select_recording", () => api.selectRecording(id), (res) => {
+        if (seq === selectSeqRef.current) {
+          applyRaw(res);
+        }
+      });
+    },
     renameRecording: (id, title) =>
       void runAction("rename_recording", () => api.renameRecording(id, title), applyRaw),
     deleteRecording: (id) =>
       void runAction("delete_recording", () => api.deleteRecording(id), applyRaw),
-    copyTranscript: () =>
-      void runAction("copy", api.copyTranscript, () => {
+    copyTranscript: (conversationId) =>
+      void runAction("copy", () => api.copyTranscript(conversationId), () => {
         setCopyFlashKey((k) => k + 1);
       }),
     copyAnalysis: () =>
       void runAction("copy_analysis", api.copyAnalysis, () => {
-        setNotice(getStrings(langRef.current).notices.analysisCopied);
+        showNotice(getStrings(langRef.current).notices.analysisCopied);
       }),
     copyFullNote: () =>
       void runAction("copy_analysis", api.copyFullNote, () => {
-        setNotice(getStrings(langRef.current).notices.fullNoteCopied);
+        showNotice(getStrings(langRef.current).notices.fullNoteCopied);
       }),
     copyResultPath: (kind) =>
       void runAction("copy_path", () => api.copyResultPath(kind), () => {
         setPathCopyFlashKey((k) => k + 1);
       }),
-    openResultFolder: () => void runAction("open_folder", api.openResultFolder),
-    updateSettings: (settings) =>
+    openResultFolder: (conversationId) =>
+      void runAction("open_folder", () => api.openResultFolder(conversationId)),
+    updateSettings: (settings, options) =>
       runAction("update_settings", () => api.updateSettings(settings), (res) => {
         applyRaw(res);
         langRef.current = settings.ui_language;
-        setNotice(getStrings(langRef.current).notices.settingsSaved);
+        if (!options?.silent) {
+          showNotice(getStrings(langRef.current).notices.settingsSaved);
+        }
       }),
     downloadModel: (modelId) =>
       void runAction("download", () => api.downloadModel(modelId), (res) => {
         applyRaw(res);
-        setNotice(getStrings(langRef.current).notices.modelDownloaded);
+        showNotice(getStrings(langRef.current).notices.modelDownloaded);
       }),
     downloadEngine: (kind) =>
       void runAction("download", () => api.downloadEngine(kind), (res) => {
         applyRaw(res);
-        setNotice(getStrings(langRef.current).notices.engineInstalled);
+        showNotice(getStrings(langRef.current).notices.engineInstalled);
       }),
     downloadSherpaEngine: () =>
       void runAction("download", () => api.downloadSherpaEngine(), (res) => {
         applyRaw(res);
-        setNotice(getStrings(langRef.current).notices.sherpaInstalled);
+        showNotice(getStrings(langRef.current).notices.sherpaInstalled);
       }),
     deleteStorageItems: (itemIds) =>
       runAction(
@@ -341,7 +364,7 @@ export function useDesktopState(): UseDesktopStateResult {
         () => api.deleteStorageItems(itemIds),
         (res) => {
           applyRaw(res);
-          setNotice(getStrings(langRef.current).notices.storageCleaned);
+          showNotice(getStrings(langRef.current).notices.storageCleaned);
         },
       ),
     cancelDownload: () => {
@@ -350,14 +373,14 @@ export function useDesktopState(): UseDesktopStateResult {
     checkPreflight: () => void runAction("preflight", api.checkPreflight, applyRaw),
     copyDiagnostics: () =>
       void runAction("diagnostics", api.copyDiagnostics, () => {
-        setNotice(getStrings(langRef.current).notices.diagnosticsCopied);
+        showNotice(getStrings(langRef.current).notices.diagnosticsCopied);
       }),
     openPermissionSettings: (kind) => {
       void api.openPermissionSettings(kind).catch(reportAsyncError);
     },
     captureScreenshotNow: () =>
-      runAction("screenshot", api.captureScreenshotNow, () => {
-        setNotice(getStrings(langRef.current).notices.screenshotSaved);
+      runAction("screenshot_capture", api.captureScreenshotNow, () => {
+        showNotice(getStrings(langRef.current).notices.screenshotSaved);
       }),
     openQuickAnnotateHud: () => {
       void api.openQuickAnnotateHud().catch(reportAsyncError);
@@ -366,39 +389,39 @@ export function useDesktopState(): UseDesktopStateResult {
       void runAction("screenshot", api.toggleScreenCapturePause, applyRaw),
     updateScreenshotAnnotations: (convId, shotId, annotations, caption) =>
       runAction(
-        "screenshot",
+        "screenshot_edit",
         () => api.updateScreenshotAnnotations(convId, shotId, annotations, caption),
         (res) => {
           applyRaw(res);
-          setNotice(getStrings(langRef.current).notices.annotationsSaved);
+          showNotice(getStrings(langRef.current).notices.annotationsSaved);
         },
       ),
     setScreenshotStatus: (convId, shotId, status) =>
       runAction(
-        "screenshot",
+        "screenshot_edit",
         () => api.setScreenshotStatus(convId, shotId, status),
         applyRaw,
       ),
     deleteScreenshot: (convId, shotId) =>
       runAction(
-        "screenshot",
+        "screenshot_edit",
         () => api.deleteScreenshot(convId, shotId),
         (res) => {
           applyRaw(res);
-          setNotice(getStrings(langRef.current).notices.screenshotDeleted);
+          showNotice(getStrings(langRef.current).notices.screenshotDeleted);
         },
       ),
     copyScreenshotImage: (convId, shotId) =>
       runAction(
-        "screenshot",
+        "screenshot_edit",
         () => api.copyScreenshotImage(convId, shotId),
         () => {
-          setNotice(getStrings(langRef.current).notices.screenshotCopied);
+          showNotice(getStrings(langRef.current).notices.screenshotCopied);
         },
       ),
     analyzeScreenshotVisual: (convId, shotId) =>
       runAction(
-        "screenshot",
+        "screenshot_ai",
         () => api.analyzeScreenshotVisual(convId, shotId),
         applyRaw,
       ),

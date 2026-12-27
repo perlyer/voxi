@@ -147,11 +147,20 @@ pub fn parse_byte_range(range_header: &str, total_len: u64) -> Option<(u64, u64)
 }
 
 fn lock_for_path(locks: &DecodeLockMap, path: &Path) -> Arc<Mutex<()>> {
-    let mut map = locks.lock().unwrap();
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(
         map.entry(path.to_path_buf())
             .or_insert_with(|| Arc::new(Mutex::new(()))),
     )
+}
+
+fn prune_decode_locks(locks: &DecodeLockMap, keep_dir: Option<&Path>) {
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|path, lock| {
+        keep_dir.is_some_and(|dir| path.starts_with(dir))
+            || Arc::strong_count(lock) > 1
+            || path.is_file()
+    });
 }
 
 fn write_wav_header<W: Write>(
@@ -329,7 +338,7 @@ pub fn ensure_cached_wav(
         .join(format!("{track_stem}.wav"));
 
     let path_lock = lock_for_path(locks, &cache_path);
-    let _guard = path_lock.lock().unwrap();
+    let _guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     if let Ok(cache_meta) = fs::metadata(&cache_path) {
         let src_mtime = src_meta.modified().ok();
@@ -345,6 +354,7 @@ pub fn ensure_cached_wav(
 
     decode_flac_to_wav(&src_path, &cache_path)?;
     prune_audio_cache(&cache_root, MAX_CACHED_CONVERSATIONS, cache_path.parent());
+    prune_decode_locks(locks, cache_path.parent());
     Ok(cache_path)
 }
 
@@ -355,19 +365,51 @@ fn is_benign_disconnect(err: &io::Error) -> bool {
     )
 }
 
-fn send_text_error(stream: &mut TcpStream, code: u16, reason: &str, msg: &str) -> io::Result<()> {
+fn send_text_error(
+    stream: &mut TcpStream,
+    allowed_origin: &str,
+    code: u16,
+    reason: &str,
+    msg: &str,
+) -> io::Result<()> {
     let body = msg.as_bytes();
     let head = format!(
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Origin: {allowed_origin}\r\n\
+         Vary: Origin\r\n\
          Connection: close\r\n\
          \r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)
+}
+
+fn resolve_allowed_origin(origin_header: Option<&str>) -> &str {
+    let Some(raw) = origin_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "tauri://localhost";
+    };
+    if matches!(
+        raw,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return raw;
+    }
+    if let Ok(parsed) = reqwest::Url::parse(raw) {
+        let scheme_ok = matches!(parsed.scheme(), "http" | "https" | "tauri");
+        let host_ok = parsed.host_str().is_some_and(|h| {
+            matches!(
+                h.to_ascii_lowercase().as_str(),
+                "localhost" | "127.0.0.1" | "tauri.localhost"
+            )
+        });
+        if scheme_ok && host_ok {
+            return raw;
+        }
+    }
+    "tauri://localhost"
 }
 
 fn handle_connection(
@@ -391,10 +433,22 @@ fn handle_connection(
 
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next() else {
-        return send_text_error(&mut stream, 400, "Bad Request", "Missing HTTP method");
+        return send_text_error(
+            &mut stream,
+            "tauri://localhost",
+            400,
+            "Bad Request",
+            "Missing HTTP method",
+        );
     };
     let Some(target) = parts.next() else {
-        return send_text_error(&mut stream, 400, "Bad Request", "Missing request target");
+        return send_text_error(
+            &mut stream,
+            "tauri://localhost",
+            400,
+            "Bad Request",
+            "Missing request target",
+        );
     };
 
     let mut range_header: Option<String> = None;
@@ -420,18 +474,7 @@ fn handle_connection(
             }
         }
     }
-    let allowed_origin = match origin_header.as_deref() {
-        Some(o)
-            if o == "tauri://localhost"
-                || o == "http://tauri.localhost"
-                || o == "https://tauri.localhost"
-                || o.starts_with("http://localhost:")
-                || o.starts_with("http://127.0.0.1:") =>
-        {
-            o
-        }
-        _ => "tauri://localhost",
-    };
+    let allowed_origin = resolve_allowed_origin(origin_header.as_deref());
 
     if method == "OPTIONS" {
         let head = format!(
@@ -447,31 +490,73 @@ fn handle_connection(
     }
 
     if method != "GET" && method != "HEAD" {
-        return send_text_error(&mut stream, 405, "Method Not Allowed", "Method not allowed");
+        return send_text_error(
+            &mut stream,
+            allowed_origin,
+            405,
+            "Method Not Allowed",
+            "Method not allowed",
+        );
     }
 
     let clean_path = target.split('?').next().unwrap_or(target).trim_matches('/');
     let mut segments = clean_path.split('/');
     let Some(token) = segments.next() else {
-        return send_text_error(&mut stream, 403, "Forbidden", "Missing token");
+        return send_text_error(
+            &mut stream,
+            allowed_origin,
+            403,
+            "Forbidden",
+            "Missing token",
+        );
     };
     let Some(conv_str) = segments.next() else {
-        return send_text_error(&mut stream, 400, "Bad Request", "Missing conversation id");
+        return send_text_error(
+            &mut stream,
+            allowed_origin,
+            400,
+            "Bad Request",
+            "Missing conversation id",
+        );
     };
     let Some(seg3) = segments.next() else {
-        return send_text_error(&mut stream, 400, "Bad Request", "Missing resource name");
+        return send_text_error(
+            &mut stream,
+            allowed_origin,
+            400,
+            "Bad Request",
+            "Missing resource name",
+        );
     };
     let seg4 = segments.next();
     if segments.next().is_some() {
-        return send_text_error(&mut stream, 400, "Bad Request", "Unexpected path segment");
+        return send_text_error(
+            &mut stream,
+            allowed_origin,
+            400,
+            "Bad Request",
+            "Unexpected path segment",
+        );
     }
 
     if token != expected_token {
-        return send_text_error(&mut stream, 403, "Forbidden", "Invalid session token");
+        return send_text_error(
+            &mut stream,
+            allowed_origin,
+            403,
+            "Forbidden",
+            "Invalid session token",
+        );
     }
 
     let Ok(conv_id) = ConversationId::parse(conv_str) else {
-        return send_text_error(&mut stream, 400, "Bad Request", "Invalid conversation id");
+        return send_text_error(
+            &mut stream,
+            allowed_origin,
+            400,
+            "Bad Request",
+            "Invalid conversation id",
+        );
     };
 
     if let Some(filename) = seg4 {
@@ -491,7 +576,15 @@ fn handle_connection(
     let track_stem = match track_seg {
         "microphone.wav" | "microphone.flac" | "microphone" => "microphone",
         "system.wav" | "system.flac" | "system" => "system",
-        _ => return send_text_error(&mut stream, 400, "Bad Request", "Unknown audio track"),
+        _ => {
+            return send_text_error(
+                &mut stream,
+                allowed_origin,
+                400,
+                "Bad Request",
+                "Unknown audio track",
+            )
+        }
     };
 
     // Decode the sibling track concurrently only if not already locked/cached.
@@ -519,11 +612,18 @@ fn handle_connection(
     let wav_path = match ensure_cached_wav(data_root, conv_id, track_stem, locks) {
         Ok(path) => path,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return send_text_error(&mut stream, 404, "Not Found", "Audio track not found");
+            return send_text_error(
+                &mut stream,
+                allowed_origin,
+                404,
+                "Not Found",
+                "Audio track not found",
+            );
         }
         Err(_) => {
             return send_text_error(
                 &mut stream,
+                allowed_origin,
                 500,
                 "Internal Server Error",
                 "Failed to decode FLAC audio",
@@ -533,11 +633,27 @@ fn handle_connection(
 
     let mut file = match File::open(&wav_path) {
         Ok(f) => f,
-        Err(_) => return send_text_error(&mut stream, 404, "Not Found", "Cached audio missing"),
+        Err(_) => {
+            return send_text_error(
+                &mut stream,
+                allowed_origin,
+                404,
+                "Not Found",
+                "Cached audio missing",
+            )
+        }
     };
     let total_len = match file.metadata() {
         Ok(meta) if meta.is_file() && meta.len() > 44 => meta.len(),
-        _ => return send_text_error(&mut stream, 404, "Not Found", "Audio track is empty"),
+        _ => {
+            return send_text_error(
+                &mut stream,
+                allowed_origin,
+                404,
+                "Not Found",
+                "Audio track is empty",
+            )
+        }
     };
 
     if let Some(range_str) = range_header {
@@ -634,10 +750,22 @@ fn serve_visual_asset(
     filename: &str,
 ) -> io::Result<()> {
     if !is_safe_image_filename(filename) {
-        return send_text_error(stream, 400, "Bad Request", "Invalid image filename");
+        return send_text_error(
+            stream,
+            allowed_origin,
+            400,
+            "Bad Request",
+            "Invalid image filename",
+        );
     }
     let Some(content_type) = image_content_type(filename) else {
-        return send_text_error(stream, 400, "Bad Request", "Unsupported image extension");
+        return send_text_error(
+            stream,
+            allowed_origin,
+            400,
+            "Bad Request",
+            "Unsupported image extension",
+        );
     };
 
     let path = match bucket {
@@ -656,16 +784,40 @@ fn serve_visual_asset(
             .join(conv_id.to_string())
             .join("frames")
             .join(filename),
-        _ => return send_text_error(stream, 400, "Bad Request", "Unknown visual asset bucket"),
+        _ => {
+            return send_text_error(
+                stream,
+                allowed_origin,
+                400,
+                "Bad Request",
+                "Unknown visual asset bucket",
+            )
+        }
     };
 
     let mut file = match File::open(&path) {
         Ok(f) => f,
-        Err(_) => return send_text_error(stream, 404, "Not Found", "Screenshot not found"),
+        Err(_) => {
+            return send_text_error(
+                stream,
+                allowed_origin,
+                404,
+                "Not Found",
+                "Screenshot not found",
+            )
+        }
     };
     let len = match file.metadata() {
         Ok(m) if m.is_file() => m.len(),
-        _ => return send_text_error(stream, 404, "Not Found", "Screenshot not found"),
+        _ => {
+            return send_text_error(
+                stream,
+                allowed_origin,
+                404,
+                "Not Found",
+                "Screenshot not found",
+            )
+        }
     };
 
     let head = format!(

@@ -1,4 +1,4 @@
-import { useId, type CSSProperties } from "react";
+import { useEffect, useId, useRef, type CSSProperties } from "react";
 
 export type BrandMarkMood = "idle" | "recording" | "processing";
 export type BrandMarkVariant = "compact" | "wide";
@@ -159,17 +159,121 @@ const COMPACT_DOTS: readonly DotNode[] = (() => {
   return nodes;
 })();
 
-/** Full-bleed edge-to-edge acoustic wave backdrop centered on the microphone logo. */
+/**
+ * Full-bleed edge-to-edge acoustic wave backdrop rendered on a single HiDPI canvas
+ * (replaces 1,510 animated SVG DOM nodes with 0 layout/style churn).
+ */
 export function AcousticWaveField({ mood = "idle" }: { mood?: BrandMarkMood }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const periodSec = mood === "recording" ? 1.4 : mood === "processing" ? 2.0 : 3.2;
+
+    let rafId = 0;
+    let disposed = false;
+
+    const resize = () => {
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const rect = canvas.getBoundingClientRect();
+      const width = Math.max(1, Math.floor(rect.width));
+      const height = Math.max(1, Math.floor(rect.height));
+      if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+        canvas.width = width * dpr;
+        canvas.height = height * dpr;
+      }
+      return { width, height, dpr };
+    };
+
+    const draw = (timeSec: number) => {
+      const { width, height, dpr } = resize();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const scale = Math.max(width, height) / 720;
+      const ox = width / 2;
+      const oy = height / 2;
+
+      for (let i = 0; i < ONBOARD_WAVE_DOTS.length; i++) {
+        const dot = ONBOARD_WAVE_DOTS[i];
+        const phase = reduceMotion
+          ? 0.5
+          : ((timeSec - dot.delaySec) / periodSec) % 1;
+        const normPhase = phase < 0 ? phase + 1 : phase;
+        const wave = 0.5 + 0.5 * Math.sin(normPhase * Math.PI * 2);
+        const alpha = 0.14 + dot.peak * (0.28 + 0.72 * wave);
+        const px = ox + dot.x * scale;
+        const py = oy + dot.y * scale;
+        if (px < -10 || px > width + 10 || py < -10 || py > height + 10) continue;
+
+        ctx.globalAlpha = Math.min(1, alpha);
+        if (dot.ring && !reduceMotion && wave > 0.72) {
+          ctx.strokeStyle = dot.color;
+          ctx.lineWidth = Math.max(0.75, 0.95 * scale);
+          ctx.beginPath();
+          ctx.arc(px, py, (2.2 + wave * 1.4) * scale, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.fillStyle = dot.color;
+        ctx.beginPath();
+        ctx.arc(px, py, dot.radius * (0.88 + 0.28 * wave) * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    };
+
+    const startMs = performance.now();
+    const tick = (now: number) => {
+      if (disposed || document.hidden) {
+        rafId = 0;
+        return;
+      }
+      draw((now - startMs) / 1000);
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    draw(0);
+    if (!reduceMotion && typeof window.requestAnimationFrame === "function") {
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId !== 0) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!reduceMotion && rafId === 0 && !disposed) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    const onResize = () => draw((performance.now() - startMs) / 1000);
+    window.addEventListener("resize", onResize);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      disposed = true;
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [mood]);
+
   return (
-    <svg
-      className={`onboard-wave-backdrop brand-mark--animated brand-mark--mood-${mood}`}
-      viewBox="-360 -360 720 720"
+    <canvas
+      ref={canvasRef}
+      className={`onboard-wave-backdrop brand-mark--mood-${mood}`}
       aria-hidden="true"
-      xmlns="http://www.w3.org/2000/svg"
-    >
-      <g>{renderDotNodes(ONBOARD_WAVE_DOTS, 2.65)}</g>
-    </svg>
+    />
   );
 }
 

@@ -10,7 +10,7 @@ pub use analysis::{
     AnalysisActionItem, AnalysisEntity, AnalysisKeyPoint, AnalysisNoteV1, AnalysisNotesV1,
     AnalysisV1,
 };
-pub use ids::{ConversationId, TimestampNs, TrackRole, VoxiError};
+pub use ids::{ConversationId, TimestampNs, TrackRole};
 pub use manifest::{ArtifactV1, ManifestV1};
 pub use screenshots::{
     AnnotationItem, AnnotationsV1, RedactStyle, ScreenshotEntry, ScreenshotInterval,
@@ -82,4 +82,36 @@ fn is_portable_relative_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
+pub(crate) fn deserialize_optional_portable_relative_path<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt {
+        Some(path) if is_portable_relative_path(&path) => Ok(Some(path)),
+        Some(_) => Err(serde::de::Error::custom(
+            "filmstrip_path must be a portable relative path",
+        )),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn serialize_optional_portable_relative_path<S>(
+    path: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match path {
+        Some(p) if is_portable_relative_path(p) => serializer.serialize_some(p),
+        Some(_) => Err(serde::ser::Error::custom(
+            "filmstrip_path must be a portable relative path",
+        )),
+        None => serializer.serialize_none(),
+    }
 }

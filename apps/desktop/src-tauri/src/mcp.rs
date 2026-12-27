@@ -329,11 +329,7 @@ fn tool_apply_config_actions(data_root: &Path, args: &Value) -> Result<Value, St
     let current = state::load_settings(&settings_path);
     let (next_settings, changes) = ai::apply_config_actions(&current, &actions);
 
-    fs::create_dir_all(data_root).map_err(|e| format!("Create data_root: {e}"))?;
-    let serialized = serde_json::to_string_pretty(&next_settings).map_err(|e| e.to_string())?;
-    let tmp = settings_path.with_extension("json.part");
-    fs::write(&tmp, serialized).map_err(|e| format!("Write temp settings: {e}"))?;
-    fs::rename(&tmp, &settings_path).map_err(|e| format!("Save settings.json: {e}"))?;
+    state::save_settings_atomic(data_root, &next_settings)?;
 
     Ok(json!({
         "ok": true,
@@ -348,8 +344,10 @@ fn open_db_readonly(data_root: &Path) -> Result<Connection, String> {
     if !db_path.is_file() {
         return Err(format!("Voxi database not found at {}", db_path.display()));
     }
-    Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("Open voxi.db: {e}"))
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Open voxi.db: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    Ok(conn)
 }
 
 fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, String> {
@@ -419,14 +417,9 @@ fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, String>
 
 fn validate_conv_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
-        return Err("Invalid conversation_id".to_owned());
-    }
-    Ok(trimmed.to_owned())
+    let parsed = voxi_domain::ConversationId::parse(trimmed)
+        .map_err(|_| "Invalid conversation_id".to_owned())?;
+    Ok(parsed.to_string())
 }
 
 fn tool_get_recording(data_root: &Path, args: &Value) -> Result<Value, String> {

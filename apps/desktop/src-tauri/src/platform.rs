@@ -145,11 +145,11 @@ impl Drop for KeepAwakeGuard {
     }
 }
 
-/// Fires a non-blocking native OS notification (best-effort).
+/// Fires a non-blocking native OS notification (best-effort) and reaps the child.
 pub fn send_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("osascript")
+        if let Ok(mut child) = Command::new("osascript")
             .args([
                 "-e",
                 "on run argv",
@@ -163,16 +163,26 @@ pub fn send_os_notification(title: &str, body: &str) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("notify-send")
+        if let Ok(mut child) = Command::new("notify-send")
             .args([title, body])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(windows)]
     {
@@ -243,7 +253,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     if trimmed.chars().any(|c| {
         c.is_whitespace()
             || c.is_control()
-            || matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '"' | '\'' | '`')
+            || matches!(c, '&' | '|' | '^' | '<' | '>' | '"' | '\'' | '`')
     }) {
         return Err("URL contains unsupported characters".to_owned());
     }
@@ -312,9 +322,54 @@ pub fn is_allowed_release_url(url: &str) -> bool {
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://github.com/perlyer/voxi/")
-        || lower.starts_with("https://objects.githubusercontent.com/")
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "github.com" {
+        let path_lower = parsed.path().to_ascii_lowercase();
+        path_lower.starts_with("/perlyer/voxi/releases/")
+    } else {
+        false
+    }
+}
+
+pub fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn release_download_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects while downloading update");
+        }
+        let url = attempt.url();
+        let allowed_host = url.host_str().is_some_and(|h| {
+            matches!(
+                h.to_ascii_lowercase().as_str(),
+                "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        });
+        if url.scheme() == "https" && allowed_host {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked redirect to untrusted update host")
+        }
+    })
 }
 
 pub fn parse_sha256_text(text: &str) -> Option<String> {
@@ -363,7 +418,7 @@ fn select_release_asset(
 ) -> Option<(String, String, Option<u64>, Option<String>)> {
     let valid: Vec<&GithubReleaseAsset> = assets
         .iter()
-        .filter(|a| is_allowed_release_url(&a.browser_download_url))
+        .filter(|a| is_safe_asset_name(&a.name) && is_allowed_release_url(&a.browser_download_url))
         .collect();
 
     let pick_by = |pred: &dyn Fn(&str) -> bool| -> Option<&GithubReleaseAsset> {
@@ -502,8 +557,10 @@ pub fn check_github_updates(current_version: &str) -> UpdateCheckResult {
     } else {
         (None, None, None, None)
     };
-    let can_auto_install =
-        update_available && download_url.is_some() && can_self_update_current_install();
+    let can_auto_install = update_available
+        && download_url.is_some()
+        && sha256_url.is_some()
+        && can_self_update_current_install();
 
     UpdateCheckResult {
         current_version: current_version.to_owned(),
@@ -657,17 +714,30 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
             .unwrap_or_default();
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Failed to locate current executable: {e}"))?;
-        let file_str = staged_file.display().to_string();
-        let exe_str = current_exe.display().to_string();
-        let install_step = match ext.as_str() {
-            "exe" => format!("\"{file_str}\" /S"),
-            "msi" => format!("msiexec /i \"{file_str}\" /passive"),
+        let ps_script = match ext.as_str() {
+            "exe" => concat!(
+                "Start-Sleep -Seconds 2; ",
+                "Start-Process -FilePath $env:VOXI_UPDATE_SRC -ArgumentList '/S' -Wait; ",
+                "Start-Process -FilePath $env:VOXI_UPDATE_DST"
+            ),
+            "msi" => concat!(
+                "Start-Sleep -Seconds 2; ",
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $env:VOXI_UPDATE_SRC, '/passive') -Wait; ",
+                "Start-Process -FilePath $env:VOXI_UPDATE_DST"
+            ),
             _ => return Err(format!("Unsupported Windows installer extension: .{ext}")),
         };
-        let command =
-            format!("ping -n 3 127.0.0.1 >nul & {install_step} & start \"\" \"{exe_str}\"");
-        Command::new("cmd")
-            .args(["/C", &command])
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps_script,
+            ])
+            .env("VOXI_UPDATE_SRC", staged_file)
+            .env("VOXI_UPDATE_DST", &current_exe)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -862,13 +932,16 @@ pub fn run_post_transcription_hook(
     let mut child = Command::new(&hook_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to spawn hook {}: {e}", hook_path.display()))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = stdin.write_all(payload_json.as_bytes());
+        let payload = payload_json.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&payload);
+        });
     }
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -894,31 +967,31 @@ pub fn run_post_transcription_hook(
 }
 
 #[cfg(target_os = "macos")]
-fn list_macos_audio_inputs() -> Vec<AudioInputDevice> {
+mod macos_core_audio {
     use std::ffi::{c_char, c_void, CStr};
 
     #[repr(C)]
-    struct AudioObjectPropertyAddress {
-        m_selector: u32,
-        m_scope: u32,
-        m_element: u32,
+    pub struct AudioObjectPropertyAddress {
+        pub m_selector: u32,
+        pub m_scope: u32,
+        pub m_element: u32,
     }
 
     #[repr(C)]
-    struct AudioBufferListHeader {
-        m_number_buffers: u32,
+    pub struct AudioBufferListHeader {
+        pub m_number_buffers: u32,
     }
 
     #[link(name = "CoreAudio", kind = "framework")]
     extern "C" {
-        fn AudioObjectGetPropertyDataSize(
+        pub fn AudioObjectGetPropertyDataSize(
             in_object_id: u32,
             in_address: *const AudioObjectPropertyAddress,
             in_qualifier_data_size: u32,
             in_qualifier_data: *const c_void,
             out_data_size: *mut u32,
         ) -> i32;
-        fn AudioObjectGetPropertyData(
+        pub fn AudioObjectGetPropertyData(
             in_object_id: u32,
             in_address: *const AudioObjectPropertyAddress,
             in_qualifier_data_size: u32,
@@ -930,29 +1003,50 @@ fn list_macos_audio_inputs() -> Vec<AudioInputDevice> {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
-        fn CFStringGetCString(
+        pub fn CFStringGetCString(
             the_string: *const c_void,
             buffer: *mut c_char,
             buffer_size: isize,
             encoding: u32,
         ) -> u8;
-        fn CFRelease(cf: *const c_void);
+        pub fn CFRelease(cf: *const c_void);
     }
 
-    const K_SYS: u32 = 1;
-    const K_DEVICES: u32 = 0x6465_7623; // 'dev#'
-    const K_DEFAULT_IN: u32 = 0x6449_6e20; // 'dIn '
-    const K_NAME: u32 = 0x6c6e_616d; // 'lnam'
-    const K_UID: u32 = 0x7569_6420; // 'uid '
-    const K_STREAM_CFG: u32 = 0x736c_6179; // 'slay'
-    const K_TRANSPORT: u32 = 0x7472_616e; // 'tran'
-    const K_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
-    const K_SCOPE_INPUT: u32 = 0x696e_7074; // 'inpt'
-    const K_TRANSPORT_BT: u32 = 0x626c_7565; // 'blue'
-    const K_TRANSPORT_BTLE: u32 = 0x626c_6561; // 'blea'
+    pub const K_SYS: u32 = 1;
+    pub const K_DEVICES: u32 = 0x6465_7623; // 'dev#'
+    pub const K_DEFAULT_IN: u32 = 0x6449_6e20; // 'dIn '
+    pub const K_NAME: u32 = 0x6c6e_616d; // 'lnam'
+    pub const K_UID: u32 = 0x7569_6420; // 'uid '
+    pub const K_STREAM_CFG: u32 = 0x736c_6179; // 'slay'
+    pub const K_TRANSPORT: u32 = 0x7472_616e; // 'tran'
+    pub const K_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
+    pub const K_SCOPE_INPUT: u32 = 0x696e_7074; // 'inpt'
+    pub const K_TRANSPORT_BT: u32 = 0x626c_7565; // 'blue'
+    pub const K_TRANSPORT_BTLE: u32 = 0x626c_6561; // 'blea'
     const K_UTF8: u32 = 0x0800_0100;
 
-    let read_cf_string = |device_id: u32, selector: u32| -> Option<String> {
+    pub fn default_input_device_id() -> u32 {
+        let mut default_id: u32 = 0;
+        let mut def_size = std::mem::size_of::<u32>() as u32;
+        let def_addr = AudioObjectPropertyAddress {
+            m_selector: K_DEFAULT_IN,
+            m_scope: K_SCOPE_GLOBAL,
+            m_element: 0,
+        };
+        unsafe {
+            let _ = AudioObjectGetPropertyData(
+                K_SYS,
+                &def_addr,
+                0,
+                std::ptr::null(),
+                &mut def_size,
+                (&mut default_id as *mut u32).cast(),
+            );
+        }
+        default_id
+    }
+
+    pub fn read_cf_string(device_id: u32, selector: u32) -> Option<String> {
         let mut cf_str: *const c_void = std::ptr::null();
         let mut size = std::mem::size_of::<*const c_void>() as u32;
         let addr = AudioObjectPropertyAddress {
@@ -988,26 +1082,14 @@ fn list_macos_audio_inputs() -> Vec<AudioInputDevice> {
             .trim()
             .to_owned();
         (!s.is_empty()).then_some(s)
-    };
-
-    let mut default_id: u32 = 0;
-    let mut def_size = std::mem::size_of::<u32>() as u32;
-    let def_addr = AudioObjectPropertyAddress {
-        m_selector: K_DEFAULT_IN,
-        m_scope: K_SCOPE_GLOBAL,
-        m_element: 0,
-    };
-    unsafe {
-        let _ = AudioObjectGetPropertyData(
-            K_SYS,
-            &def_addr,
-            0,
-            std::ptr::null(),
-            &mut def_size,
-            (&mut default_id as *mut u32).cast(),
-        );
     }
+}
 
+#[cfg(target_os = "macos")]
+fn list_macos_audio_inputs() -> Vec<AudioInputDevice> {
+    use macos_core_audio::*;
+
+    let default_id = default_input_device_id();
     let dev_addr = AudioObjectPropertyAddress {
         m_selector: K_DEVICES,
         m_scope: K_SCOPE_GLOBAL,
@@ -1136,115 +1218,11 @@ pub fn detect_default_microphone_name() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_default_microphone_name() -> Option<String> {
-    use std::ffi::{c_char, c_void, CStr};
-
-    #[repr(C)]
-    struct AudioObjectPropertyAddress {
-        m_selector: u32,
-        m_scope: u32,
-        m_element: u32,
-    }
-
-    #[link(name = "CoreAudio", kind = "framework")]
-    extern "C" {
-        fn AudioObjectGetPropertyData(
-            in_object_id: u32,
-            in_address: *const AudioObjectPropertyAddress,
-            in_qualifier_data_size: u32,
-            in_qualifier_data: *const c_void,
-            io_data_size: *mut u32,
-            out_data: *mut c_void,
-        ) -> i32;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFStringGetCString(
-            the_string: *const c_void,
-            buffer: *mut c_char,
-            buffer_size: isize,
-            encoding: u32,
-        ) -> u8;
-        fn CFRelease(cf: *const c_void);
-    }
-
-    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
-    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 = 0x6449_6e20; // 'dIn '
-    const K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING: u32 = 0x6c6e_616d; // 'lnam'
-    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
-    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
-    const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
-
-    let mut device_id: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    let default_addr = AudioObjectPropertyAddress {
-        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
-        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-    };
-
-    // SAFETY: Standard CoreAudio C API writing a 32-bit AudioObjectID into stack storage.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            K_AUDIO_OBJECT_SYSTEM_OBJECT,
-            &default_addr,
-            0,
-            std::ptr::null(),
-            &mut size,
-            (&mut device_id as *mut u32).cast(),
-        )
-    };
-    if status != 0 || device_id == 0 {
+    let device_id = macos_core_audio::default_input_device_id();
+    if device_id == 0 {
         return None;
     }
-
-    let mut cf_name: *const c_void = std::ptr::null();
-    let mut name_size = std::mem::size_of::<*const c_void>() as u32;
-    let name_addr = AudioObjectPropertyAddress {
-        m_selector: K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING,
-        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-    };
-
-    // SAFETY: CoreAudio retains and writes a CFStringRef pointer into `cf_name`, released below.
-    let name_status = unsafe {
-        AudioObjectGetPropertyData(
-            device_id,
-            &name_addr,
-            0,
-            std::ptr::null(),
-            &mut name_size,
-            (&mut cf_name as *mut *const c_void).cast(),
-        )
-    };
-    if name_status != 0 || cf_name.is_null() {
-        return None;
-    }
-
-    let mut buf = vec![0_u8; 512];
-    // SAFETY: `cf_name` is a valid non-null CFStringRef and `buf` holds `buf.len()` writable bytes.
-    let ok = unsafe {
-        let converted = CFStringGetCString(
-            cf_name,
-            buf.as_mut_ptr().cast(),
-            buf.len() as isize,
-            K_CFSTRING_ENCODING_UTF8,
-        );
-        CFRelease(cf_name);
-        converted != 0
-    };
-    if !ok {
-        return None;
-    }
-    let name = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }
-        .to_string_lossy()
-        .trim()
-        .to_owned();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    macos_core_audio::read_cf_string(device_id, macos_core_audio::K_NAME)
 }
 
 #[cfg(test)]
@@ -1282,13 +1260,19 @@ mod tests {
         assert!(is_allowed_release_url(
             "https://github.com/perlyer/Voxi/releases/download/v0.3.0/Voxi_0.3.0_aarch64.dmg"
         ));
-        assert!(is_allowed_release_url(
+        assert!(!is_allowed_release_url(
             "https://objects.githubusercontent.com/github-production-release-asset-123/file"
         ));
         assert!(!is_allowed_release_url("https://evil.example.com/Voxi.dmg"));
         assert!(!is_allowed_release_url(
-            "http://github.com/perlyer/Voxi/releases"
+            "http://github.com/perlyer/Voxi/releases/download/v0.3.0/Voxi.dmg"
         ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/perlyer/Voxi/archive/main.zip"
+        ));
+        assert!(is_safe_asset_name("Voxi_0.3.0_aarch64.dmg"));
+        assert!(!is_safe_asset_name("../Voxi.dmg"));
+        assert!(!is_safe_asset_name("a/b.dmg"));
 
         assert_eq!(
             parse_sha256_text(

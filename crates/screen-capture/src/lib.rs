@@ -57,7 +57,7 @@ fn default_filmstrip_retention_days() -> u16 {
 }
 
 fn default_ocr_enabled() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows"))
+    cfg!(target_os = "macos")
 }
 
 fn default_true() -> bool {

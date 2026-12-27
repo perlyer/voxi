@@ -38,6 +38,7 @@ export function SelectMenu({
 }: SelectMenuProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [coords, setCoords] = useState<PopoverCoords | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -116,16 +117,29 @@ export function SelectMenu({
       setOpen(false);
     };
 
+    const handleScroll = (event: Event) => {
+      if (listRef.current && event.target instanceof Node && listRef.current.contains(event.target)) {
+        return;
+      }
+      updatePosition();
+    };
+
     window.addEventListener("mousedown", handleMouseDown);
     window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       if (focusTimer) window.clearTimeout(focusTimer);
       window.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", updatePosition, true);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, [open, searchable]);
+
+  useEffect(() => {
+    if (!open) return;
+    const idx = filteredOptions.findIndex((o) => o.value === value);
+    setHighlightedIndex(idx >= 0 ? idx : 0);
+  }, [open, filteredOptions, value]);
 
   useEffect(() => {
     if (!open) return;
@@ -137,27 +151,16 @@ export function SelectMenu({
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (filteredOptions.length === 0) return;
-        const currentIndex = filteredOptions.findIndex((o) => o.value === value);
         const delta = event.key === "ArrowDown" ? 1 : -1;
-        const nextIndex =
-          currentIndex === -1
-            ? delta > 0
-              ? 0
-              : filteredOptions.length - 1
-            : (currentIndex + delta + filteredOptions.length) %
-              filteredOptions.length;
-        const next = filteredOptions[nextIndex];
-        if (next) {
-          onChange(next.value);
-        }
+        setHighlightedIndex(
+          (prev) => (prev + delta + filteredOptions.length) % filteredOptions.length,
+        );
       } else if (event.key === "Enter") {
-        if (
-          document.activeElement === searchInputRef.current &&
-          filteredOptions.length > 0 &&
-          !filteredOptions.some((o) => o.value === value)
-        ) {
-          event.preventDefault();
-          onChange(filteredOptions[0].value);
+        event.preventDefault();
+        event.stopPropagation();
+        const chosen = filteredOptions[highlightedIndex] ?? filteredOptions[0];
+        if (chosen) {
+          onChange(chosen.value);
         }
         setOpen(false);
         triggerRef.current?.focus();
@@ -166,7 +169,7 @@ export function SelectMenu({
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [open, filteredOptions, value, onChange]);
+  }, [open, filteredOptions, highlightedIndex, onChange]);
 
   return (
     <>
@@ -222,8 +225,16 @@ export function SelectMenu({
                 />
               </div>
             )}
-            {filteredOptions.map((option) => {
+            {filteredOptions.length === 0 && (
+              <div className="select-menu__empty" role="status">
+                {searchPlaceholder.toLowerCase().includes("поиск")
+                  ? "Ничего не найдено"
+                  : "No results"}
+              </div>
+            )}
+            {filteredOptions.map((option, idx) => {
               const selected = option.value === value;
+              const highlighted = idx === highlightedIndex;
               return (
                 <button
                   key={option.value}
@@ -231,7 +242,8 @@ export function SelectMenu({
                   role="option"
                   aria-selected={selected}
                   title={option.label}
-                  className={`select-menu__option${selected ? " is-selected" : ""}`}
+                  className={`select-menu__option${selected ? " is-selected" : ""}${highlighted ? " is-highlighted" : ""}`}
+                  onMouseEnter={() => setHighlightedIndex(idx)}
                   onClick={() => {
                     onChange(option.value);
                     setOpen(false);

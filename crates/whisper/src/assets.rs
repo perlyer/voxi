@@ -1081,8 +1081,16 @@ impl WhisperAssets {
             &mut on_progress,
         )
         .await?;
-        extract_zip_safely(&archive_path, &engine_root)?;
-        let _ = fs::remove_file(&archive_path);
+        let extract_archive = archive_path.clone();
+        let extract_dest = engine_root.clone();
+        let extract_res = tokio::task::spawn_blocking(move || {
+            let res = extract_zip_safely(&extract_archive, &extract_dest);
+            let _ = fs::remove_file(&extract_archive);
+            res
+        })
+        .await
+        .map_err(|e| AssetError::Archive(e.to_string()))?;
+        extract_res?;
         find_file_recursive(&engine_root, server_binary_name()).ok_or_else(|| {
             AssetError::Archive("whisper-server binary not found in archive".to_owned())
         })
@@ -1120,7 +1128,14 @@ impl WhisperAssets {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
-        if let Err(err) = extract_tar_bz2_safely(&archive_path, &staging_dir) {
+        let extract_archive = archive_path.clone();
+        let extract_dest = staging_dir.clone();
+        let extract_res = tokio::task::spawn_blocking(move || {
+            extract_tar_bz2_safely(&extract_archive, &extract_dest)
+        })
+        .await
+        .map_err(|e| AssetError::Archive(e.to_string()))?;
+        if let Err(err) = extract_res {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
@@ -1168,7 +1183,11 @@ fn collect_part_files(dir: &Path) -> Vec<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            found.extend(collect_part_files(&path));
+            if path.extension().and_then(|e| e.to_str()) == Some("downloading") {
+                found.push(path);
+            } else {
+                found.extend(collect_part_files(&path));
+            }
         } else if path.extension().and_then(|e| e.to_str()) == Some("part") {
             found.push(path);
         }
@@ -1193,6 +1212,7 @@ where
     let client = reqwest::Client::builder()
         .user_agent("Voxi/0.1")
         .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| AssetError::Network(e.to_string()))?;
 
@@ -1230,10 +1250,14 @@ where
         let next_chunk = tokio::select! {
             chunk = response.chunk() => {
                 idle_elapsed = std::time::Duration::ZERO;
-                chunk.map_err(|e| {
-                    let _ = fs::remove_file(&part);
-                    AssetError::Network(e.to_string())
-                })?
+                match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        drop(file);
+                        let _ = fs::remove_file(&part);
+                        return Err(AssetError::Network(e.to_string()));
+                    }
+                }
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
                 idle_elapsed += std::time::Duration::from_millis(250);
@@ -1349,6 +1373,13 @@ pub fn extract_tar_bz2_safely(archive_path: &Path, dest_dir: &Path) -> Result<()
             validate_rel_symlink(&out_path, dest_dir, &link_target)?;
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
+                let canon_dest = fs::canonicalize(dest_dir)?;
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canon_dest) {
+                    return Err(AssetError::Archive(
+                        "symlink parent escapes destination".to_owned(),
+                    ));
+                }
             }
             #[cfg(unix)]
             {
@@ -1363,6 +1394,13 @@ pub fn extract_tar_bz2_safely(archive_path: &Path, dest_dir: &Path) -> Result<()
         if kind.is_file() {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
+                let canon_dest = fs::canonicalize(dest_dir)?;
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canon_dest) {
+                    return Err(AssetError::Archive(
+                        "file parent escapes destination".to_owned(),
+                    ));
+                }
             }
             let mut out = fs::File::create(&out_path)?;
             io::copy(&mut entry, &mut out)?;
@@ -1496,10 +1534,14 @@ fn missing_sherpa_hint() -> &'static str {
 }
 
 fn probe_server_help(path: &Path) -> Result<(), String> {
-    let output = Command::new(path)
-        .arg("--help")
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(path);
+    cmd.arg("--help");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(())
     } else {
@@ -1516,6 +1558,11 @@ fn probe_sherpa_help(path: &Path) -> Result<(), String> {
     let mut cmd = Command::new(path);
     configure_sherpa_library_env(&mut cmd, path);
     cmd.arg("--help");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let output = cmd.output().map_err(|e| e.to_string())?;
     let combined = format!(
         "{}\n{}",

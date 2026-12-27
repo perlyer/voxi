@@ -106,6 +106,7 @@ pub fn init_graph_schema(conn: &Connection) -> Result<(), String> {
             entity_id INTEGER NOT NULL,
             PRIMARY KEY (conversation_id, entity_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_conv_entities_entity ON conversation_entities(entity_id);
         CREATE TABLE IF NOT EXISTS conversation_links (
             source_id TEXT NOT NULL,
             target_id TEXT NOT NULL,
@@ -114,6 +115,7 @@ pub fn init_graph_schema(conn: &Connection) -> Result<(), String> {
             weight INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (source_id, target_id, relation)
         );
+        CREATE INDEX IF NOT EXISTS idx_conv_links_target ON conversation_links(target_id);
         CREATE TABLE IF NOT EXISTS action_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             conversation_id TEXT NOT NULL,
@@ -556,6 +558,20 @@ fn index_conversation_analysis_inner(
 }
 
 pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Result<(), String> {
+    let load_id_set = |sql: &str| -> HashSet<String> {
+        conn.prepare(sql)
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| row.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default()
+    };
+    let fts_ids = load_id_set("SELECT conversation_id FROM conversations_fts");
+    let entities_ids = load_id_set("SELECT DISTINCT conversation_id FROM conversation_entities");
+    let actions_ids = load_id_set("SELECT DISTINCT conversation_id FROM action_items");
+
     let mut stmt = conn
         .prepare(
             "SELECT r.id, COALESCE(r.title, 'Запись'), a.payload_json
@@ -573,30 +589,12 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
     drop(stmt);
 
     for (id, title, payload_json) in records {
-        let fts_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM conversations_fts WHERE conversation_id = ?1)",
-                params![id],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
+        let fts_exists = fts_ids.contains(&id);
 
         if let Some(raw_json) = payload_json {
-            let entities_indexed: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM conversation_entities WHERE conversation_id = ?1)",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .unwrap_or(false);
+            let entities_indexed = entities_ids.contains(&id);
             if let Ok(analysis) = serde_json::from_str::<AnalysisV1>(&raw_json) {
-                let actions_indexed: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM action_items WHERE conversation_id = ?1)",
-                        params![id],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or(false);
+                let actions_indexed = actions_ids.contains(&id);
                 let needs_entities = !entities_indexed && !analysis.entities.is_empty();
                 if !fts_exists || needs_entities {
                     let turns = load_turns_from_disk(recordings_root, &id);
@@ -987,13 +985,13 @@ pub fn build_knowledge_graph(
         .map(|e| (e.id, e.name.to_lowercase()))
         .collect();
 
-    // Load all recordings ordered newest first.
+    // Load matching recordings newest first (apply filters BEFORE LIMIT 200 so older matches stay visible).
     let all_conversations: Vec<GraphConversationNode> = conn
         .prepare(
             "SELECT r.id, COALESCE(r.title, 'Запись'), r.created_at_ms, r.duration_ms, a.summary
              FROM recordings r
              LEFT JOIN analyses a ON a.conversation_id = r.id
-             ORDER BY r.created_at_ms DESC LIMIT 200",
+             ORDER BY r.created_at_ms DESC",
         )
         .ok()
         .and_then(|mut stmt| {
@@ -1046,6 +1044,7 @@ pub fn build_knowledge_graph(
             }
             true
         })
+        .take(200)
         .map(|mut conv| {
             if normalized_kind.is_some() {
                 conv.entity_ids
@@ -1196,7 +1195,6 @@ fn load_projects_by_conversation(conn: &Connection) -> HashMap<String, Vec<Strin
 }
 
 pub fn list_action_items(conn: &Connection) -> Vec<ActionItemRecord> {
-    let projects_by_conv = load_projects_by_conversation(conn);
     let Ok(mut stmt) = conn.prepare(
         "SELECT a.id, a.conversation_id, COALESCE(r.title, 'Запись'), r.created_at_ms, a.owner, a.task, a.done
          FROM action_items a
@@ -1207,26 +1205,31 @@ pub fn list_action_items(conn: &Connection) -> Vec<ActionItemRecord> {
     };
 
     let Ok(rows) = stmt.query_map([], |row| {
-        let conversation_id: String = row.get(1)?;
-        let projects = projects_by_conv
-            .get(&conversation_id)
-            .cloned()
-            .unwrap_or_default();
         Ok(ActionItemRecord {
             id: row.get(0)?,
-            conversation_id,
+            conversation_id: row.get(1)?,
             conversation_title: row.get(2)?,
             created_at_ms: row.get(3)?,
             owner: row.get(4)?,
             task: row.get(5)?,
             done: row.get::<_, i64>(6)? != 0,
-            projects,
+            projects: Vec::new(),
         })
     }) else {
         return Vec::new();
     };
 
-    rows.filter_map(Result::ok).collect()
+    let mut items: Vec<ActionItemRecord> = rows.filter_map(Result::ok).collect();
+    if items.is_empty() {
+        return items;
+    }
+    let projects_by_conv = load_projects_by_conversation(conn);
+    for item in &mut items {
+        if let Some(projects) = projects_by_conv.get(&item.conversation_id) {
+            item.projects = projects.clone();
+        }
+    }
+    items
 }
 
 #[cfg(test)]
@@ -1603,7 +1606,7 @@ fn sanitize_obsidian_filename(raw: &str, fallback_id: &str) -> String {
     }
 }
 
-fn format_date_iso(ms: i64) -> String {
+pub(crate) fn format_date_iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     // Civil date (YYYY-MM-DD) from Unix seconds in UTC without external chrono dep.
     let z = secs.div_euclid(86_400) + 719_468;
@@ -1630,20 +1633,34 @@ fn format_date_iso_local(conn: &Connection, ms: i64) -> String {
     .unwrap_or_else(|| format_date_iso(ms))
 }
 
-fn escape_yaml_quoted(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+pub(crate) fn escape_yaml_quoted(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
 }
 
-pub fn export_obsidian_vault(
-    conn: &Connection,
-    recordings_root: &Path,
-    target_dir: &Path,
-    single_conversation_id: Option<&str>,
-) -> Result<ObsidianExportResult, String> {
-    let calls_dir = target_dir.join("Calls");
-    fs::create_dir_all(&calls_dir)
-        .map_err(|e| format!("Failed to create Obsidian export folder: {e}"))?;
+pub struct ObsidianCallExportRow {
+    conv_id: String,
+    title: String,
+    date_str: String,
+    duration_ms: u64,
+    payload_json: Option<String>,
+    entities: Vec<String>,
+    related: Vec<RelatedRecordingSummary>,
+    conv_tasks: Vec<ActionItemRecord>,
+    stem: String,
+}
 
+pub struct ObsidianExportData {
+    rows: Vec<ObsidianCallExportRow>,
+    stem_by_id: HashMap<String, String>,
+    is_single: bool,
+}
+
+pub fn collect_obsidian_export_data(
+    conn: &Connection,
+    single_conversation_id: Option<&str>,
+) -> Result<ObsidianExportData, String> {
     let mut stmt = conn
         .prepare(
             "SELECT r.id, COALESCE(r.title, 'Запись'), r.created_at_ms, r.duration_ms, a.payload_json
@@ -1653,7 +1670,7 @@ pub fn export_obsidian_vault(
         )
         .map_err(|e| e.to_string())?;
 
-    let rows: Vec<(String, String, i64, u64, Option<String>)> = stmt
+    let raw_rows: Vec<(String, String, i64, u64, Option<String>)> = stmt
         .query_map([], |row| {
             Ok((
                 row.get(0)?,
@@ -1684,8 +1701,8 @@ pub fn export_obsidian_vault(
 
     let mut used_stems: HashSet<String> = HashSet::new();
     let mut stem_by_id: HashMap<String, String> = HashMap::new();
-    let mut all_stems = Vec::with_capacity(rows.len());
-    for (conv_id, title, _, _, _) in &rows {
+    let mut all_stems = Vec::with_capacity(raw_rows.len());
+    for (conv_id, title, _, _, _) in &raw_rows {
         let base_stem = sanitize_obsidian_filename(title, conv_id);
         let stem = if used_stems.insert(base_stem.to_lowercase()) {
             base_stem
@@ -1699,22 +1716,64 @@ pub fn export_obsidian_vault(
         all_stems.push(stem);
     }
 
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for ((conv_id, title, created_at_ms, duration_ms, payload_json), stem) in
+        raw_rows.into_iter().zip(all_stems)
+    {
+        let date_str = format_date_iso_local(conn, created_at_ms);
+        let entities = load_entity_names_for_conversation(conn, &conv_id);
+        let related = list_related_conversations(conn, &conv_id);
+        let conv_tasks = items_by_conv.remove(&conv_id).unwrap_or_default();
+        rows.push(ObsidianCallExportRow {
+            conv_id,
+            title,
+            date_str,
+            duration_ms,
+            payload_json,
+            entities,
+            related,
+            conv_tasks,
+            stem,
+        });
+    }
+
+    Ok(ObsidianExportData {
+        rows,
+        stem_by_id,
+        is_single: single_conversation_id.is_some(),
+    })
+}
+
+pub fn write_obsidian_export_data(
+    data: ObsidianExportData,
+    recordings_root: &Path,
+    target_dir: &Path,
+) -> Result<ObsidianExportResult, String> {
+    let calls_dir = target_dir.join("Calls");
+    fs::create_dir_all(&calls_dir)
+        .map_err(|e| format!("Failed to create Obsidian export folder: {e}"))?;
+
     let mut exported_calls = 0usize;
     let mut exported_tasks = 0usize;
     let mut moc_entries: Vec<(String, String, String)> = Vec::new();
     let mut action_sections: Vec<String> = Vec::new();
 
-    for ((conv_id, title, created_at_ms, duration_ms, payload_json), stem) in
-        rows.into_iter().zip(all_stems)
-    {
-        let date_str = format_date_iso_local(conn, created_at_ms);
+    for row in data.rows {
+        let ObsidianCallExportRow {
+            conv_id,
+            title,
+            date_str,
+            duration_ms,
+            payload_json,
+            entities,
+            related,
+            conv_tasks,
+            stem,
+        } = row;
         let analysis = payload_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<AnalysisV1>(raw).ok());
         let turns = load_turns_from_disk(recordings_root, &conv_id);
-        let entities = load_entity_names_for_conversation(conn, &conv_id);
-        let related = list_related_conversations(conn, &conv_id);
-        let conv_tasks = items_by_conv.get(&conv_id).cloned().unwrap_or_default();
 
         let mut md = String::new();
         md.push_str("---\n");
@@ -1786,7 +1845,8 @@ pub fn export_obsidian_vault(
         if !related.is_empty() {
             md.push_str("## Related Calls\n\n");
             for peer in &related {
-                let peer_stem = stem_by_id
+                let peer_stem = data
+                    .stem_by_id
                     .get(&peer.conversation_id)
                     .cloned()
                     .unwrap_or_else(|| {
@@ -1827,11 +1887,25 @@ pub fn export_obsidian_vault(
                     let _ = fs::create_dir_all(&attach_dir);
                     md.push_str("\n## Screenshots\n\n");
                     for shot in promoted {
-                        let src_img = recordings_root.join(&conv_id).join(&shot.relative_path);
+                        let rec_dir = recordings_root.join(&conv_id);
+                        let Ok(src_img) = crate::state::resolve_safe_recording_path(
+                            &rec_dir,
+                            &shot.relative_path,
+                        ) else {
+                            continue;
+                        };
                         let Ok(src_bytes) = fs::read(&src_img) else {
                             continue;
                         };
-                        let out_name = format!("{}.jpg", shot.id);
+                        let safe_shot_id: String = shot
+                            .id
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                            .collect();
+                        if safe_shot_id.is_empty() || safe_shot_id == "." || safe_shot_id == ".." {
+                            continue;
+                        }
+                        let out_name = format!("{safe_shot_id}.jpg");
                         let dst_img = attach_dir.join(&out_name);
                         let flattened =
                             flatten_annotated_jpeg(&src_bytes, &shot.annotations, None, 86)
@@ -1859,7 +1933,7 @@ pub fn export_obsidian_vault(
         moc_entries.push((date_str, stem, title));
     }
 
-    if single_conversation_id.is_none() {
+    if !data.is_single {
         let mut moc = String::from("# Voxi Knowledge Base\n\n## Calls\n\n");
         for (date_str, stem, title) in &moc_entries {
             moc.push_str(&format!("- {date_str} — [[Calls/{stem}|{title}]]\n"));
@@ -1888,6 +1962,17 @@ pub fn export_obsidian_vault(
         exported_calls,
         exported_tasks,
     })
+}
+
+#[cfg(test)]
+pub fn export_obsidian_vault(
+    conn: &Connection,
+    recordings_root: &Path,
+    target_dir: &Path,
+    single_conversation_id: Option<&str>,
+) -> Result<ObsidianExportResult, String> {
+    let data = collect_obsidian_export_data(conn, single_conversation_id)?;
+    write_obsidian_export_data(data, recordings_root, target_dir)
 }
 
 #[cfg(test)]

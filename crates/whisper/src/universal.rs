@@ -106,13 +106,6 @@ impl UniversalAsrManager {
         }
     }
 
-    pub fn is_loaded(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
-    }
-
     /// Convenience helper accepting 16 kHz mono i16 PCM directly from Voxi's VAD segments.
     pub fn transcribe_pcm_i16(
         &self,

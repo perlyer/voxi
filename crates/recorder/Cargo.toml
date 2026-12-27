@@ -6,7 +6,6 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,5 +23,6 @@ libc.workspace = true
 windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 tokio.workspace = true
 tempfile = "3.12"

@@ -30,7 +30,7 @@ import {
   IconSber,
   IconUpload,
 } from "./icons";
-import { SelectMenu } from "./SelectMenu";
+import { MicSelectors, sherpaEstimatedSizeMb } from "./settingsShared";
 
 export interface OnboardingViewProps {
   view: DesktopViewState;
@@ -372,58 +372,23 @@ export function OnboardingView({
 
                 {audioInputs.length > 0 && (
                   <div className="onboard-list">
-                    <div className="settings-grid-2">
-                      <div className="settings-field">
-                        <span>{setS.micPreferredLabel}</span>
-                        <SelectMenu
-                          ariaLabel={setS.micPreferredLabel}
-                          value={view.settings.preferred_microphone ?? ""}
-                          options={[
-                            { value: "", label: setS.micSystemDefault },
-                            ...audioInputs.map((d) => ({
-                              value: d.id,
-                              label: d.is_bluetooth
-                                ? `${d.name} (Bluetooth)`
-                                : d.name,
-                            })),
-                          ]}
-                          onChange={(val) =>
-                            updateSettingsField({
-                              preferred_microphone: val || null,
-                            })
-                          }
-                        />
-                      </div>
-
-                      {view.engine.platform === "macos" && (
-                        <div className="settings-field">
-                          <span>{setS.micClamshellLabel}</span>
-                          <SelectMenu
-                            ariaLabel={setS.micClamshellLabel}
-                            value={view.settings.clamshell_microphone ?? ""}
-                            options={[
-                              { value: "", label: setS.micSystemDefault },
-                              ...audioInputs.map((d) => ({
-                                value: d.id,
-                                label: d.is_bluetooth
-                                  ? `${d.name} (Bluetooth)`
-                                  : d.name,
-                              })),
-                            ]}
-                            onChange={(val) =>
-                              updateSettingsField({
-                                clamshell_microphone: val || null,
-                              })
-                            }
-                          />
-                        </div>
-                      )}
-                    </div>
-                    {activeMicIsBluetooth && (
-                      <p className="settings-ai-status is-warn" role="status">
-                        {setS.micBluetoothWarning}
-                      </p>
-                    )}
+                    <MicSelectors
+                      audioInputs={audioInputs}
+                      platform={view.engine.platform}
+                      preferredMicrophone={view.settings.preferred_microphone}
+                      clamshellMicrophone={view.settings.clamshell_microphone}
+                      preferredLabel={setS.micPreferredLabel}
+                      clamshellLabel={setS.micClamshellLabel}
+                      systemDefaultLabel={setS.micSystemDefault}
+                      bluetoothWarning={setS.micBluetoothWarning}
+                      showBluetoothWarning={activeMicIsBluetooth}
+                      onChangePreferred={(val) =>
+                        updateSettingsField({ preferred_microphone: val })
+                      }
+                      onChangeClamshell={(val) =>
+                        updateSettingsField({ clamshell_microphone: val })
+                      }
+                    />
                   </div>
                 )}
 
@@ -540,11 +505,7 @@ export function OnboardingView({
                       >
                         <span>
                           {setS.downloadSherpa(
-                            view.engine.platform === "windows"
-                              ? 30
-                              : view.engine.platform === "linux"
-                                ? 27
-                                : 20,
+                            sherpaEstimatedSizeMb(view.engine.platform),
                           )}
                         </span>
                       </button>
@@ -620,7 +581,10 @@ export function OnboardingView({
                                 type="button"
                                 className="btn btn--ghost btn--compact model-select-btn"
                                 onClick={() =>
-                                  updateSettingsField({ model_id: m.id })
+                                  updateSettingsField({
+                                    model_id: m.id,
+                                    custom_gguf_model_path: null,
+                                  })
                                 }
                               >
                                 <span>{setS.selectBtn}</span>

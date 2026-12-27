@@ -198,12 +198,33 @@ impl ChangeDetector {
     }
 
     pub fn register_committed_frame(&mut self, frame_id: String, dhash64: u64) {
-        self.active_frame_id = Some(frame_id.clone());
         let fp = self
             .prev_luma
             .as_deref()
             .map(tile_means_16x9)
             .unwrap_or([0u8; TOTAL_TILES]);
+        self.register_committed_frame_with_fp(frame_id, dhash64, fp);
+    }
+
+    pub fn register_committed_frame_with_luma(
+        &mut self,
+        frame_id: String,
+        dhash64: u64,
+        luma: Vec<u8>,
+    ) {
+        let fp = tile_means_16x9(&luma);
+        self.prev_luma = Some(luma);
+        self.prev_dhash = dhash64;
+        self.register_committed_frame_with_fp(frame_id, dhash64, fp);
+    }
+
+    fn register_committed_frame_with_fp(
+        &mut self,
+        frame_id: String,
+        dhash64: u64,
+        fp: [u8; TOTAL_TILES],
+    ) {
+        self.active_frame_id = Some(frame_id.clone());
         self.lru.retain(|(_, _, id)| id != &frame_id);
         if self.lru.len() >= LRU_CAPACITY {
             self.lru.pop_front();

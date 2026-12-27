@@ -86,12 +86,12 @@ impl DurableFs for StdDurableFs {
 /// Flush file contents. On Windows, `FlushFileBuffers` requires write access, so a
 /// read-only open returns `PermissionDenied`.
 #[cfg(not(windows))]
-fn sync_file(path: &Path) -> io::Result<()> {
+pub fn sync_file(path: &Path) -> io::Result<()> {
     OpenOptions::new().read(true).open(path)?.sync_all()
 }
 
 #[cfg(windows)]
-fn sync_file(path: &Path) -> io::Result<()> {
+pub fn sync_file(path: &Path) -> io::Result<()> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -103,12 +103,12 @@ fn sync_file(path: &Path) -> io::Result<()> {
 /// `FILE_FLAG_BACKUP_SEMANTICS` or `File::open` returns `PermissionDenied`.
 /// `FlushFileBuffers` also needs write access on the directory handle.
 #[cfg(not(windows))]
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub fn sync_directory(path: &Path) -> io::Result<()> {
     fs::File::open(path)?.sync_all()
 }
 
 #[cfg(windows)]
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub fn sync_directory(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;

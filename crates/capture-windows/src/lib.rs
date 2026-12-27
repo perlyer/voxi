@@ -7,9 +7,10 @@ use std::thread::JoinHandle;
 
 use async_trait::async_trait;
 use voxi_capture_api::{
-    CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics, CaptureSink,
-    PreparedCapture,
+    load_level, CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics,
+    CaptureSink, PreparedCapture, LEVEL_NONE_BITS,
 };
+pub use voxi_capture_api::{rms_f32, store_level};
 
 /// Shared pure-Rust helpers for Windows WASAPI PCM conversion and RMS metering.
 pub fn bytes_le_to_f32(bytes: &[u8]) -> Vec<f32> {
@@ -17,18 +18,6 @@ pub fn bytes_le_to_f32(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
-}
-
-pub fn rms_f32(samples: &[f32]) -> Option<f32> {
-    if samples.is_empty() {
-        return None;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .filter(|s| s.is_finite())
-        .map(|&s| f64::from(s) * f64::from(s))
-        .sum();
-    Some((sum_sq / samples.len() as f64).sqrt() as f32)
 }
 
 pub fn remap_channels(samples: &[f32], src_channels: usize, dst_channels: usize) -> Vec<f32> {
@@ -62,25 +51,12 @@ pub fn remap_channels(samples: &[f32], src_channels: usize, dst_channels: usize)
     out
 }
 
-pub fn store_level(slot: &AtomicU32, rms: Option<f32>) {
-    if let Some(value) = rms {
-        slot.store(value.to_bits(), Ordering::Release);
-    }
-}
-
-pub fn load_level(slot: &AtomicU32) -> Option<f32> {
-    let bits = slot.load(Ordering::Acquire);
-    if bits == 0 {
-        None
-    } else {
-        Some(f32::from_bits(bits))
-    }
-}
-
 pub struct WindowsCaptureAdapter {
     running: Arc<AtomicBool>,
     system_level: Arc<AtomicU32>,
     microphone_level: Arc<AtomicU32>,
+    #[cfg(windows)]
+    microphone_device_id: Option<String>,
     #[cfg(windows)]
     threads: Vec<JoinHandle<()>>,
     started: bool,
@@ -90,8 +66,10 @@ impl Default for WindowsCaptureAdapter {
     fn default() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            system_level: Arc::new(AtomicU32::new(0)),
-            microphone_level: Arc::new(AtomicU32::new(0)),
+            system_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+            microphone_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+            #[cfg(windows)]
+            microphone_device_id: None,
             #[cfg(windows)]
             threads: Vec::new(),
             started: false,
@@ -111,27 +89,24 @@ mod platform {
         time::{Duration, Instant},
     };
 
-    use voxi_capture_api::{CaptureError, CaptureEvent, CaptureSink, PcmFrame};
-    use voxi_domain::{TimestampNs, TrackRole};
+    use voxi_capture_api::{monotonic_ns, CaptureError, CaptureEvent, CaptureSink, PcmFrame};
+    use voxi_domain::TrackRole;
     use wasapi::{
-        get_default_device, get_default_device_for_role, initialize_mta, Direction, Role,
-        SampleType, ShareMode, WasapiError, WaveFormat,
+        get_default_device, get_default_device_for_role, initialize_mta, DeviceEnumerator,
+        Direction, Role, SampleType, ShareMode, WasapiError, WaveFormat,
     };
 
-    use super::{bytes_le_to_f32, remap_channels, rms_f32, store_level};
+    use super::{bytes_le_to_f32, rms_f32, store_level};
 
     const TARGET_SAMPLE_RATE: usize = 48_000;
     const SILENCE_STEP_MS: u64 = 40;
-
-    fn monotonic_ns(start: Instant) -> TimestampNs {
-        TimestampNs(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-    }
 
     pub fn spawn_capture_threads(
         sink: Arc<dyn CaptureSink>,
         running: Arc<AtomicBool>,
         mic_level: Arc<AtomicU32>,
         sys_level: Arc<AtomicU32>,
+        mic_device_id: Option<String>,
     ) -> Result<Vec<JoinHandle<()>>, CaptureError> {
         let start = Instant::now();
         let mic_thread = {
@@ -144,6 +119,7 @@ mod platform {
                         TrackRole::Microphone,
                         1,
                         false,
+                        mic_device_id.as_deref(),
                         sink.clone(),
                         running,
                         mic_level,
@@ -159,13 +135,14 @@ mod platform {
         let sys_thread = {
             let sink = Arc::clone(&sink);
             let running = Arc::clone(&running);
-            thread::Builder::new()
+            match thread::Builder::new()
                 .name("voxi-wasapi-loopback".to_owned())
                 .spawn(move || {
                     if let Err(err) = capture_loop(
                         TrackRole::System,
                         2,
                         true,
+                        None,
                         sink.clone(),
                         running,
                         sys_level,
@@ -174,33 +151,48 @@ mod platform {
                         let _ = err;
                         sink.push_event(CaptureEvent::Fatal { code: 102 });
                     }
-                })
-                .map_err(|_| CaptureError::NativeFailure(102))?
+                }) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    running.store(false, Ordering::Release);
+                    let _ = mic_thread.join();
+                    return Err(CaptureError::NativeFailure(102));
+                }
+            }
         };
 
         Ok(vec![mic_thread, sys_thread])
     }
 
-    fn open_device(loopback: bool) -> Result<wasapi::Device, WasapiError> {
+    fn open_device(loopback: bool, device_id: Option<&str>) -> Result<wasapi::Device, WasapiError> {
         if loopback {
             get_default_device(&Direction::Render)
         } else {
+            if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(enumerator) = DeviceEnumerator::new() {
+                    if let Ok(dev) = enumerator.get_device(id) {
+                        return Ok(dev);
+                    }
+                }
+            }
             get_default_device_for_role(&Direction::Capture, &Role::Communications)
                 .or_else(|_| get_default_device(&Direction::Capture))
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_loop(
         role: TrackRole,
         target_channels: usize,
         loopback: bool,
+        device_id: Option<&str>,
         sink: Arc<dyn CaptureSink>,
         running: Arc<AtomicBool>,
         level_slot: Arc<AtomicU32>,
         start: Instant,
     ) -> Result<(), WasapiError> {
         let _ = initialize_mta();
-        let device = open_device(loopback)?;
+        let device = open_device(loopback, device_id)?;
         let mut audio_client = device.get_iaudioclient()?;
         let desired_format = WaveFormat::new(
             32,
@@ -222,8 +214,6 @@ mod platform {
         let capture_client = audio_client.get_audiocaptureclient()?;
         let mut queue: VecDeque<u8> =
             VecDeque::with_capacity(TARGET_SAMPLE_RATE * target_channels * 4);
-        let silence_samples_per_step =
-            (TARGET_SAMPLE_RATE * target_channels * SILENCE_STEP_MS as usize) / 1000;
         let mut last_audio_at = Instant::now();
 
         audio_client.start_stream()?;
@@ -237,12 +227,11 @@ mod platform {
                         }
                         let flags = capture_client.read_from_device_to_deque(&mut queue)?;
                         let bytes: Vec<u8> = queue.drain(..).collect();
-                        let mut samples = if flags.silent {
+                        let samples = if flags.silent {
                             vec![0.0_f32; bytes.len() / 4]
                         } else {
                             bytes_le_to_f32(&bytes)
                         };
-                        samples = remap_channels(&samples, target_channels, target_channels);
                         if !samples.is_empty() {
                             store_level(&level_slot, rms_f32(&samples));
                             sink.push_pcm(PcmFrame {
@@ -256,10 +245,14 @@ mod platform {
                 }
                 Err(WasapiError::EventTimeout) => {
                     // WASAPI loopback only signals buffer events while audio is playing.
-                    // Emit silence chunks on idle periods so system & mic tracks stay time-aligned.
-                    if loopback && last_audio_at.elapsed() >= Duration::from_millis(SILENCE_STEP_MS)
-                    {
-                        let silence = vec![0.0_f32; silence_samples_per_step];
+                    // Emit wall-clock-accurate silence chunks so system & mic tracks stay aligned.
+                    let elapsed = last_audio_at.elapsed();
+                    if loopback && elapsed >= Duration::from_millis(SILENCE_STEP_MS) {
+                        let elapsed_frames = ((elapsed.as_nanos() * TARGET_SAMPLE_RATE as u128)
+                            / 1_000_000_000)
+                            .min((TARGET_SAMPLE_RATE * 2) as u128)
+                            as usize;
+                        let silence = vec![0.0_f32; elapsed_frames * target_channels];
                         store_level(&level_slot, Some(0.0));
                         sink.push_pcm(PcmFrame {
                             role,
@@ -283,13 +276,18 @@ mod platform {
 
 #[async_trait]
 impl CaptureAdapter for WindowsCaptureAdapter {
-    async fn prepare(&mut self, _config: CaptureConfig) -> Result<PreparedCapture, CaptureError> {
+    async fn prepare(&mut self, config: CaptureConfig) -> Result<PreparedCapture, CaptureError> {
         #[cfg(windows)]
         {
+            self.microphone_device_id = config
+                .microphone_device_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             Ok(PreparedCapture)
         }
         #[cfg(not(windows))]
         {
+            let _ = config;
             Err(CaptureError::UnsupportedPlatform)
         }
     }
@@ -300,14 +298,16 @@ impl CaptureAdapter for WindowsCaptureAdapter {
         }
         #[cfg(windows)]
         {
-            self.system_level.store(0, Ordering::Release);
-            self.microphone_level.store(0, Ordering::Release);
+            self.system_level.store(LEVEL_NONE_BITS, Ordering::Release);
+            self.microphone_level
+                .store(LEVEL_NONE_BITS, Ordering::Release);
             self.running.store(true, Ordering::Release);
             match platform::spawn_capture_threads(
                 sink,
                 Arc::clone(&self.running),
                 Arc::clone(&self.microphone_level),
                 Arc::clone(&self.system_level),
+                self.microphone_device_id.clone(),
             ) {
                 Ok(threads) => {
                     self.threads = threads;
@@ -387,9 +387,11 @@ mod tests {
 
     #[test]
     fn rms_and_atomic_levels_round_trip() {
-        let slot = AtomicU32::new(0);
+        let slot = AtomicU32::new(LEVEL_NONE_BITS);
         assert_eq!(load_level(&slot), None);
-        let rms = rms_f32(&[0.5, -0.5]).unwrap();
+        store_level(&slot, Some(0.0));
+        assert_eq!(load_level(&slot), Some(0.0));
+        let rms = rms_f32(&[0.5, -0.5, f32::NAN]).unwrap();
         assert!((rms - 0.5).abs() < 1e-6);
         store_level(&slot, Some(rms));
         assert!((load_level(&slot).unwrap() - 0.5).abs() < 1e-6);

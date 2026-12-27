@@ -16,7 +16,7 @@ import {
 import type { PendingAction } from "../hooks/useDesktopState";
 import { getStrings } from "../i18n";
 import {
-  DEFAULT_AI_TEMPLATES,
+  defaultAiTemplatesForLang,
   formatMmSs,
   formatRecordingDateTime,
   matchProjectRule,
@@ -44,6 +44,7 @@ import {
   IconCamera,
   IconCheck,
   IconClose,
+  IconCopy,
   IconExport,
   IconPlay,
   IconRefresh,
@@ -73,7 +74,6 @@ export interface TranscriptViewProps {
   aiSettings?: AiSettings;
   appleIntelligenceAvailable?: boolean;
   aiModel?: string;
-  aiModelChoices?: readonly string[];
   defaultAnalysisPreset?: AnalysisPreset;
   initialTab?: "transcript" | "analysis" | "visuals";
   analyzing: boolean;
@@ -95,8 +95,6 @@ export interface TranscriptViewProps {
   ) => void;
   onDeleteAiNote?: (noteId: string) => void;
   onSelectAi?: (nextAi: AiSettings) => void;
-  onChangeAiModel?: (model: string) => void;
-  onChangeDefaultPreset?: (preset: AnalysisPreset) => void;
   onCancelAnalyze?: () => void;
   onSeekConsumed?: () => void;
   onCopyAnalysis: () => void;
@@ -171,45 +169,6 @@ function renderHighlightedText(text: string, normalizedQuery: string): ReactNode
   return nodes;
 }
 
-function IconCopy() {
-  return (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <rect
-        x="5.5"
-        y="5.5"
-        width="8"
-        height="8"
-        rx="1.5"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-      />
-      <path
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinejoin="round"
-        d="M10.5 5.5 V3.5 A1 1 0 0 0 9.5 2.5 H3.5 A1 1 0 0 0 2.5 3.5 V9.5 A1 1 0 0 0 3.5 10.5 H5.5"
-      />
-    </svg>
-  );
-}
-
-function IconRetranscribe() {
-  return (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <path
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        d="M13 8 A5 5 0 1 1 11.5 4.4 M13 2.5 V5.2 H10.3"
-      />
-    </svg>
-  );
-}
-
 function IconFinder() {
   return (
     <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -260,7 +219,7 @@ export function TranscriptView({
   turns,
   analysis,
   notes = [],
-  aiTemplates = DEFAULT_AI_TEMPLATES,
+  aiTemplates,
   aiProjectRules = [],
   aiExportFolder = null,
   screenshots = [],
@@ -311,6 +270,13 @@ export function TranscriptView({
 }: TranscriptViewProps) {
   const s = getStrings(uiLanguage).transcript;
   const gStrings = getStrings(uiLanguage).graph;
+  const resolvedTemplates = useMemo(
+    () =>
+      aiTemplates && aiTemplates.length > 0
+        ? aiTemplates
+        : defaultAiTemplatesForLang(uiLanguage),
+    [aiTemplates, uiLanguage],
+  );
   const [draftTitle, setDraftTitle] = useState(recordingTitle ?? "");
   const [query, setQuery] = useState("");
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
@@ -352,14 +318,16 @@ export function TranscriptView({
 
   const [runnerOpen, setRunnerOpen] = useState(false);
   const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>(() => {
-    const validIds = new Set(aiTemplates.map((t) => t.id));
+    const validIds = new Set(resolvedTemplates.map((t) => t.id));
     const fromRule = (matchedRule?.template_ids ?? []).filter((id) =>
       validIds.has(id),
     );
     if (fromRule.length > 0) return fromRule;
-    const defaults = aiTemplates.filter((t) => t.run_by_default).map((t) => t.id);
+    const defaults = resolvedTemplates
+      .filter((t) => t.run_by_default)
+      .map((t) => t.id);
     if (defaults.length > 0) return defaults;
-    return aiTemplates[0] ? [aiTemplates[0].id] : [];
+    return resolvedTemplates[0] ? [resolvedTemplates[0].id] : [];
   });
   const [expandedPromptId, setExpandedPromptId] = useState<string | null>(null);
   const [customPrompt, setCustomPrompt] = useState("");
@@ -395,7 +363,15 @@ export function TranscriptView({
     return () => window.clearTimeout(timer);
   }, [armedDeleteNoteId]);
 
+  const prevNoteIdsRef = useRef<Set<string>>(new Set(notes.map((n) => n.id)));
   useEffect(() => {
+    const prevIds = prevNoteIdsRef.current;
+    const added = notes.find((n) => !prevIds.has(n.id));
+    prevNoteIdsRef.current = new Set(notes.map((n) => n.id));
+    if (added) {
+      setActiveDocId(added.id);
+      return;
+    }
     if (notes.length === 0) {
       setActiveDocId("legacy");
     } else if (
@@ -409,15 +385,17 @@ export function TranscriptView({
   }, [notes, analysis, activeDocId]);
 
   useEffect(() => {
-    const validIds = new Set(aiTemplates.map((t) => t.id));
+    const validIds = new Set(resolvedTemplates.map((t) => t.id));
     setSelectedTemplateIds((prev) => {
       const kept = prev.filter((id) => validIds.has(id));
       if (kept.length > 0) return kept;
-      const defaults = aiTemplates.filter((t) => t.run_by_default).map((t) => t.id);
+      const defaults = resolvedTemplates
+        .filter((t) => t.run_by_default)
+        .map((t) => t.id);
       if (defaults.length > 0) return defaults;
-      return aiTemplates[0] ? [aiTemplates[0].id] : [];
+      return resolvedTemplates[0] ? [resolvedTemplates[0].id] : [];
     });
-  }, [aiTemplates]);
+  }, [resolvedTemplates]);
 
   const toggleTemplateSelection = (id: string) => {
     setSelectedTemplateIds((prev) =>
@@ -504,6 +482,8 @@ export function TranscriptView({
   const programmaticScrollAtRef = useRef(0);
   const turnCopiedTimerRef = useRef<number | null>(null);
   const actionsCopiedTimerRef = useRef<number | null>(null);
+  const initialFlashRef = useRef(copyFlashKey);
+  const titleEscapeRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -561,6 +541,14 @@ export function TranscriptView({
   );
 
   useEffect(() => {
+    if (initialSeek) {
+      onSeekConsumedRef.current?.();
+    }
+    // Consume initialSeek once on mount so revisiting later doesn't replay the seek.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     if (!initialSeek || initialSeek.seq === lastAppliedSeekSeqRef.current) {
       return;
     }
@@ -574,7 +562,8 @@ export function TranscriptView({
   }, [initialSeek, triggerAudioSeek]);
 
   useEffect(() => {
-    if (copyFlashKey <= 0) return;
+    if (copyFlashKey <= 0 || copyFlashKey === initialFlashRef.current) return;
+    initialFlashRef.current = copyFlashKey;
     setCopied(true);
     const timer = window.setTimeout(() => setCopied(false), 1_600);
     return () => window.clearTimeout(timer);
@@ -773,12 +762,20 @@ export function TranscriptView({
                 Array.from(event.currentTarget.value).slice(0, 200).join(""),
               )
             }
+            onBlur={() => {
+              if (titleEscapeRef.current) {
+                titleEscapeRef.current = false;
+                return;
+              }
+              saveTitle();
+            }}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
                 event.preventDefault();
                 saveTitle();
               } else if (event.key === "Escape") {
                 event.preventDefault();
+                titleEscapeRef.current = true;
                 setDraftTitle(recordingTitle ?? "");
                 event.currentTarget.blur();
               }
@@ -811,7 +808,31 @@ export function TranscriptView({
             }
             onClick={
               aiConfigured
-                ? () => onAnalyze(analysisPreset)
+                ? () => {
+                    setActiveTab("analysis");
+                    if (onRunTemplates) {
+                      const validIds = new Set(resolvedTemplates.map((t) => t.id));
+                      const fromRule = (matchedRule?.template_ids ?? []).filter(
+                        (id) => validIds.has(id),
+                      );
+                      const defaults = resolvedTemplates
+                        .filter((t) => t.run_by_default)
+                        .map((t) => t.id);
+                      const ids =
+                        fromRule.length > 0
+                          ? fromRule
+                          : defaults.length > 0
+                            ? defaults
+                            : resolvedTemplates[0]
+                              ? [resolvedTemplates[0].id]
+                              : [];
+                      if (ids.length > 0) {
+                        onRunTemplates(ids, null, null);
+                        return;
+                      }
+                    }
+                    onAnalyze(analysisPreset);
+                  }
                 : () => onOpenSettings("ai")
             }
             disabled={analyzing || turns.length === 0}
@@ -830,7 +851,7 @@ export function TranscriptView({
             onClick={canTranscribe ? onReTranscribe : () => onOpenSettings("speech")}
             disabled={pending === "re_transcribe"}
           >
-            <IconRetranscribe />
+            <IconRefresh />
           </button>
           <button
             type="button"
@@ -850,7 +871,7 @@ export function TranscriptView({
             </span>
           </button>
           <CopyPathMenu
-            disabled={pending !== null}
+            disabled={pending === "copy_path"}
             flashKey={pathCopyFlashKey}
             hasAnalysis={analysis !== null}
             uiLanguage={uiLanguage}
@@ -869,7 +890,24 @@ export function TranscriptView({
         </div>
       </header>
 
-      <div className="transcript-scroll-body">
+      <div
+        className="transcript-scroll-body"
+        onWheel={() => {
+          if (activeTab === "transcript" && isAudioPlaying && followPlayback) {
+            setFollowPlayback(false);
+          }
+        }}
+        onScroll={() => {
+          if (
+            activeTab === "transcript" &&
+            isAudioPlaying &&
+            followPlayback &&
+            Date.now() - programmaticScrollAtRef.current > 400
+          ) {
+            setFollowPlayback(false);
+          }
+        }}
+      >
         {hasAudio && (
           <AudioPlayer
             conversationId={conversationId}
@@ -879,6 +917,7 @@ export function TranscriptView({
             turns={turns}
             screenshots={screenshots}
             seekRequest={seekRequest}
+            keyboardEnabled={activeTab === "transcript"}
             uiLanguage={uiLanguage}
             onTimeChange={handlePlayerTimeChange}
             onSelectScreenshot={(shot) => {
@@ -1169,7 +1208,7 @@ export function TranscriptView({
               >
                 <p className="analysis-runner__hint">{s.templatesEmptyHint}</p>
                 <div className="analysis-runner__list">
-                  {aiTemplates.map((tpl) => {
+                  {resolvedTemplates.map((tpl) => {
                     const checked = selectedTemplateIds.includes(tpl.id);
                     const expanded = expandedPromptId === tpl.id;
                     return (
@@ -1358,10 +1397,18 @@ export function TranscriptView({
                       disabled={pending === "copy_analysis"}
                       onClick={() => {
                         if (activeNote) {
+                          if (!navigator.clipboard?.writeText) {
+                            onNotify?.(s.copyFailed, true);
+                            return;
+                          }
                           void navigator.clipboard
-                            ?.writeText(activeNote.markdown)
-                            .catch(() => {});
-                          onNotify?.(s.templatesCopiedNote, false);
+                            .writeText(activeNote.markdown)
+                            .then(() => {
+                              onNotify?.(s.templatesCopiedNote, false);
+                            })
+                            .catch(() => {
+                              onNotify?.(s.copyFailed, true);
+                            });
                         } else {
                           onCopyAnalysis();
                         }
@@ -1581,18 +1628,26 @@ export function TranscriptView({
                                       : `- [ ] ${item.task}`,
                                   )
                                   .join("\n");
-                                void navigator.clipboard
-                                  ?.writeText(md)
-                                  .catch(() => {});
-                                setActionsCopied(true);
-                                if (actionsCopiedTimerRef.current !== null) {
-                                  window.clearTimeout(actionsCopiedTimerRef.current);
+                                if (!navigator.clipboard?.writeText) {
+                                  onNotify?.(s.copyFailed, true);
+                                  return;
                                 }
-                                actionsCopiedTimerRef.current = window.setTimeout(
-                                  () => setActionsCopied(false),
-                                  1_600,
-                                );
-                                onNotify?.(s.actionsCopied);
+                                void navigator.clipboard
+                                  .writeText(md)
+                                  .then(() => {
+                                    setActionsCopied(true);
+                                    if (actionsCopiedTimerRef.current !== null) {
+                                      window.clearTimeout(actionsCopiedTimerRef.current);
+                                    }
+                                    actionsCopiedTimerRef.current = window.setTimeout(
+                                      () => setActionsCopied(false),
+                                      1_600,
+                                    );
+                                    onNotify?.(s.actionsCopied);
+                                  })
+                                  .catch(() => {
+                                    onNotify?.(s.copyFailed, true);
+                                  });
                               }}
                             >
                               <span>{actionsCopied ? s.copied : s.copyActionsBtn}</span>
@@ -1954,23 +2009,7 @@ export function TranscriptView({
           <p className="transcript-empty">{s.noSearchResults(query)}</p>
         ) : (
           <>
-            <ol
-              className="transcript-list"
-              onWheel={() => {
-                if (isAudioPlaying && followPlayback) {
-                  setFollowPlayback(false);
-                }
-              }}
-              onScroll={() => {
-                if (
-                  isAudioPlaying &&
-                  followPlayback &&
-                  Date.now() - programmaticScrollAtRef.current > 400
-                ) {
-                  setFollowPlayback(false);
-                }
-              }}
-            >
+            <ol className="transcript-list">
               {indexedFilteredTurns.map(({ turn, origIndex }) => {
                 const isActivePlayback = origIndex === activePlayingOrigIdx;
                 const itemClasses = [
@@ -2018,29 +2057,34 @@ export function TranscriptView({
 
                         if (editingSpeaker && editingSpeaker.turnIndex === origIndex) {
                           return (
-                            <input
-                              type="text"
-                              className="turn-speaker-edit"
-                              autoFocus
-                              aria-label={s.renameSpeakerSave}
-                              value={editingSpeaker.draft}
-                              onChange={(e) =>
-                                setEditingSpeaker({
-                                  ...editingSpeaker,
-                                  draft: e.target.value,
-                                })
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  commitSpeakerRename();
-                                } else if (e.key === "Escape") {
-                                  e.preventDefault();
-                                  setEditingSpeaker(null);
+                            <>
+                              <input
+                                type="text"
+                                className="turn-speaker-edit"
+                                autoFocus
+                                aria-label={s.renameSpeakerSave}
+                                value={editingSpeaker.draft}
+                                onChange={(e) =>
+                                  setEditingSpeaker({
+                                    ...editingSpeaker,
+                                    draft: e.target.value,
+                                  })
                                 }
-                              }}
-                              onBlur={commitSpeakerRename}
-                            />
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    commitSpeakerRename();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setEditingSpeaker(null);
+                                  }
+                                }}
+                                onBlur={commitSpeakerRename}
+                              />
+                              <span className="turn-speaker-hint">
+                                {s.renameSpeakerInlineHint}
+                              </span>
+                            </>
                           );
                         }
 
@@ -2078,16 +2122,26 @@ export function TranscriptView({
                         title={s.copyTurn}
                         onClick={() => {
                           const line = `[${formatMmSs(turn.start_ms)}] ${turn.speaker}: ${turn.text}`;
-                          void navigator.clipboard?.writeText(line).catch(() => {});
-                          setCopiedTurnIdx(origIndex);
-                          if (turnCopiedTimerRef.current !== null) {
-                            window.clearTimeout(turnCopiedTimerRef.current);
+                          if (!navigator.clipboard?.writeText) {
+                            onNotify?.(s.copyFailed, true);
+                            return;
                           }
-                          turnCopiedTimerRef.current = window.setTimeout(() => {
-                            setCopiedTurnIdx((cur) =>
-                              cur === origIndex ? null : cur,
-                            );
-                          }, 1_400);
+                          void navigator.clipboard
+                            .writeText(line)
+                            .then(() => {
+                              setCopiedTurnIdx(origIndex);
+                              if (turnCopiedTimerRef.current !== null) {
+                                window.clearTimeout(turnCopiedTimerRef.current);
+                              }
+                              turnCopiedTimerRef.current = window.setTimeout(() => {
+                                setCopiedTurnIdx((cur) =>
+                                  cur === origIndex ? null : cur,
+                                );
+                              }, 1_400);
+                            })
+                            .catch(() => {
+                              onNotify?.(s.copyFailed, true);
+                            });
                         }}
                       >
                         {copiedTurnIdx === origIndex ? (

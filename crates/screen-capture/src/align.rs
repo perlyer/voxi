@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     io::Cursor,
     path::Path,
@@ -218,6 +218,7 @@ struct ScoredCandidate {
     ocr_text: Option<String>,
     final_score: f64,
     linked_turn_index: Option<u32>,
+    dismissed: bool,
 }
 
 /// Stage 2 post-call alignment, scoring, NMS promotion, optional OCR, and filmstrip generation.
@@ -399,6 +400,7 @@ pub fn align_and_prune_recording_dir(
 
     // Preserve pre-existing OCR or run native OS OCR on top candidates (capped at 30).
     for (idx, item) in doc.items.iter().enumerate() {
+        candidates[idx].dismissed = item.status == ScreenshotStatus::Dismissed;
         if let Some(existing_ocr) = item.ocr_text.as_deref() {
             candidates[idx].ocr_text = Some(existing_ocr.to_owned());
         }
@@ -470,7 +472,10 @@ pub fn align_and_prune_recording_dir(
             if cur_src != full_dst && cur_src.is_file() && !full_dst.is_file() {
                 let _ = fs::copy(&cur_src, &full_dst);
             }
-            entry.relative_path = format!("screenshots/{file_name}");
+            if full_dst.is_file() {
+                entry.relative_path = format!("screenshots/{file_name}");
+                entry.filmstrip_path = None;
+            }
             entry.status = ScreenshotStatus::Promoted;
         } else {
             filmstrip_count += 1;
@@ -663,6 +668,7 @@ fn score_frames(
             ocr_text: None,
             final_score: base,
             linked_turn_index: best_turn,
+            dismissed: false,
         });
     }
     out
@@ -682,8 +688,11 @@ fn select_promoted_indices(
     let hours = ((max_ts as f64) / 3_600_000.0).ceil().max(1.0);
     let auto_cap = (hours * 25.0).round().max(8.0) as usize;
 
-    // 1. Always promote manual/pinned or annotated frames.
+    // 1. Always promote non-dismissed manual/pinned or annotated frames.
     for (idx, c) in candidates.iter().enumerate() {
+        if c.dismissed {
+            continue;
+        }
         if c.frame.trigger == ScreenshotTrigger::Manual
             || c.frame.pinned
             || !c.frame.annotations.items.is_empty()
@@ -692,9 +701,13 @@ fn select_promoted_indices(
         }
     }
 
-    // 2. Rank auto candidates by score desc and apply Temporal NMS.
+    // 2. Rank auto non-dismissed candidates by score desc and apply Temporal NMS.
     let mut ranked: Vec<usize> = (0..candidates.len())
-        .filter(|i| !selected.contains(i) && candidates[*i].final_score >= PROMOTE_THRESHOLD)
+        .filter(|i| {
+            !selected.contains(i)
+                && !candidates[*i].dismissed
+                && candidates[*i].final_score >= PROMOTE_THRESHOLD
+        })
         .collect();
     ranked.sort_by(|&a, &b| {
         candidates[b]
@@ -720,14 +733,30 @@ fn select_promoted_indices(
         }
     }
 
-    // 3. If no screenshots were promoted yet but frames exist, promote the highest-scoring frame
-    // with dwell >= MIN_DWELL_MS so the user gets at least one anchor if they enabled Auto mode.
-    if selected.is_empty() && !candidates.is_empty() {
-        if let Some((best_idx, _)) = candidates.iter().enumerate().max_by(|(_, a), (_, b)| {
-            a.final_score
-                .partial_cmp(&b.final_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
+    // 3. If no screenshots were promoted yet but active frames exist, promote the highest-scoring
+    // frame with dwell >= MIN_DWELL_MS (or highest-scoring overall if none reach MIN_DWELL_MS).
+    if selected.is_empty() {
+        let best_dwell = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.dismissed && total_dwell_ms(&c.frame.intervals) >= MIN_DWELL_MS)
+            .max_by(|(_, a), (_, b)| {
+                a.final_score
+                    .partial_cmp(&b.final_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let fallback = best_dwell.or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.dismissed)
+                .max_by(|(_, a), (_, b)| {
+                    a.final_score
+                        .partial_cmp(&b.final_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        if let Some((best_idx, _)) = fallback {
             selected.insert(best_idx);
         }
     }
@@ -819,9 +848,6 @@ pub fn prune_filmstrip_storage(
         }
     }
 
-    // Also update `screenshots.json` entries whose filmstrip file was pruned? We keep metadata intact
-    // cleanly; UI can check or show missing filmstrip gracefully.
-    let _ = HashMap::<String, u64>::new();
     reclaimed
 }
 

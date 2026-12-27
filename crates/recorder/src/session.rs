@@ -4,7 +4,7 @@ use std::{
 };
 
 use voxi_capture_api::{
-    CaptureAdapter, CaptureConfig, CaptureError, CaptureEvent, CaptureLevels, CaptureSink, PcmFrame,
+    CaptureAdapter, CaptureConfig, CaptureError, CaptureEvent, CaptureSink, PcmFrame,
 };
 use voxi_domain::{ConversationId, ManifestV1, TimestampNs, TrackRole};
 use voxi_storage::{
@@ -181,9 +181,6 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
     }
     pub fn state(&self) -> RecordingState {
         self.state
-    }
-    pub fn capture_levels(&self) -> CaptureLevels {
-        self.adapter.levels()
     }
     pub fn set_live_tap(&mut self, tap: Option<LivePcmTap>) {
         self.live_tap = tap;

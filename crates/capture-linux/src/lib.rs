@@ -7,27 +7,16 @@ use std::thread::JoinHandle;
 
 use async_trait::async_trait;
 use voxi_capture_api::{
-    CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics, CaptureSink,
-    PreparedCapture,
+    load_level, CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics,
+    CaptureSink, PreparedCapture, LEVEL_NONE_BITS,
 };
+pub use voxi_capture_api::{rms_f32, store_level};
 
 pub fn bytes_ne_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
         .map(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
-}
-
-pub fn rms_f32(samples: &[f32]) -> Option<f32> {
-    if samples.is_empty() {
-        return None;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .filter(|s| s.is_finite())
-        .map(|&s| f64::from(s) * f64::from(s))
-        .sum();
-    Some((sum_sq / samples.len() as f64).sqrt() as f32)
 }
 
 pub fn resolve_monitor_device_name(pactl_default_sink: Option<&str>) -> String {
@@ -38,25 +27,12 @@ pub fn resolve_monitor_device_name(pactl_default_sink: Option<&str>) -> String {
     }
 }
 
-pub fn store_level(slot: &AtomicU32, rms: Option<f32>) {
-    if let Some(value) = rms {
-        slot.store(value.to_bits(), Ordering::Release);
-    }
-}
-
-pub fn load_level(slot: &AtomicU32) -> Option<f32> {
-    let bits = slot.load(Ordering::Acquire);
-    if bits == 0 {
-        None
-    } else {
-        Some(f32::from_bits(bits))
-    }
-}
-
 pub struct LinuxCaptureAdapter {
     running: Arc<AtomicBool>,
     system_level: Arc<AtomicU32>,
     microphone_level: Arc<AtomicU32>,
+    #[cfg(target_os = "linux")]
+    microphone_device_id: Option<String>,
     #[cfg(target_os = "linux")]
     threads: Vec<JoinHandle<()>>,
     started: bool,
@@ -66,8 +42,10 @@ impl Default for LinuxCaptureAdapter {
     fn default() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            system_level: Arc::new(AtomicU32::new(0)),
-            microphone_level: Arc::new(AtomicU32::new(0)),
+            system_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+            microphone_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+            #[cfg(target_os = "linux")]
+            microphone_device_id: None,
             #[cfg(target_os = "linux")]
             threads: Vec::new(),
             started: false,
@@ -93,17 +71,13 @@ mod platform {
         stream::Direction,
     };
     use libpulse_simple_binding::Simple;
-    use voxi_capture_api::{CaptureError, CaptureEvent, CaptureSink, PcmFrame};
-    use voxi_domain::{TimestampNs, TrackRole};
+    use voxi_capture_api::{monotonic_ns, CaptureError, CaptureEvent, CaptureSink, PcmFrame};
+    use voxi_domain::TrackRole;
 
     use super::{bytes_ne_to_f32, resolve_monitor_device_name, rms_f32, store_level};
 
     const SAMPLE_RATE: u32 = 48_000;
     const CHUNK_FRAMES: usize = 1920; // 40ms @ 48kHz
-
-    fn monotonic_ns(start: Instant) -> TimestampNs {
-        TimestampNs(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-    }
 
     fn detect_monitor_source() -> String {
         let output = Command::new("pactl").arg("get-default-sink").output().ok();
@@ -118,6 +92,7 @@ mod platform {
         running: Arc<AtomicBool>,
         mic_level: Arc<AtomicU32>,
         sys_level: Arc<AtomicU32>,
+        mic_device_id: Option<String>,
     ) -> Result<Vec<JoinHandle<()>>, CaptureError> {
         let start = Instant::now();
         let monitor_source = detect_monitor_source();
@@ -128,16 +103,45 @@ mod platform {
             thread::Builder::new()
                 .name("voxi-pulse-mic".to_owned())
                 .spawn(move || {
-                    if let Err(()) = capture_stream(
-                        None,
-                        "Voxi Microphone",
-                        TrackRole::Microphone,
-                        1,
-                        sink.clone(),
-                        running,
-                        mic_level,
-                        start,
-                    ) {
+                    let res = if let Some(dev) = mic_device_id.as_deref() {
+                        capture_stream(
+                            Some(dev),
+                            "Voxi Microphone",
+                            TrackRole::Microphone,
+                            1,
+                            sink.clone(),
+                            Arc::clone(&running),
+                            Arc::clone(&mic_level),
+                            start,
+                        )
+                        .or_else(|_| {
+                            if !running.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            capture_stream(
+                                None,
+                                "Voxi Microphone",
+                                TrackRole::Microphone,
+                                1,
+                                sink.clone(),
+                                running,
+                                mic_level,
+                                start,
+                            )
+                        })
+                    } else {
+                        capture_stream(
+                            None,
+                            "Voxi Microphone",
+                            TrackRole::Microphone,
+                            1,
+                            sink.clone(),
+                            running,
+                            mic_level,
+                            start,
+                        )
+                    };
+                    if res.is_err() {
                         sink.push_event(CaptureEvent::Fatal { code: 201 });
                     }
                 })
@@ -147,7 +151,7 @@ mod platform {
         let sys_thread = {
             let sink = Arc::clone(&sink);
             let running = Arc::clone(&running);
-            thread::Builder::new()
+            match thread::Builder::new()
                 .name("voxi-pulse-monitor".to_owned())
                 .spawn(move || {
                     if let Err(()) = capture_stream(
@@ -162,11 +166,37 @@ mod platform {
                     ) {
                         sink.push_event(CaptureEvent::Fatal { code: 202 });
                     }
-                })
-                .map_err(|_| CaptureError::NativeFailure(202))?
+                }) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    running.store(false, Ordering::Release);
+                    let _ = mic_thread.join();
+                    return Err(CaptureError::NativeFailure(202));
+                }
+            }
         };
 
         Ok(vec![mic_thread, sys_thread])
+    }
+
+    pub fn join_threads_bounded(threads: Vec<JoinHandle<()>>) {
+        let deadline = Instant::now() + std::time::Duration::from_millis(1500);
+        for handle in threads {
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                // PulseAudio Simple::read() can block indefinitely on a suspended monitor sink.
+                // Reap on a detached thread so stop()/drop() never freezes the app.
+                let _ = thread::Builder::new()
+                    .name("voxi-pulse-reaper".to_owned())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -222,13 +252,18 @@ mod platform {
 
 #[async_trait]
 impl CaptureAdapter for LinuxCaptureAdapter {
-    async fn prepare(&mut self, _config: CaptureConfig) -> Result<PreparedCapture, CaptureError> {
+    async fn prepare(&mut self, config: CaptureConfig) -> Result<PreparedCapture, CaptureError> {
         #[cfg(target_os = "linux")]
         {
+            self.microphone_device_id = config
+                .microphone_device_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             Ok(PreparedCapture)
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = config;
             Err(CaptureError::UnsupportedPlatform)
         }
     }
@@ -239,14 +274,16 @@ impl CaptureAdapter for LinuxCaptureAdapter {
         }
         #[cfg(target_os = "linux")]
         {
-            self.system_level.store(0, Ordering::Release);
-            self.microphone_level.store(0, Ordering::Release);
+            self.system_level.store(LEVEL_NONE_BITS, Ordering::Release);
+            self.microphone_level
+                .store(LEVEL_NONE_BITS, Ordering::Release);
             self.running.store(true, Ordering::Release);
             match platform::spawn_capture_threads(
                 sink,
                 Arc::clone(&self.running),
                 Arc::clone(&self.microphone_level),
                 Arc::clone(&self.system_level),
+                self.microphone_device_id.clone(),
             ) {
                 Ok(threads) => {
                     self.threads = threads;
@@ -270,9 +307,8 @@ impl CaptureAdapter for LinuxCaptureAdapter {
         self.running.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
-            for handle in self.threads.drain(..) {
-                let _ = handle.join();
-            }
+            let threads: Vec<_> = self.threads.drain(..).collect();
+            platform::join_threads_bounded(threads);
         }
         self.started = false;
         Ok(())
@@ -295,9 +331,8 @@ impl Drop for LinuxCaptureAdapter {
         self.running.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
-            for handle in self.threads.drain(..) {
-                let _ = handle.join();
-            }
+            let threads: Vec<_> = self.threads.drain(..).collect();
+            platform::join_threads_bounded(threads);
         }
     }
 }

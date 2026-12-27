@@ -34,32 +34,3 @@ pub enum TrackRole {
     Microphone,
     System,
 }
-
-#[derive(Debug)]
-pub enum VoxiError {
-    InvalidConversationId(uuid::Error),
-}
-
-impl fmt::Display for VoxiError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConversationId(error) => {
-                write!(formatter, "invalid conversation ID: {error}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for VoxiError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidConversationId(error) => Some(error),
-        }
-    }
-}
-
-impl From<uuid::Error> for VoxiError {
-    fn from(error: uuid::Error) -> Self {
-        Self::InvalidConversationId(error)
-    }
-}

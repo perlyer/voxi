@@ -7,28 +7,29 @@ import {
   buildDemoState,
   getDemoPreset,
 } from "./demo";
-import type {
-  AiConfigProposal,
-  AiConnectionCheck,
-  AiSettings,
-  AnalysisPreset,
-  AnnotationsV1,
-  AppSettings,
-  AskAnswer,
-  AskHistoryTurn,
-  AudioInputDevice,
-  DesktopViewState,
-  EntityKind,
-  KnowledgeGraphView,
-  LocalAiProbe,
-  ModelId,
-  ObsidianExportResult,
-  ResultPathKind,
-  ScreenshotEntry,
-  ScreenshotStatus,
-  StorageItem,
-  UpdateCheckResult,
-  WindowsEngineKind,
+import {
+  APP_VERSION,
+  type AiConfigProposal,
+  type AiConnectionCheck,
+  type AiSettings,
+  type AnalysisPreset,
+  type AnnotationsV1,
+  type AppSettings,
+  type AskAnswer,
+  type AskHistoryTurn,
+  type AudioInputDevice,
+  type DesktopViewState,
+  type EntityKind,
+  type KnowledgeGraphView,
+  type LocalAiProbe,
+  type ModelId,
+  type ObsidianExportResult,
+  type ResultPathKind,
+  type ScreenshotEntry,
+  type ScreenshotStatus,
+  type StorageItem,
+  type UpdateCheckResult,
+  type WindowsEngineKind,
 } from "./model";
 
 const STATE_EVENT = "voxi://state";
@@ -144,18 +145,6 @@ export function getAiConfigPrompt(uiLanguage?: string): Promise<string> {
   return invoke<string>("get_ai_config_prompt", {
     uiLanguage: uiLanguage ?? null,
   });
-}
-
-export function previewAiConfigPatch(rawJson: string): Promise<AiConfigProposal> {
-  if (getDemoPreset() !== null) {
-    return getState().then((st) => ({
-      summary: "Демо-патч применён",
-      changes: ["Обновлены настройки из JSON"],
-      actions: [],
-      next_settings: st.settings,
-    }));
-  }
-  return invoke<AiConfigProposal>("preview_ai_config_patch", { rawJson });
 }
 
 export function getMcpConfigSnippet(): Promise<string> {
@@ -441,8 +430,13 @@ export function deleteRecording(conversationId: string): Promise<DesktopViewStat
   return invoke<DesktopViewState>("delete_recording", { conversationId });
 }
 
-export function copyTranscript(): Promise<void> {
-  return invoke<void>("copy_transcript");
+export function copyTranscript(conversationId?: string): Promise<void> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve();
+  }
+  return invoke<void>("copy_transcript", {
+    conversationId: conversationId ?? null,
+  });
 }
 
 export function copyAnalysis(): Promise<void> {
@@ -460,11 +454,19 @@ export function copyFullNote(): Promise<void> {
 }
 
 export function copyResultPath(kind: ResultPathKind): Promise<void> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve();
+  }
   return invoke<void>("copy_result_path", { kind });
 }
 
-export function openResultFolder(): Promise<void> {
-  return invoke<void>("open_result_folder");
+export function openResultFolder(conversationId?: string): Promise<void> {
+  if (getDemoPreset() !== null) {
+    return Promise.resolve();
+  }
+  return invoke<void>("open_result_folder", {
+    conversationId: conversationId ?? null,
+  });
 }
 
 export function updateSettings(settings: AppSettings): Promise<DesktopViewState> {
@@ -569,8 +571,8 @@ export function openPermissionSettings(kind: "microphone" | "screen_recording"):
 export function checkUpdates(): Promise<UpdateCheckResult> {
   if (getDemoPreset() !== null) {
     return Promise.resolve({
-      current_version: "0.5.0",
-      latest_version: "0.5.0",
+      current_version: APP_VERSION,
+      latest_version: APP_VERSION,
       update_available: false,
       release_url: "https://github.com/perlyer/Voxi/releases",
       notes: null,
@@ -651,13 +653,6 @@ export function exportObsidian(
     targetDir: targetDir?.trim() ? targetDir.trim() : null,
     conversationId,
   });
-}
-
-export function openDirectory(path: string): Promise<void> {
-  if (getDemoPreset() !== null) {
-    return Promise.resolve();
-  }
-  return invoke<void>("open_directory", { path });
 }
 
 export function captureScreenshotNow(): Promise<ScreenshotEntry> {
@@ -766,7 +761,7 @@ export function subscribeState(
     let tick = 1;
     const id = window.setInterval(() => {
       onState(buildDemoState("recording", tick++));
-    }, 60);
+    }, 100);
     return Promise.resolve(() => window.clearInterval(id));
   }
   if (demo !== null) {

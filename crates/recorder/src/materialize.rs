@@ -46,7 +46,6 @@ use crate::SealedConversation;
 
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 const MIN_FLAC_BLOCK: usize = 64;
-const MAX_FLAC_BLOCK: usize = 32767;
 const TARGET_FLAC_BLOCK: usize = 4096;
 
 /// FLAC metadata block type tag for `STREAMINFO`, per the format
@@ -776,10 +775,9 @@ impl<'a> SegmentFeed<'a> {
     }
 }
 
-/// Splits `total_frames` into a sequence of FLAC block sizes, each within
-/// the valid `[MIN_FLAC_BLOCK, MAX_FLAC_BLOCK]` range, that sum exactly to
-/// `total_frames`. Every block is filled with real decoded samples (never
-/// padded), so the produced FLAC stream never contains synthesized silence.
+/// Splits `total_frames` into RFC 9639 fixed-blocksize FLAC block lengths:
+/// every non-final block is strictly `TARGET_FLAC_BLOCK` (4096 frames), and
+/// the final block holds the remaining `1..=TARGET_FLAC_BLOCK` frames.
 fn block_plan(total_frames: usize) -> Result<Vec<usize>, MaterializeError> {
     if total_frames == 0 {
         return Ok(Vec::new());
@@ -787,20 +785,11 @@ fn block_plan(total_frames: usize) -> Result<Vec<usize>, MaterializeError> {
     if total_frames < MIN_FLAC_BLOCK {
         return Err(MaterializeError::Encode);
     }
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(total_frames.div_ceil(TARGET_FLAC_BLOCK));
     let mut remaining = total_frames;
-    while remaining > MAX_FLAC_BLOCK {
-        let take = if remaining - TARGET_FLAC_BLOCK >= MIN_FLAC_BLOCK
-            || remaining - TARGET_FLAC_BLOCK == 0
-        {
-            TARGET_FLAC_BLOCK
-        } else {
-            // Merge the undersized tail into this block instead of leaving a
-            // final block below MIN_FLAC_BLOCK.
-            remaining - MIN_FLAC_BLOCK
-        };
-        blocks.push(take);
-        remaining -= take;
+    while remaining > TARGET_FLAC_BLOCK {
+        blocks.push(TARGET_FLAC_BLOCK);
+        remaining -= TARGET_FLAC_BLOCK;
     }
     blocks.push(remaining);
     Ok(blocks)
@@ -817,9 +806,10 @@ fn encode_workers() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
-/// Encodes consecutive blocks into fixed-size FLAC frames numbered from
-/// `first_frame_number`, in order. Each frame depends only on its own block
-/// and number, so the result is byte-identical to encoding them one at a time.
+/// Encodes consecutive blocks into fixed-size FLAC frame bytes numbered from
+/// `first_frame_number`, in order. Blocks shorter than `flacenc`'s 64-frame
+/// floor (only possible for the final block) are emitted as RFC 9639 verbatim
+/// fixed-blocksize frames so audio is never padded with silence.
 fn encode_frames(
     config: &flacenc::error::Verified<flacenc::config::Encoder>,
     stream_info: &StreamInfo,
@@ -827,8 +817,8 @@ fn encode_frames(
     blocks: &[Vec<i32>],
     first_frame_number: usize,
     workers: usize,
-) -> Result<Vec<flacenc::component::Frame>, MaterializeError> {
-    let encode_one = |offset: usize, samples: &Vec<i32>| {
+) -> Result<Vec<Vec<u8>>, MaterializeError> {
+    let encode_one = |offset: usize, samples: &Vec<i32>| -> Result<Vec<u8>, MaterializeError> {
         let block_len = samples
             .len()
             .checked_div(channels)
@@ -836,13 +826,27 @@ fn encode_frames(
         let frame_number = first_frame_number
             .checked_add(offset)
             .ok_or(MaterializeError::Overflow)?;
+        if block_len < flacenc::constant::MIN_BLOCK_SIZE {
+            return encode_verbatim_fixed_frame(
+                samples,
+                channels,
+                block_len,
+                frame_number,
+                stream_info,
+            );
+        }
         let mut framebuf = flacenc::source::FrameBuf::with_size(channels, block_len)
             .map_err(|_| MaterializeError::Encode)?;
         framebuf
             .fill_interleaved(samples)
             .map_err(|_| MaterializeError::Encode)?;
-        flacenc::encode_fixed_size_frame(config, &framebuf, frame_number, stream_info)
-            .map_err(|_| MaterializeError::Encode)
+        let frame = flacenc::encode_fixed_size_frame(config, &framebuf, frame_number, stream_info)
+            .map_err(|_| MaterializeError::Encode)?;
+        let mut sink = ByteSink::new();
+        frame
+            .write(&mut sink)
+            .map_err(|_| MaterializeError::Encode)?;
+        Ok(sink.as_slice().to_vec())
     };
     map_indexed_in_parallel(
         blocks,
@@ -850,6 +854,144 @@ fn encode_frames(
         MaterializeError::Encode,
         |offset, samples| encode_one(offset, samples),
     )
+}
+
+fn encode_utf8_frame_number(out: &mut Vec<u8>, n: u32) {
+    let v = n as u64;
+    if v < 0x80 {
+        out.push(v as u8);
+    } else if v < 0x800 {
+        out.push(0xC0 | ((v >> 6) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else if v < 0x1_0000 {
+        out.push(0xE0 | ((v >> 12) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else if v < 0x20_0000 {
+        out.push(0xF0 | ((v >> 18) as u8));
+        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else if v < 0x400_0000 {
+        out.push(0xF8 | ((v >> 24) as u8));
+        out.push(0x80 | (((v >> 18) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else {
+        out.push(0xFC | ((v >> 30) as u8));
+        out.push(0x80 | (((v >> 24) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 18) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    }
+}
+
+fn flac_crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &b in bytes {
+        crc ^= b;
+        for _ in 0..8 {
+            if crc & 0x80 != 0 {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn flac_crc16(bytes: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in bytes {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x8005;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn encode_verbatim_fixed_frame(
+    samples: &[i32],
+    channels: usize,
+    block_len: usize,
+    frame_number: usize,
+    stream_info: &StreamInfo,
+) -> Result<Vec<u8>, MaterializeError> {
+    if block_len == 0 || block_len > 256 || channels == 0 || channels > 8 {
+        return Err(MaterializeError::Encode);
+    }
+    if frame_number >= (1usize << 31) || samples.len() != block_len * channels {
+        return Err(MaterializeError::Encode);
+    }
+    let sample_rate = stream_info.sample_rate();
+    let sr_code: u8 = match sample_rate {
+        48_000 => 0b1010,
+        44_100 => 0b1001,
+        32_000 => 0b0111,
+        24_000 => 0b0110,
+        22_050 => 0b0101,
+        16_000 => 0b0100,
+        8_000 => 0b0011,
+        1..=65_535 => 0b1101,
+        _ => return Err(MaterializeError::Encode),
+    };
+    let bps = stream_info.bits_per_sample();
+    let bps_code: u8 = match bps {
+        8 => 0b001,
+        12 => 0b010,
+        16 => 0b100,
+        20 => 0b101,
+        24 => 0b110,
+        _ => 0b000,
+    };
+    if !matches!(bps, 8 | 16 | 24) {
+        return Err(MaterializeError::Encode);
+    }
+
+    let mut out = Vec::with_capacity(16 + block_len * channels * (bps / 8));
+    // Sync code (14 bits) + reserved 0 + blocking_strategy = 0 (fixed-blocksize).
+    out.push(0xFF);
+    out.push(0xF8);
+    // Block size code 0b0110 (8-bit n-1 follows) + sample rate code.
+    out.push((0b0110 << 4) | sr_code);
+    // Independent channel assignment (channels - 1) + sample size code + reserved 0.
+    out.push((((channels - 1) as u8) << 4) | (bps_code << 1));
+    encode_utf8_frame_number(&mut out, frame_number as u32);
+    out.push((block_len - 1) as u8);
+    if sr_code == 0b1101 {
+        out.extend_from_slice(&(sample_rate as u16).to_be_bytes());
+    }
+    let crc8 = flac_crc8(&out);
+    out.push(crc8);
+
+    // Byte-aligned verbatim subframes (0 wasted bits, subframe type 0b000001 -> 0x02).
+    for ch in 0..channels {
+        out.push(0x02);
+        for f in 0..block_len {
+            let s = samples[f * channels + ch];
+            match bps {
+                8 => out.push(s as i8 as u8),
+                16 => out.extend_from_slice(&(s as i16).to_be_bytes()),
+                24 => {
+                    let be = s.to_be_bytes();
+                    out.extend_from_slice(&be[1..4]);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let crc16 = flac_crc16(&out);
+    out.extend_from_slice(&crc16.to_be_bytes());
+    Ok(out)
 }
 
 /// Writes the FLAC magic and the (fixed 34-byte) `STREAMINFO` metadata
@@ -917,7 +1059,8 @@ fn encode_role(
     let mut pcm_md5 = Md5::new();
     let mut frame_number = 0_usize;
     let mut frames_written = 0_u64;
-    let mut frame_sink = ByteSink::new();
+    let mut min_frame_bytes = usize::MAX;
+    let mut max_frame_bytes = 0_usize;
     let workers = encode_workers();
     for batch_plan in blocks.chunks(workers * BLOCKS_PER_WORKER) {
         let mut batch = Vec::with_capacity(batch_plan.len());
@@ -939,13 +1082,10 @@ fn encode_role(
             frame_number,
             workers,
         )?;
-        for (frame, block_len) in frames.iter().zip(batch_plan) {
-            stream_info.update_frame_info(frame);
-            frame_sink.clear();
-            frame
-                .write(&mut frame_sink)
-                .map_err(|_| MaterializeError::Encode)?;
-            file.write_all(frame_sink.as_slice())
+        for (frame_bytes, block_len) in frames.iter().zip(batch_plan) {
+            min_frame_bytes = min_frame_bytes.min(frame_bytes.len());
+            max_frame_bytes = max_frame_bytes.max(frame_bytes.len());
+            file.write_all(frame_bytes)
                 .map_err(|_| MaterializeError::Io)?;
             frame_number = frame_number
                 .checked_add(1)
@@ -956,6 +1096,18 @@ fn encode_role(
         }
     }
 
+    if let Some(&fixed_block) = blocks.first() {
+        // RFC 9639 §8.2: fixed-blocksize streams set min_block_size == max_block_size
+        // (the final block may be shorter than the fixed size).
+        stream_info
+            .set_block_sizes(fixed_block, fixed_block)
+            .map_err(|_| MaterializeError::Encode)?;
+    }
+    if max_frame_bytes > 0 {
+        stream_info
+            .set_frame_sizes(min_frame_bytes, max_frame_bytes)
+            .map_err(|_| MaterializeError::Encode)?;
+    }
     stream_info.set_total_samples(
         usize::try_from(frames_written).map_err(|_| MaterializeError::Overflow)?,
     );
@@ -1158,43 +1310,12 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-#[cfg(not(windows))]
 fn sync_file(path: &Path) -> Result<(), MaterializeError> {
-    fs::OpenOptions::new()
-        .read(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| MaterializeError::Io)
+    voxi_storage::sync_file(path).map_err(|_| MaterializeError::Io)
 }
 
-#[cfg(windows)]
-fn sync_file(path: &Path) -> Result<(), MaterializeError> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| MaterializeError::Io)
-}
-
-#[cfg(not(windows))]
 fn sync_dir(path: &Path) -> Result<(), MaterializeError> {
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| MaterializeError::Io)
-}
-
-#[cfg(windows)]
-fn sync_dir(path: &Path) -> Result<(), MaterializeError> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| MaterializeError::Io)
+    voxi_storage::sync_directory(path).map_err(|_| MaterializeError::Io)
 }
 
 #[cfg(test)]
@@ -1231,8 +1352,14 @@ mod tests {
         for total in [64, 100, 4096, 4097, 32767, 32768, 32831, 100_000, 1_000_003] {
             let blocks = block_plan(total).unwrap();
             assert_eq!(blocks.iter().sum::<usize>(), total);
-            for block in blocks {
-                assert!((MIN_FLAC_BLOCK..=MAX_FLAC_BLOCK).contains(&block));
+            if total <= TARGET_FLAC_BLOCK {
+                assert_eq!(blocks, vec![total]);
+            } else {
+                for &block in &blocks[..blocks.len() - 1] {
+                    assert_eq!(block, TARGET_FLAC_BLOCK);
+                }
+                let last = *blocks.last().unwrap();
+                assert!((1..=TARGET_FLAC_BLOCK).contains(&last));
             }
         }
     }
@@ -1335,9 +1462,8 @@ mod tests {
             })
             .collect();
         for workers in [1, 3, 16] {
-            let frames =
+            let actual =
                 encode_frames(&config, &stream_info, channels, &blocks, 7, workers).unwrap();
-            let actual: Vec<Vec<u8>> = frames.iter().map(frame_bytes).collect();
             assert_eq!(actual, expected, "workers={workers}");
         }
     }
@@ -1371,5 +1497,101 @@ mod tests {
             Ok(item)
         });
         assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn encode_role_writes_fixed_4096_blocksize_and_roundtrips_bit_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_exact_flac = |path: &Path, samples_i16: &[i16], channels: usize| {
+            let total_frames = samples_i16.len() / channels;
+            let config = flacenc::config::Encoder::default().into_verified().unwrap();
+            let mut info = StreamInfo::new(48_000, channels, 16).unwrap();
+            let mut sink = ByteSink::new();
+            write_flac_header(&mut sink, &info).unwrap();
+            let header_len = sink.as_slice().len();
+            let mut frames_vec = Vec::new();
+            let mut rem = total_frames;
+            while rem > 4096 {
+                let take = if rem - 4096 >= 64 { 4096 } else { rem - 64 };
+                frames_vec.push(take);
+                rem -= take;
+            }
+            frames_vec.push(rem);
+            let mut pos = 0usize;
+            for (idx, &flen) in frames_vec.iter().enumerate() {
+                let slice_i32: Vec<i32> = samples_i16[pos * channels..(pos + flen) * channels]
+                    .iter()
+                    .map(|&s| i32::from(s))
+                    .collect();
+                let mut fb = flacenc::source::FrameBuf::with_size(channels, flen).unwrap();
+                fb.fill_interleaved(&slice_i32).unwrap();
+                let frame = flacenc::encode_fixed_size_frame(&config, &fb, idx, &info).unwrap();
+                info.update_frame_info(&frame);
+                frame.write(&mut sink).unwrap();
+                pos += flen;
+            }
+            info.set_total_samples(total_frames);
+            let mut bytes = sink.as_slice().to_vec();
+            let mut hdr_sink = ByteSink::new();
+            write_flac_header(&mut hdr_sink, &info).unwrap();
+            bytes[..header_len].copy_from_slice(hdr_sink.as_slice());
+            fs::write(path, bytes).unwrap();
+        };
+
+        for channels in [1usize, 2usize] {
+            for total_frames in [100usize, 4_096, 4_097, 4_159, 4_160, 100_000] {
+                let samples_i16: Vec<i16> = (0..total_frames * channels)
+                    .map(|i| (((i as i32 * 131 + channels as i32 * 17) % 30_000) - 15_000) as i16)
+                    .collect();
+                let seg_name = format!("seg_{channels}_{total_frames}.flac");
+                let seg_path = dir.path().join(&seg_name);
+                write_exact_flac(&seg_path, &samples_i16, channels);
+
+                let out_path = dir
+                    .path()
+                    .join(format!("out_{channels}_{total_frames}.flac"));
+                let format = RoleFormat {
+                    sample_rate: 48_000,
+                    channels: channels as u32,
+                    bits_per_sample: 16,
+                };
+                let artifact = encode_role(
+                    dir.path(),
+                    std::slice::from_ref(&seg_name),
+                    &format,
+                    total_frames as u64,
+                    &out_path,
+                    if channels == 1 {
+                        "microphone.flac"
+                    } else {
+                        "system.flac"
+                    },
+                )
+                .unwrap();
+                assert_eq!(artifact.frames, total_frames as u64);
+
+                let expected_fixed = total_frames.min(TARGET_FLAC_BLOCK) as u16;
+                let mut reader = claxon::FlacReader::open(&out_path).unwrap();
+                let info = reader.streaminfo();
+                assert_eq!(
+                    info.min_block_size, expected_fixed,
+                    "ch={channels} total={total_frames}"
+                );
+                assert_eq!(
+                    info.max_block_size, expected_fixed,
+                    "ch={channels} total={total_frames}"
+                );
+                assert_eq!(
+                    info.samples,
+                    Some(total_frames as u64),
+                    "ch={channels} total={total_frames}"
+                );
+                let decoded: Vec<i16> = reader
+                    .samples()
+                    .map(|s| i16::try_from(s.unwrap()).unwrap())
+                    .collect();
+                assert_eq!(decoded, samples_i16, "ch={channels} total={total_frames}");
+            }
+        }
     }
 }

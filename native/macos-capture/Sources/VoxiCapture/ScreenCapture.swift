@@ -89,27 +89,36 @@ private func isSystemOverlayApp(appName: String?, bundleId: String?) -> Bool {
     return false
 }
 
+private func onMainThreadSync<T>(_ work: () -> T) -> T {
+    if Thread.isMainThread {
+        return work()
+    }
+    return DispatchQueue.main.sync(execute: work)
+}
+
 private func backingScaleForRect(_ rect: CGRect) -> Double? {
     guard rect.width > 1.0, rect.height > 1.0 else {
         return nil
     }
-    var bestScale: Double?
-    var bestArea: CGFloat = 0
-    for screen in NSScreen.screens {
-        guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-            continue
-        }
-        let cgBounds = CGDisplayBounds(CGDirectDisplayID(num.uint32Value))
-        let inter = cgBounds.intersection(rect)
-        if !inter.isNull {
-            let area = inter.width * inter.height
-            if area > bestArea {
-                bestArea = area
-                bestScale = Double(screen.backingScaleFactor)
+    return onMainThreadSync {
+        var bestScale: Double?
+        var bestArea: CGFloat = 0
+        for screen in NSScreen.screens {
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                continue
+            }
+            let cgBounds = CGDisplayBounds(CGDirectDisplayID(num.uint32Value))
+            let inter = cgBounds.intersection(rect)
+            if !inter.isNull {
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    bestScale = Double(screen.backingScaleFactor)
+                }
             }
         }
+        return bestScale
     }
-    return bestScale
 }
 
 private func bestDisplayForRect(_ rect: CGRect, displays: [SCDisplay]) -> SCDisplay? {
@@ -176,10 +185,10 @@ private struct FrontmostWindowMeta: Sendable {
 }
 
 private func frontmostWindowMetadata() -> FrontmostWindowMeta? {
-    let frontApp = NSWorkspace.shared.frontmostApplication
-    let frontPid = frontApp?.processIdentifier
-    let frontName = frontApp?.localizedName
-    let frontBundle = frontApp?.bundleIdentifier
+    let (frontPid, frontName, frontBundle) = onMainThreadSync {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        return (frontApp?.processIdentifier, frontApp?.localizedName, frontApp?.bundleIdentifier)
+    }
     let frontIsVoxi = isVoxiApp(appName: frontName, bundleId: frontBundle) || isSystemOverlayApp(appName: frontName, bundleId: frontBundle)
 
     guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
@@ -339,8 +348,12 @@ public func voxiScreenCaptureFrameImpl(
     outcome.windowTitle = frontMeta?.windowTitle
 
     let semaphore = DispatchSemaphore(value: 0)
+    final class TaskHolder: @unchecked Sendable {
+        var task: Task<Void, Never>?
+    }
+    let holder = TaskHolder()
     voxiScreenCaptureQueue.async {
-        Task {
+        holder.task = Task {
             defer { semaphore.signal() }
             do {
                 var content = try await shareableContentCache.get(forceRefresh: false)
@@ -379,15 +392,15 @@ public func voxiScreenCaptureFrameImpl(
                         outcome.code = -3
                         return
                     }
-                    let excludedApps = content.applications.filter { app in
+                    let excludedWindows = content.windows.filter { win in
                         matchesExcluded(
-                            appName: app.applicationName,
-                            bundleId: app.bundleIdentifier,
-                            windowTitle: nil,
+                            appName: win.owningApplication?.applicationName,
+                            bundleId: win.owningApplication?.bundleIdentifier,
+                            windowTitle: win.title,
                             excluded: excluded
                         )
                     }
-                    filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+                    filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
                     targetBounds = display.frame
                     targetW = max(1, display.width)
                     targetH = max(1, display.height)
@@ -435,6 +448,7 @@ public func voxiScreenCaptureFrameImpl(
 
     let waited = semaphore.wait(timeout: .now() + .seconds(5))
     if waited == .timedOut {
+        holder.task?.cancel()
         return -3
     }
     if outcome.code != 0 {

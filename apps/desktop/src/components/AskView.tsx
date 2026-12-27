@@ -15,6 +15,7 @@ import {
   type DesktopViewState,
 } from "../model";
 import { AiModelPicker } from "./AiModelPicker";
+import { MarkdownView } from "./MarkdownView";
 import {
   IconClose,
   IconPlay,
@@ -78,6 +79,12 @@ export function AskView({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (scopeMode === "current" && !selectedRec) {
@@ -247,9 +254,36 @@ export function AskView({
           messages.map((msg) => (
             <article
               key={msg.id}
-              className={`ask-msg ask-msg--${msg.role}`}
+              className={`ask-msg ask-msg--${msg.role}${msg.failed ? " is-failed" : ""}`}
             >
-              <p className="ask-msg__text">{msg.content}</p>
+              {msg.role === "assistant" ? (
+                <MarkdownView
+                  markdown={msg.content}
+                  onJumpTimestamp={
+                    msg.citations && msg.citations.length > 0
+                      ? (ms) => onOpenCitation(msg.citations![0].conversation_id, ms)
+                      : undefined
+                  }
+                />
+              ) : (
+                <p className="ask-msg__text">{msg.content}</p>
+              )}
+              {msg.failed && (
+                <div className="ask-msg__failed-row">
+                  <span className="ask-msg__failed-badge">
+                    {lang === "en" ? "Failed to send" : "Ошибка отправки"}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--compact"
+                    disabled={loading || !aiConfigured}
+                    onClick={() => void sendQuestion(msg.content)}
+                  >
+                    <IconRefresh />
+                    <span>{lang === "en" ? "Retry" : "Повторить"}</span>
+                  </button>
+                </div>
+              )}
               {msg.citations && msg.citations.length > 0 && (
                 <div className="ask-citations">
                   <span className="ask-citations__label">

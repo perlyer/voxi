@@ -69,6 +69,7 @@ pub struct WhisperServer {
     port: u16,
     child: Child,
     client: reqwest::blocking::Client,
+    log_path: PathBuf,
     last_used: Instant,
 }
 
@@ -118,14 +119,30 @@ impl WhisperServer {
 
         let mut child = cmd.spawn().map_err(|e| ServerError::Spawn(e.to_string()))?;
 
-        let probe_client = reqwest::blocking::Client::builder()
+        let probe_client = match reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(1))
             .build()
-            .map_err(|e| ServerError::Spawn(e.to_string()))?;
-        let client = reqwest::blocking::Client::builder()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&log_path);
+                return Err(ServerError::Spawn(e.to_string()));
+            }
+        };
+        let client = match reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
-            .map_err(|e| ServerError::Spawn(e.to_string()))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&log_path);
+                return Err(ServerError::Spawn(e.to_string()));
+            }
+        };
 
         let probe_url = format!("http://127.0.0.1:{port}/");
         let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -159,7 +176,6 @@ impl WhisperServer {
                 .send()
             {
                 if resp.status().is_success() {
-                    let _ = std::fs::remove_file(&log_path);
                     break;
                 }
             }
@@ -181,6 +197,7 @@ impl WhisperServer {
             port,
             child,
             client,
+            log_path,
             last_used: Instant::now(),
         })
     }
@@ -238,6 +255,7 @@ impl Drop for WhisperServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.log_path);
     }
 }
 
@@ -289,17 +307,6 @@ pub struct WhisperServerManager {
 impl WhisperServerManager {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn transcribe_wav(
-        &self,
-        server_path: &Path,
-        model_path: &Path,
-        backend: BackendMode,
-        wav_bytes: Vec<u8>,
-        language: &str,
-    ) -> Result<Vec<RawWhisperSegment>, ServerError> {
-        self.transcribe_wav_with_prompt(server_path, model_path, backend, wav_bytes, language, None)
     }
 
     pub fn transcribe_wav_with_prompt(

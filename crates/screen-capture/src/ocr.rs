@@ -17,33 +17,36 @@ fn platform_ocr(image_bytes: &[u8]) -> Result<Option<String>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_ocr(image_bytes: &[u8]) -> Result<Option<String>, String> {
+fn run_tesseract(image_bytes: &[u8], lang: &str) -> Option<String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let Ok(mut child) = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", "rus+eng"])
+    let mut child = Command::new("tesseract")
+        .args(["stdin", "stdout", "-l", lang])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return Ok(None);
-    };
+        .ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(image_bytes);
     }
-    let Ok(output) = child.wait_with_output() else {
-        return Ok(None);
-    };
+    let output = child.wait_with_output().ok()?;
     if !output.status.success() {
-        return Ok(None);
+        return None;
     }
-    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if trimmed.is_empty() {
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn platform_ocr(image_bytes: &[u8]) -> Result<Option<String>, String> {
+    let text = run_tesseract(image_bytes, "rus+eng")
+        .or_else(|| run_tesseract(image_bytes, "eng"))
+        .unwrap_or_default();
+    if text.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(trimmed))
+        Ok(Some(text))
     }
 }
 

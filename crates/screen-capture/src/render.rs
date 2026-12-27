@@ -56,10 +56,9 @@ pub fn flatten_annotated_image(
                 stroke_width,
                 ..
             } => {
-                let mut c = parse_hex_color(color, 110);
-                c[3] = 110;
+                let c = parse_hex_color(color, 95);
                 let radius = ((stroke_width * f64::from(w.max(h))).round() as i32).max(4);
-                draw_polyline(&mut img, points, c, radius, true);
+                draw_highlight_polyline(&mut img, points, c, radius);
             }
             AnnotationItem::Pen {
                 points,
@@ -136,14 +135,18 @@ pub fn flatten_annotated_jpeg(
 }
 
 fn norm_rect_to_px(img_w: u32, img_h: u32, x: f64, y: f64, w: f64, h: f64) -> (i32, i32, i32, i32) {
-    let nx = x.min(x + w).clamp(0.0, 1.0);
-    let ny = y.min(y + h).clamp(0.0, 1.0);
-    let nw = w.abs().clamp(0.0, 1.0 - nx);
-    let nh = h.abs().clamp(0.0, 1.0 - ny);
-    let x0 = (nx * f64::from(img_w)).round() as i32;
-    let y0 = (ny * f64::from(img_h)).round() as i32;
-    let x1 = ((nx + nw) * f64::from(img_w)).round() as i32;
-    let y1 = ((ny + nh) * f64::from(img_h)).round() as i32;
+    let raw_x0 = x.min(x + w);
+    let raw_x1 = x.max(x + w);
+    let raw_y0 = y.min(y + h);
+    let raw_y1 = y.max(y + h);
+    let nx0 = raw_x0.clamp(0.0, 1.0);
+    let nx1 = raw_x1.clamp(0.0, 1.0);
+    let ny0 = raw_y0.clamp(0.0, 1.0);
+    let ny1 = raw_y1.clamp(0.0, 1.0);
+    let x0 = (nx0 * f64::from(img_w)).round() as i32;
+    let y0 = (ny0 * f64::from(img_h)).round() as i32;
+    let x1 = (nx1 * f64::from(img_w)).round() as i32;
+    let y1 = (ny1 * f64::from(img_h)).round() as i32;
     (
         x0.clamp(0, img_w as i32),
         y0.clamp(0, img_h as i32),
@@ -208,7 +211,7 @@ fn apply_redact(img: &mut RgbaImage, x: f64, y: f64, w: f64, h: f64, style: Reda
 
 fn parse_hex_color(hex: &str, alpha: u8) -> Rgba<u8> {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() >= 6 {
+    if clean.is_ascii() && clean.len() >= 6 {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&clean[0..2], 16),
             u8::from_str_radix(&clean[2..4], 16),
@@ -272,27 +275,123 @@ fn draw_segment(
     }
 }
 
+fn draw_highlight_polyline(img: &mut RgbaImage, points: &[[f64; 2]], color: Rgba<u8>, radius: i32) {
+    if points.is_empty() {
+        return;
+    }
+    let (w, h) = img.dimensions();
+    let iw = w as i32;
+    let ih = h as i32;
+    let px_pts: Vec<(i32, i32)> = points
+        .iter()
+        .map(|p| {
+            (
+                (p[0] * f64::from(w)).round() as i32,
+                (p[1] * f64::from(h)).round() as i32,
+            )
+        })
+        .collect();
+
+    let min_x = px_pts
+        .iter()
+        .map(|p| p.0)
+        .min()
+        .unwrap_or(0)
+        .saturating_sub(radius)
+        .max(0);
+    let max_x = px_pts
+        .iter()
+        .map(|p| p.0)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(radius)
+        .min(iw - 1);
+    let min_y = px_pts
+        .iter()
+        .map(|p| p.1)
+        .min()
+        .unwrap_or(0)
+        .saturating_sub(radius)
+        .max(0);
+    let max_y = px_pts
+        .iter()
+        .map(|p| p.1)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(radius)
+        .min(ih - 1);
+    if max_x < min_x || max_y < min_y {
+        return;
+    }
+
+    // Build a single coverage mask so overlapping discs blend onto the image only once.
+    let bw = (max_x - min_x + 1) as usize;
+    let bh = (max_y - min_y + 1) as usize;
+    let mut mask = vec![0_u8; bw * bh];
+    let r2 = radius * radius;
+    let mark_disc = |mask: &mut [u8], cx: i32, cy: i32| {
+        let x0 = (cx - radius).max(min_x);
+        let x1 = (cx + radius).min(max_x);
+        let y0 = (cy - radius).max(min_y);
+        let y1 = (cy + radius).min(max_y);
+        for py in y0..=y1 {
+            let dy = py - cy;
+            let row = (py - min_y) as usize * bw;
+            for px in x0..=x1 {
+                let dx = px - cx;
+                if dx * dx + dy * dy <= r2 {
+                    mask[row + (px - min_x) as usize] = 1;
+                }
+            }
+        }
+    };
+
+    if px_pts.len() == 1 {
+        mark_disc(&mut mask, px_pts[0].0, px_pts[0].1);
+    } else {
+        for pair in px_pts.windows(2) {
+            let (x0, y0) = pair[0];
+            let (x1, y1) = pair[1];
+            let dx = (x1 - x0) as f64;
+            let dy = (y1 - y0) as f64;
+            let steps = dx.hypot(dy).ceil().max(1.0) as i32;
+            for i in 0..=steps {
+                let t = f64::from(i) / f64::from(steps);
+                mark_disc(
+                    &mut mask,
+                    (f64::from(x0) + dx * t).round() as i32,
+                    (f64::from(y0) + dy * t).round() as i32,
+                );
+            }
+        }
+    }
+
+    for my in 0..bh {
+        let py = min_y + my as i32;
+        let row = my * bw;
+        for mx in 0..bw {
+            if mask[row + mx] != 0 {
+                blend_pixel(img, min_x + mx as i32, py, color);
+            }
+        }
+    }
+}
+
 fn draw_polyline(
     img: &mut RgbaImage,
     points: &[[f64; 2]],
     color: Rgba<u8>,
     radius: i32,
-    flat_alpha: bool,
+    _flat_alpha: bool,
 ) {
     if points.is_empty() {
         return;
     }
     let (w, h) = img.dimensions();
-    let effective = if flat_alpha {
-        // Use slightly lighter alpha per step so overlap isn't overly dark.
-        Rgba([color[0], color[1], color[2], 70])
-    } else {
-        color
-    };
     if points.len() == 1 {
         let px = (points[0][0] * f64::from(w)).round() as i32;
         let py = (points[0][1] * f64::from(h)).round() as i32;
-        draw_disc(img, px, py, radius, effective);
+        draw_disc(img, px, py, radius, color);
         return;
     }
     for pair in points.windows(2) {
@@ -300,7 +399,7 @@ fn draw_polyline(
         let y0 = (pair[0][1] * f64::from(h)).round() as i32;
         let x1 = (pair[1][0] * f64::from(w)).round() as i32;
         let y1 = (pair[1][1] * f64::from(h)).round() as i32;
-        draw_segment(img, x0, y0, x1, y1, radius, effective);
+        draw_segment(img, x0, y0, x1, y1, radius, color);
     }
 }
 
@@ -589,5 +688,26 @@ mod tests {
         // Inside the dark badge border drawn around (32, 32)
         let badge_idx = ((36 * 320 + 40) * 4) as usize;
         assert!(out_rgba[badge_idx] < 50 || out_rgba[badge_idx] > 200);
+    }
+
+    #[test]
+    fn highlight_blends_once_hex_utf8_safe_and_negative_rect_clamped() {
+        let offscreen = norm_rect_to_px(100, 100, -0.5, 0.0, 0.2, 0.2);
+        assert_eq!(offscreen.0, offscreen.2);
+        let partial = norm_rect_to_px(100, 100, -0.1, 0.0, 0.4, 0.2);
+        assert_eq!(partial, (0, 0, 30, 20));
+        assert_eq!(parse_hex_color("красный", 255), Rgba([255, 107, 0, 255]));
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 255]));
+        draw_highlight_polyline(
+            &mut img,
+            &[[0.1, 0.5], [0.9, 0.5]],
+            Rgba([255, 0, 0, 95]),
+            16,
+        );
+        let px = img.get_pixel(50, 50).0;
+        assert!(
+            px[0] > 80 && px[0] < 115,
+            "expected translucent red, got {px:?}"
+        );
     }
 }

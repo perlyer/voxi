@@ -92,3 +92,70 @@ fn opens_zero_config_and_persists_settings_and_redacted_diagnostics() {
         }
     }
 }
+
+#[test]
+fn recovers_interrupted_spool_without_manifest_and_cleans_visual_spool() {
+    use voxi_domain::{ConversationId, TimestampNs, TrackRole};
+    use voxi_storage::{CanonicalPcmBuffer, SegmentBoundary, SpoolStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spool_root = dir.path().join("spool");
+    let conv_id = ConversationId::new();
+    let id_str = conv_id.to_string();
+
+    {
+        let mut store = SpoolStore::begin(&spool_root, conv_id, 48_000).unwrap();
+        store
+            .append_pcm(
+                TrackRole::Microphone,
+                CanonicalPcmBuffer {
+                    samples: vec![100_i16; 4_800],
+                    sample_rate_hz: 48_000,
+                    channels: 1,
+                },
+            )
+            .unwrap();
+        store
+            .append_pcm(
+                TrackRole::System,
+                CanonicalPcmBuffer {
+                    samples: vec![-50_i16; 4_800 * 2],
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                },
+            )
+            .unwrap();
+        let boundary = SegmentBoundary {
+            start: TimestampNs(0),
+            end: TimestampNs(100_000_000),
+        };
+        store.rotate(TrackRole::Microphone, boundary).unwrap();
+        store.rotate(TrackRole::System, boundary).unwrap();
+        // Simulated crash: drop store without calling stop_and_seal (no manifest.json).
+    }
+
+    let conv_spool = spool_root.join(&id_str);
+    assert!(!conv_spool.join("manifest.json").exists());
+    // Leave an uncommitted `.part` leftover and orphaned `spool-visual/<id>/` directory.
+    fs::write(conv_spool.join("microphone_1.part"), b"partial-tail").unwrap();
+    let orphan_visual = dir.path().join("spool-visual").join(&id_str);
+    fs::create_dir_all(&orphan_visual).unwrap();
+    fs::write(orphan_visual.join("frame.jpg"), b"orphan").unwrap();
+
+    let backend = AppBackend::open(dir.path().to_path_buf(), Arc::new(NullEmitter)).unwrap();
+    let view = backend.snapshot();
+
+    let rec = view
+        .recordings
+        .iter()
+        .find(|r| r.conversation_id == id_str)
+        .expect("recovered recording should appear in SQLite");
+    assert_eq!(rec.status, "recorded");
+    assert!(rec.duration_ms > 0);
+
+    let rec_dir = dir.path().join("recordings").join(&id_str);
+    assert!(rec_dir.join("microphone.flac").is_file());
+    assert!(rec_dir.join("system.flac").is_file());
+    assert!(!conv_spool.exists());
+    assert!(!orphan_visual.exists());
+}

@@ -647,7 +647,7 @@ impl ControlMailbox {
 
     fn try_push(&self, event: ControlEvent) {
         if event.kind == EVENT_DEVICE_CHANGED
-            || (event.kind == EVENT_GAP && event.role == ROLE_MICROPHONE && event.generation > 0)
+            || (event.kind == EVENT_GAP && event.role == ROLE_MICROPHONE && event.generation > 1)
         {
             if self.barrier_sender.try_send(event).is_err() {
                 self.dropped_events.fetch_add(1, Ordering::Release);

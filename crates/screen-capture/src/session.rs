@@ -49,10 +49,6 @@ pub struct SpoolVisualFrame {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SpoolEventLine {
     Frame(SpoolVisualFrame),
-    Extend {
-        id: String,
-        end_timestamp_ms: u64,
-    },
     Revisit {
         id: String,
         start_ms: u64,
@@ -62,10 +58,6 @@ enum SpoolEventLine {
         id: String,
         caption: Option<String>,
         annotations: AnnotationsV1,
-    },
-    Vad {
-        role: TrackRole,
-        timestamp_ms: u64,
     },
 }
 
@@ -86,6 +78,7 @@ enum WorkerCommand {
 
 struct SharedSessionState {
     frames: Vec<SpoolVisualFrame>,
+    active_frame_id: Option<String>,
     vad_markers: Vec<VadSpeechMarker>,
     paused: bool,
     excluded_app_active: bool,
@@ -117,6 +110,7 @@ impl ScreenCaptureSession {
 
         let shared = Arc::new(Mutex::new(SharedSessionState {
             frames: Vec::new(),
+            active_frame_id: None,
             vad_markers: Vec::new(),
             paused: false,
             excluded_app_active: false,
@@ -255,15 +249,9 @@ impl ScreenCaptureSession {
         }
         let guard = self.shared.lock().unwrap();
         let mut frames = guard.frames.clone();
+        let active_id = guard.active_frame_id.as_deref();
         let total_ms = self.started_at.elapsed().as_millis() as u64;
-        if let Some(last) = frames.last_mut() {
-            if last.end_timestamp_ms < total_ms {
-                last.end_timestamp_ms = total_ms;
-                if let Some(iv) = last.intervals.last_mut() {
-                    iv.end_ms = iv.end_ms.max(total_ms);
-                }
-            }
-        }
+        extend_active_frame(&mut frames, active_id, total_ms);
         CapturedVisualSession {
             spool_dir: self.spool_dir.clone(),
             frames,
@@ -401,24 +389,19 @@ fn run_worker(
                             let _ = append_event_line(
                                 &events_path,
                                 &SpoolEventLine::Revisit {
-                                    id: frame_id,
+                                    id: frame_id.clone(),
                                     start_ms: elapsed_ms,
                                     end_ms: elapsed_ms,
                                 },
                             );
+                            guard.active_frame_id = Some(frame_id);
                         }
                     }
                     DiffAction::Settling => {}
                     DiffAction::Unchanged => {
                         let mut guard = shared.lock().unwrap();
-                        if let Some(last) = guard.frames.last_mut() {
-                            if last.end_timestamp_ms < elapsed_ms {
-                                last.end_timestamp_ms = elapsed_ms;
-                                if let Some(iv) = last.intervals.last_mut() {
-                                    iv.end_ms = elapsed_ms;
-                                }
-                            }
-                        }
+                        let active_id = guard.active_frame_id.clone();
+                        extend_active_frame(&mut guard.frames, active_id.as_deref(), elapsed_ms);
                     }
                 }
             }
@@ -435,6 +418,25 @@ fn run_worker(
             Err(CaptureFrameError::Unavailable(msg)) => {
                 let mut guard = shared.lock().unwrap();
                 guard.last_error = Some(msg);
+            }
+        }
+    }
+}
+
+fn extend_active_frame(
+    frames: &mut [SpoolVisualFrame],
+    active_frame_id: Option<&str>,
+    elapsed_ms: u64,
+) {
+    let target_idx = active_frame_id
+        .and_then(|id| frames.iter().position(|f| f.id == id))
+        .or_else(|| frames.len().checked_sub(1));
+    if let Some(idx) = target_idx {
+        let active = &mut frames[idx];
+        if active.end_timestamp_ms < elapsed_ms {
+            active.end_timestamp_ms = elapsed_ms;
+            if let Some(iv) = active.intervals.last_mut() {
+                iv.end_ms = iv.end_ms.max(elapsed_ms);
             }
         }
     }
@@ -477,7 +479,7 @@ fn handle_manual_capture(
         true,
         shared,
     )?;
-    detector.register_committed_frame(saved.id.clone(), dhash64);
+    detector.register_committed_frame_with_luma(saved.id.clone(), dhash64, luma);
     Ok(saved)
 }
 
@@ -534,6 +536,7 @@ fn persist_frame(
         guard.excluded_app_active = false;
         guard.last_error = None;
         guard.frames.push(frame.clone());
+        guard.active_frame_id = Some(id);
     }
     Ok(frame)
 }
@@ -681,5 +684,48 @@ mod tests {
         let finished = session.stop();
         assert_eq!(finished.frames.len(), 1);
         assert_eq!(finished.vad_markers.len(), 1);
+    }
+
+    #[test]
+    fn revisit_and_unchanged_extend_active_frame_not_last_frame() {
+        let make_frame = |id: &str, start_ms: u64| SpoolVisualFrame {
+            id: id.to_owned(),
+            timestamp_ms: start_ms,
+            end_timestamp_ms: start_ms,
+            intervals: vec![ScreenshotInterval {
+                start_ms,
+                end_ms: start_ms,
+            }],
+            file_name: format!("{id}.jpg"),
+            width: 320,
+            height: 180,
+            dhash64: 0,
+            dirty_ratio: 1.0,
+            app_name: None,
+            window_title: None,
+            trigger: ScreenshotTrigger::Auto,
+            pinned: false,
+            caption: None,
+            annotations: AnnotationsV1::default(),
+        };
+
+        let mut frames = vec![make_frame("frame_a", 1_000), make_frame("frame_b", 5_000)];
+        // Revisit frame_a at 9_000ms.
+        frames[0].end_timestamp_ms = 9_000;
+        frames[0].intervals.push(ScreenshotInterval {
+            start_ms: 9_000,
+            end_ms: 9_000,
+        });
+        let active_id = Some("frame_a");
+
+        // Unchanged tick at 12_000ms and stop at 15_000ms must extend frame_a, not frame_b.
+        extend_active_frame(&mut frames, active_id, 12_000);
+        extend_active_frame(&mut frames, active_id, 15_000);
+
+        assert_eq!(frames[0].end_timestamp_ms, 15_000);
+        assert_eq!(frames[0].intervals.last().unwrap().start_ms, 9_000);
+        assert_eq!(frames[0].intervals.last().unwrap().end_ms, 15_000);
+        assert_eq!(frames[1].end_timestamp_ms, 5_000);
+        assert_eq!(frames[1].intervals.last().unwrap().end_ms, 5_000);
     }
 }

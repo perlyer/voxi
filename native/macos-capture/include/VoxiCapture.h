@@ -1,6 +1,7 @@
 #ifndef VOXI_CAPTURE_H
 #define VOXI_CAPTURE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct voxi_capture_session voxi_capture_session;

@@ -432,6 +432,7 @@ export function applyAiProviderAndModel(
     model: nextModel,
     api_key: target.api_key,
     cached_models: existing?.cached_models ?? [],
+    ...(existing?.verified !== undefined ? { verified: existing.verified } : {}),
   };
 
   return {

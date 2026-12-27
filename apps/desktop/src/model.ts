@@ -1,3 +1,10 @@
+declare const __APP_VERSION__: string | undefined;
+
+export const APP_VERSION: string =
+  typeof __APP_VERSION__ === "string" && __APP_VERSION__.trim().length > 0
+    ? __APP_VERSION__
+    : "0.5.1";
+
 export type AsrEngine = "universal" | "whisper" | "giga_am";
 
 export type ModelId =
@@ -745,10 +752,6 @@ export const ASR_MODELS: readonly ModelInfo[] = [
   },
 ];
 
-export const WHISPER_MODELS: readonly ModelInfo[] = ASR_MODELS.filter(
-  (m) => m.engine === "whisper",
-);
-
 export function modelsForEngine(engine: AsrEngine): ModelInfo[] {
   return ASR_MODELS.filter((m) => m.engine === engine);
 }
@@ -1039,7 +1042,7 @@ export function engineBadgeLabel(view: DesktopViewState): string {
   const isGigaAm = engine === "giga_am";
   const isUniversal = engine === "universal";
 
-  if (!isUniversal && !view.engine.server_found) {
+  if (!isActiveEngineFound(view)) {
     if (isGigaAm) {
       return isEn ? "Setup GigaAM" : "Настроить GigaAM";
     }
@@ -1134,7 +1137,9 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
           Array.isArray(candidate.settings.ai?.templates) &&
           candidate.settings.ai.templates.length > 0
             ? candidate.settings.ai.templates
-            : DEFAULT_AI_TEMPLATES.map((t) => ({ ...t })),
+            : defaultAiTemplatesForLang(candidate.settings.ui_language).map((t) => ({
+                ...t,
+              })),
         project_rules: Array.isArray(candidate.settings.ai?.project_rules)
           ? candidate.settings.ai.project_rules
           : [],

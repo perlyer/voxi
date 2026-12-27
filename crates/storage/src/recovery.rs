@@ -97,6 +97,43 @@ pub fn recover_all(root: &Path) -> Result<Vec<RecoveredConversation>, StorageErr
     Ok(recovered)
 }
 
+/// Seals a `Sealable` recovered spool directory using committed entries in `journal.ndjson`.
+pub fn seal_recovered(
+    recovered: &RecoveredConversation,
+) -> Result<crate::SealedConversation, StorageError> {
+    if recovered.state != RecoveryState::Sealable {
+        return Err(StorageError::InvalidSegment("spool is empty".into()));
+    }
+    let dir = &recovered.root;
+    let records = read_commits(&dir.join("journal.ndjson"))?;
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for record in records {
+        let relative = Path::new(&record.file);
+        if record.kind != "commit"
+            || !relative.extension().is_some_and(|ext| ext == "flac")
+            || relative.components().count() != 1
+            || !matches!(relative.components().next(), Some(Component::Normal(_)))
+        {
+            continue;
+        }
+        let valid_file = fs::symlink_metadata(dir.join(relative))
+            .map(|m| {
+                m.file_type().is_file() && !m.file_type().is_symlink() && m.len() == record.bytes
+            })
+            .unwrap_or(false);
+        if valid_file && seen.insert(record.file.clone()) {
+            files.push(record.file);
+        }
+    }
+    if files.is_empty() {
+        return Err(StorageError::InvalidSegment(
+            "no valid committed segments".into(),
+        ));
+    }
+    crate::seal::seal(dir.clone(), recovered.conversation_id, files)
+}
+
 impl From<io::Error> for StorageError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)

@@ -124,7 +124,11 @@ pub struct ScreenshotEntry {
         serialize_with = "crate::serialize_portable_relative_path"
     )]
     pub relative_path: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_optional_portable_relative_path",
+        serialize_with = "crate::serialize_optional_portable_relative_path"
+    )]
     pub filmstrip_path: Option<String>,
     pub width: u32,
     pub height: u32,

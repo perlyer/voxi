@@ -37,6 +37,7 @@ export function AiModelPicker({
   const s = getStrings(uiLanguage).settings;
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [activeTabKey, setActiveTabKey] = useState<string>("");
   const [coords, setCoords] = useState<{
     top?: number;
@@ -69,6 +70,8 @@ export function AiModelPicker({
     if (open) {
       setActiveTabKey(currentProvider?.key ?? "");
       setSearch("");
+      setHighlightedIndex(0);
+      window.setTimeout(() => searchRef.current?.focus(), 0);
     }
   }, [open, currentProvider?.key]);
 
@@ -97,14 +100,31 @@ export function AiModelPicker({
         });
       }
     };
+    const handleScroll = (event: Event) => {
+      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) {
+        return;
+      }
+      updatePosition();
+    };
     updatePosition();
     window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", updatePosition, true);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, [open, align, openUpward]);
+
+  const filteredModels = useMemo(() => {
+    if (!selectedProvider) return [];
+    const q = search.trim().toLowerCase();
+    if (!q) return selectedProvider.models;
+    return selectedProvider.models.filter((m) => m.toLowerCase().includes(q));
+  }, [selectedProvider, search]);
+
+  useEffect(() => {
+    setHighlightedIndex(0);
+  }, [activeTabKey, search, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -123,6 +143,22 @@ export function AiModelPicker({
         e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (filteredModels.length === 0) return;
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setHighlightedIndex(
+          (prev) => (prev + delta + filteredModels.length) % filteredModels.length,
+        );
+      } else if (e.key === "Enter" && selectedProvider && filteredModels.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        const modelId = filteredModels[highlightedIndex] ?? filteredModels[0];
+        if (modelId) {
+          onSelectAi(applyAiProviderAndModel(ai, selectedProvider, modelId));
+          setOpen(false);
+          triggerRef.current?.focus();
+        }
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -131,14 +167,7 @@ export function AiModelPicker({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open]);
-
-  const filteredModels = useMemo(() => {
-    if (!selectedProvider) return [];
-    const q = search.trim().toLowerCase();
-    if (!q) return selectedProvider.models;
-    return selectedProvider.models.filter((m) => m.toLowerCase().includes(q));
-  }, [selectedProvider, search]);
+  }, [open, filteredModels, highlightedIndex, selectedProvider, ai, onSelectAi]);
 
   const triggerIcon = resolveAiProviderIcon(ai.provider, ai.base_url, ai.model);
   const triggerLabel =
@@ -239,12 +268,18 @@ export function AiModelPicker({
             )}
 
             <div className="ai-model-picker-list" role="listbox">
+              {selectedProvider && filteredModels.length === 0 && (
+                <div className="select-menu__empty" role="status">
+                  {uiLanguage === "en" ? "No results" : "Ничего не найдено"}
+                </div>
+              )}
               {selectedProvider &&
-                filteredModels.map((modelId) => {
+                filteredModels.map((modelId, idx) => {
                   const isCurrent =
                     selectedProvider.isActive &&
                     (selectedProvider.provider === "apple_intelligence" ||
                       ai.model.trim() === modelId);
+                  const isHighlighted = idx === highlightedIndex;
                   return (
                     <button
                       key={`${selectedProvider.key}:${modelId}`}
@@ -253,7 +288,8 @@ export function AiModelPicker({
                       aria-selected={isCurrent}
                       className={`ai-model-picker-option${
                         isCurrent ? " is-selected" : ""
-                      }`}
+                      }${isHighlighted ? " is-highlighted" : ""}`}
+                      onMouseEnter={() => setHighlightedIndex(idx)}
                       onClick={() => {
                         onSelectAi(
                           applyAiProviderAndModel(ai, selectedProvider, modelId),

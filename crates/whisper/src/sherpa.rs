@@ -192,7 +192,7 @@ pub fn transcribe_wav_batch(
         buf
     });
 
-    let timeout = Duration::from_secs(120);
+    let timeout = Duration::from_secs((wav_chunks.len() as u64 * 15).clamp(120, 600));
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -203,15 +203,18 @@ pub fn transcribe_wav_batch(
                     let _ = child.wait();
                     let _ = stdout_reader.join();
                     let _ = stderr_reader.join();
-                    return Err(ServerError::Spawn(
-                        "sherpa-onnx-offline timed out after 120s".to_owned(),
-                    ));
+                    return Err(ServerError::Spawn(format!(
+                        "sherpa-onnx-offline timed out after {}s",
+                        timeout.as_secs()
+                    )));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(ServerError::Spawn(format!(
                     "sherpa-onnx-offline wait failed: {err}"
                 )));

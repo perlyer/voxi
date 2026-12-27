@@ -1,7 +1,52 @@
-use std::sync::Arc;
+use std::{
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 use async_trait::async_trait;
 use voxi_domain::{TimestampNs, TrackRole};
+
+/// Bit pattern used to represent "no level reported yet" (`None`) without colliding with `0.0`.
+pub const LEVEL_NONE_BITS: u32 = u32::MAX;
+
+/// Computes RMS over finite samples only (ignoring NaN/Inf).
+pub fn rms_f32(samples: &[f32]) -> Option<f32> {
+    let mut count = 0usize;
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        if s.is_finite() {
+            sum_sq += f64::from(s) * f64::from(s);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((sum_sq / count as f64).sqrt() as f32)
+}
+
+pub fn store_level(slot: &AtomicU32, rms: Option<f32>) {
+    match rms {
+        Some(value) if value.is_finite() => slot.store(value.to_bits(), Ordering::Release),
+        _ => slot.store(LEVEL_NONE_BITS, Ordering::Release),
+    }
+}
+
+pub fn load_level(slot: &AtomicU32) -> Option<f32> {
+    let bits = slot.load(Ordering::Acquire);
+    if bits == LEVEL_NONE_BITS {
+        None
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
+pub fn monotonic_ns(start: Instant) -> TimestampNs {
+    TimestampNs(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CaptureConfig {

@@ -105,6 +105,7 @@ export function LibrarySidebar({
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const asrTriggerRef = useRef<HTMLButtonElement>(null);
   const asrMenuRef = useRef<HTMLDivElement>(null);
+  const asrItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const installedAsrModels = ASR_MODELS.filter((m) =>
     view.engine.installed_models.includes(m.id),
@@ -199,6 +200,20 @@ export function LibrarySidebar({
       if (event.key === "Escape") {
         setAsrMenuOpen(false);
         asrTriggerRef.current?.focus();
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const items = asrItemRefs.current.filter(
+          (el): el is HTMLButtonElement => el !== null && !el.disabled,
+        );
+        if (items.length === 0) return;
+        event.preventDefault();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        const nextIdx =
+          event.key === "ArrowDown"
+            ? (curIdx + 1) % items.length
+            : (curIdx - 1 + items.length) % items.length;
+        items[nextIdx]?.focus();
       }
     };
 
@@ -301,13 +316,16 @@ export function LibrarySidebar({
                 <div className="quick-menu__empty">{s.asrMenuEmpty}</div>
               ) : (
                 <div className="quick-menu__list">
-                  {installedAsrModels.map((model) => {
+                  {installedAsrModels.map((model, idx) => {
                     const active =
                       activeEngine === model.engine &&
                       view.settings.model_id === model.id;
                     return (
                       <button
                         key={model.id}
+                        ref={(el) => {
+                          asrItemRefs.current[idx] = el;
+                        }}
                         type="button"
                         role="menuitemradio"
                         aria-checked={active}
@@ -320,6 +338,7 @@ export function LibrarySidebar({
                             ...view.settings,
                             asr_engine: model.engine,
                             model_id: model.id,
+                            custom_gguf_model_path: null,
                             engine_models: {
                               ...(view.settings.engine_models ?? {}),
                               [model.engine]: model.id,
@@ -355,6 +374,9 @@ export function LibrarySidebar({
               )}
               <div className="quick-menu__divider" />
               <button
+                ref={(el) => {
+                  asrItemRefs.current[installedAsrModels.length] = el;
+                }}
                 type="button"
                 role="menuitem"
                 className="quick-menu__action"
@@ -486,72 +508,95 @@ export function LibrarySidebar({
           const isUntranscribed = recording.status === "recorded";
 
           return (
-            <button
+            <div
               key={recording.conversation_id}
-              type="button"
-              className="library-card"
-              aria-current={selected ? "true" : undefined}
-              disabled={selectionLocked}
-              onClick={() => onSelectRecording(recording.conversation_id)}
-              onKeyDown={(e) => {
-                if (e.key === "F2" && !selectionLocked) {
-                  e.preventDefault();
-                  beginRename(recording);
-                }
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                if (selectionLocked) return;
-                setDeleteArmed(false);
-                const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 196));
-                const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 230));
-                setContextMenu({ recording, x, y });
-              }}
+              className="library-card-wrap"
             >
-              <span className="library-card__title-row">
-                <span
-                  className="library-card__title"
-                  onDoubleClick={(e) => {
-                    if (selectionLocked) return;
-                    e.stopPropagation();
+              <button
+                type="button"
+                className="library-card"
+                aria-current={selected ? "true" : undefined}
+                disabled={selectionLocked}
+                onClick={() => onSelectRecording(recording.conversation_id)}
+                onKeyDown={(e) => {
+                  if (e.key === "F2" && !selectionLocked) {
+                    e.preventDefault();
                     beginRename(recording);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (selectionLocked) return;
+                  setDeleteArmed(false);
+                  const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 196));
+                  const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 230));
+                  setContextMenu({ recording, x, y });
+                }}
+              >
+                <span className="library-card__title-row">
+                  <span
+                    className="library-card__title"
+                    onDoubleClick={(e) => {
+                      if (selectionLocked) return;
+                      e.stopPropagation();
+                      beginRename(recording);
+                    }}
+                  >
+                    {recording.title}
+                  </span>
+                  {isAnalyzing && (
+                    <span
+                      className="library-card__status-dot is-analyzing"
+                      title={s.statusAnalyzing}
+                      aria-label={s.statusAnalyzing}
+                    />
+                  )}
+                  {!isAnalyzing && isError && (
+                    <span
+                      className="library-card__status-dot is-error"
+                      title={s.statusError}
+                      aria-label={s.statusError}
+                    />
+                  )}
+                  {!isAnalyzing && !isError && isUntranscribed && (
+                    <span
+                      className="library-card__status-dot is-recorded"
+                      title={s.statusUntranscribed}
+                      aria-label={s.statusUntranscribed}
+                    />
+                  )}
+                  {recording.has_analysis && (
+                    <span
+                      className="library-card__ai-badge"
+                      title={s.aiAnalyzedBadge}
+                      aria-label={s.aiAnalyzedBadge}
+                    >
+                      <IconSparkles />
+                    </span>
+                  )}
+                </span>
+                {meta}
+              </button>
+              {!selectionLocked && (
+                <button
+                  type="button"
+                  className="library-card__more-btn"
+                  aria-label={s.moreActions}
+                  title={s.moreActions}
+                  aria-haspopup="menu"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setDeleteArmed(false);
+                    const x = Math.max(8, Math.min(rect.right - 180, window.innerWidth - 196));
+                    const y = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 230));
+                    setContextMenu({ recording, x, y });
                   }}
                 >
-                  {recording.title}
-                </span>
-                {isAnalyzing && (
-                  <span
-                    className="library-card__status-dot is-analyzing"
-                    title={s.statusAnalyzing}
-                    aria-label={s.statusAnalyzing}
-                  />
-                )}
-                {!isAnalyzing && isError && (
-                  <span
-                    className="library-card__status-dot is-error"
-                    title={s.statusError}
-                    aria-label={s.statusError}
-                  />
-                )}
-                {!isAnalyzing && !isError && isUntranscribed && (
-                  <span
-                    className="library-card__status-dot is-recorded"
-                    title={s.statusUntranscribed}
-                    aria-label={s.statusUntranscribed}
-                  />
-                )}
-                {recording.has_analysis && (
-                  <span
-                    className="library-card__ai-badge"
-                    title={s.aiAnalyzedBadge}
-                    aria-label={s.aiAnalyzedBadge}
-                  >
-                    <IconSparkles />
-                  </span>
-                )}
-              </span>
-              {meta}
-            </button>
+                  ⋯
+                </button>
+              )}
+            </div>
           );
         })
         )}

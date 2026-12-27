@@ -2,7 +2,7 @@ const SCRAMBLE_GLYPHS = "/-+:=*01";
 const BURST_GLYPHS = ["#", "%", "+", "*", "/", "=", "0", "1", ":"];
 const MATRIX_GLYPHS = "#/%+*:=?▓▒░";
 const INTERACTIVE_SELECTOR =
-  "button.btn, button.engine-pill, button.library-card, button.onboard-step-chip, button.model-select-btn, button.inline-link, button.transcript-action-btn, button.copy-path-menu__item, .library-context-menu button, button.toast__action, button.settings-nav__item, button.select-menu__trigger";
+  "button.btn, button.engine-pill, button.library-card, button.onboard-step-chip, button.model-select-btn, button.inline-link, button.copy-path-menu__item, .library-context-menu button, button.settings-nav__item, button.select-menu__trigger";
 
 export function dispatchAsciiTransition(selector: string): void {
   if (typeof window === "undefined") return;
@@ -42,6 +42,11 @@ function findLabelNode(control: Element): HTMLElement | null {
       span.classList.contains("btn__icon") ||
       span.classList.contains("status-dot") ||
       span.classList.contains("engine-pill__chevron") ||
+      span.classList.contains("badge") ||
+      span.classList.contains("meta") ||
+      span.classList.contains("library-card__meta") ||
+      span.classList.contains("settings-nav__badge") ||
+      span.classList.contains("transcript-tab__count") ||
       span.querySelector("svg") !== null ||
       span.querySelector("input") !== null
     ) {
@@ -68,6 +73,7 @@ function findLabelNode(control: Element): HTMLElement | null {
  * Always restores the exact original text on completion, leave, or click.
  */
 export function installScrambleHover(root: Document): () => void {
+  const hoveredControls = new WeakSet<HTMLElement>();
   const active = new Map<
     HTMLElement,
     {
@@ -112,7 +118,8 @@ export function installScrambleHover(root: Document): () => void {
     const control = event.target.closest(INTERACTIVE_SELECTOR);
     if (!(control instanceof HTMLElement)) return;
     if (control instanceof HTMLButtonElement && control.disabled) return;
-    if (control.classList.contains("is-ax-hovered")) return;
+    if (hoveredControls.has(control)) return;
+    hoveredControls.add(control);
 
     const labelNode = findLabelNode(control);
     if (!labelNode || labelNode.childNodes.length !== 1) return;
@@ -200,6 +207,7 @@ export function installScrambleHover(root: Document): () => void {
     ) {
       return;
     }
+    hoveredControls.delete(control);
     cancel(control, true);
   };
 
@@ -342,7 +350,7 @@ export class AsciiFxController {
 
     for (let i = this.bursts.length - 1; i >= 0; i--) {
       const b = this.bursts[i];
-      const p = Math.min(1, (now - b.start) / b.duration);
+      const p = Math.max(0, Math.min(1, (now - b.start) / b.duration));
       const alpha = Math.max(0, 1 - p * p);
 
       ctx.save();
@@ -370,7 +378,7 @@ export class AsciiFxController {
 
     if (this.transition !== null) {
       const tr = this.transition;
-      const p = Math.min(1, (now - tr.start) / tr.duration);
+      const p = Math.max(0, Math.min(1, (now - tr.start) / tr.duration));
       const envelope = Math.sin(p * Math.PI);
       const { left, top, width, height } = tr.rect;
       const cellW = 14;

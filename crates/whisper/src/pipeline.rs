@@ -140,6 +140,127 @@ impl From<ServerError> for PipelineError {
     }
 }
 
+fn transcribe_single_segment(
+    manager: &WhisperServerManager,
+    options: &TranscribeOptions,
+    track: TrackRole,
+    speaker: &str,
+    segment: &SpeechSegment,
+) -> Result<Vec<TranscriptTurn>, PipelineError> {
+    let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
+    let mut turns = Vec::new();
+    match &options.engine {
+        TranscribeEngine::Universal {
+            manager: universal,
+            model_path,
+            backend,
+            language,
+        } => {
+            let decoded = universal.transcribe_pcm_i16(
+                model_path,
+                *backend,
+                &segment.pcm,
+                language,
+                &options.vocabulary,
+            )?;
+            for item in decoded {
+                if let Some(text) = clean_segment_text_with_options(
+                    &item.text,
+                    &options.vocabulary,
+                    options.remove_filler_words,
+                ) {
+                    let start_ms = segment.start_ms.saturating_add(item.start_ms);
+                    let item_end = if item.end_ms == 0 && item.start_ms == 0 {
+                        seg_duration_ms
+                    } else {
+                        item.end_ms
+                    };
+                    let end_ms = segment
+                        .start_ms
+                        .saturating_add(item_end)
+                        .max(start_ms.saturating_add(100));
+                    turns.push(TranscriptTurn {
+                        start_ms,
+                        end_ms,
+                        speaker: speaker.to_owned(),
+                        track,
+                        text,
+                    });
+                }
+            }
+        }
+        TranscribeEngine::Whisper {
+            server_path,
+            model_path,
+            backend,
+            language,
+        } => {
+            let wav = encode_wav_16k_mono(&segment.pcm);
+            let prompt = format_vocabulary_prompt(&options.vocabulary);
+            let decoded = manager.transcribe_wav_with_prompt(
+                server_path,
+                model_path,
+                *backend,
+                wav,
+                language,
+                prompt.as_deref(),
+            )?;
+            for item in decoded {
+                if item.no_speech_prob > 0.8 {
+                    continue;
+                }
+                if let Some(text) = clean_segment_text_with_options(
+                    &item.text,
+                    &options.vocabulary,
+                    options.remove_filler_words,
+                ) {
+                    let start_ms = segment.start_ms.saturating_add(item.start_ms);
+                    let item_end = if item.end_ms == 0 && item.start_ms == 0 {
+                        seg_duration_ms
+                    } else {
+                        item.end_ms
+                    };
+                    let end_ms = segment
+                        .start_ms
+                        .saturating_add(item_end)
+                        .max(start_ms.saturating_add(100));
+                    turns.push(TranscriptTurn {
+                        start_ms,
+                        end_ms,
+                        speaker: speaker.to_owned(),
+                        track,
+                        text,
+                    });
+                }
+            }
+        }
+        TranscribeEngine::Sherpa {
+            binary_path,
+            model,
+            threads,
+        } => {
+            let wav = encode_wav_16k_mono(&segment.pcm);
+            let texts = sherpa::transcribe_wav_batch(binary_path, model, &[wav], *threads)?;
+            if let Some(raw_text) = texts.into_iter().next() {
+                if let Some(text) = clean_segment_text_with_options(
+                    &raw_text,
+                    &options.vocabulary,
+                    options.remove_filler_words,
+                ) {
+                    turns.push(TranscriptTurn {
+                        start_ms: segment.start_ms,
+                        end_ms: segment.end_ms.max(segment.start_ms + 100),
+                        speaker: speaker.to_owned(),
+                        track,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+    Ok(turns)
+}
+
 /// Runs post-call VAD + local ASR transcription (`whisper-server` or `sherpa-onnx`) on `microphone.flac` and `system.flac`.
 pub fn transcribe_dual_track_flac<F>(
     manager: &WhisperServerManager,
@@ -182,108 +303,6 @@ where
     work.sort_by_key(|(_, seg)| seg.start_ms);
 
     match &options.engine {
-        TranscribeEngine::Universal {
-            manager: universal,
-            model_path,
-            backend,
-            language,
-        } => {
-            for (track, segment) in work {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing speech...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                let decoded = universal.transcribe_pcm_i16(
-                    model_path,
-                    *backend,
-                    &segment.pcm,
-                    language,
-                    &options.vocabulary,
-                )?;
-                let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
-                for item in decoded {
-                    if let Some(text) = clean_segment_text_with_options(
-                        &item.text,
-                        &options.vocabulary,
-                        options.remove_filler_words,
-                    ) {
-                        let start_ms = segment.start_ms.saturating_add(item.start_ms);
-                        let item_end = if item.end_ms == 0 && item.start_ms == 0 {
-                            seg_duration_ms
-                        } else {
-                            item.end_ms
-                        };
-                        let end_ms = segment
-                            .start_ms
-                            .saturating_add(item_end)
-                            .max(start_ms.saturating_add(100));
-                        raw_turns.push(TranscriptTurn {
-                            start_ms,
-                            end_ms,
-                            speaker: default_speaker_label(track).to_owned(),
-                            track,
-                            text,
-                        });
-                    }
-                }
-                completed += 1;
-            }
-        }
-        TranscribeEngine::Whisper {
-            server_path,
-            model_path,
-            backend,
-            language,
-        } => {
-            let prompt = format_vocabulary_prompt(&options.vocabulary);
-            for (track, segment) in work {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing speech...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                let wav = encode_wav_16k_mono(&segment.pcm);
-                let decoded = manager.transcribe_wav_with_prompt(
-                    server_path,
-                    model_path,
-                    *backend,
-                    wav,
-                    language,
-                    prompt.as_deref(),
-                )?;
-                let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
-                for item in decoded {
-                    if item.no_speech_prob > 0.8 {
-                        continue;
-                    }
-                    if let Some(text) = clean_segment_text_with_options(
-                        &item.text,
-                        &options.vocabulary,
-                        options.remove_filler_words,
-                    ) {
-                        let start_ms = segment.start_ms.saturating_add(item.start_ms);
-                        let item_end = if item.end_ms == 0 && item.start_ms == 0 {
-                            seg_duration_ms
-                        } else {
-                            item.end_ms
-                        };
-                        let end_ms = segment
-                            .start_ms
-                            .saturating_add(item_end)
-                            .max(start_ms.saturating_add(100));
-                        raw_turns.push(TranscriptTurn {
-                            start_ms,
-                            end_ms,
-                            speaker: default_speaker_label(track).to_owned(),
-                            track,
-                            text,
-                        });
-                    }
-                }
-                completed += 1;
-            }
-        }
         TranscribeEngine::Sherpa {
             binary_path,
             model,
@@ -316,6 +335,23 @@ where
                     }
                 }
                 completed += batch.len() as u32;
+            }
+        }
+        _ => {
+            for (track, segment) in work {
+                on_progress(TranscriptionProgress {
+                    stage_label: "Transcribing speech...".to_owned(),
+                    completed_segments: completed,
+                    total_segments,
+                });
+                raw_turns.extend(transcribe_single_segment(
+                    manager,
+                    options,
+                    track,
+                    default_speaker_label(track),
+                    &segment,
+                )?);
+                completed += 1;
             }
         }
     }
@@ -356,108 +392,6 @@ where
     let mut completed = 0_u32;
 
     match &options.engine {
-        TranscribeEngine::Universal {
-            manager: universal,
-            model_path,
-            backend,
-            language,
-        } => {
-            for segment in segments {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing audio...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                let decoded = universal.transcribe_pcm_i16(
-                    model_path,
-                    *backend,
-                    &segment.pcm,
-                    language,
-                    &options.vocabulary,
-                )?;
-                let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
-                for item in decoded {
-                    if let Some(text) = clean_segment_text_with_options(
-                        &item.text,
-                        &options.vocabulary,
-                        options.remove_filler_words,
-                    ) {
-                        let start_ms = segment.start_ms.saturating_add(item.start_ms);
-                        let item_end = if item.end_ms == 0 && item.start_ms == 0 {
-                            seg_duration_ms
-                        } else {
-                            item.end_ms
-                        };
-                        let end_ms = segment
-                            .start_ms
-                            .saturating_add(item_end)
-                            .max(start_ms.saturating_add(100));
-                        raw_turns.push(TranscriptTurn {
-                            start_ms,
-                            end_ms,
-                            speaker: speaker_label.to_owned(),
-                            track: TrackRole::System,
-                            text,
-                        });
-                    }
-                }
-                completed += 1;
-            }
-        }
-        TranscribeEngine::Whisper {
-            server_path,
-            model_path,
-            backend,
-            language,
-        } => {
-            let prompt = format_vocabulary_prompt(&options.vocabulary);
-            for segment in segments {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing audio...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                let wav = encode_wav_16k_mono(&segment.pcm);
-                let decoded = manager.transcribe_wav_with_prompt(
-                    server_path,
-                    model_path,
-                    *backend,
-                    wav,
-                    language,
-                    prompt.as_deref(),
-                )?;
-                let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
-                for item in decoded {
-                    if item.no_speech_prob > 0.8 {
-                        continue;
-                    }
-                    if let Some(text) = clean_segment_text_with_options(
-                        &item.text,
-                        &options.vocabulary,
-                        options.remove_filler_words,
-                    ) {
-                        let start_ms = segment.start_ms.saturating_add(item.start_ms);
-                        let item_end = if item.end_ms == 0 && item.start_ms == 0 {
-                            seg_duration_ms
-                        } else {
-                            item.end_ms
-                        };
-                        let end_ms = segment
-                            .start_ms
-                            .saturating_add(item_end)
-                            .max(start_ms.saturating_add(100));
-                        raw_turns.push(TranscriptTurn {
-                            start_ms,
-                            end_ms,
-                            speaker: speaker_label.to_owned(),
-                            track: TrackRole::System,
-                            text,
-                        });
-                    }
-                }
-                completed += 1;
-            }
-        }
         TranscribeEngine::Sherpa {
             binary_path,
             model,
@@ -490,6 +424,23 @@ where
                     }
                 }
                 completed += batch.len() as u32;
+            }
+        }
+        _ => {
+            for segment in segments {
+                on_progress(TranscriptionProgress {
+                    stage_label: "Transcribing audio...".to_owned(),
+                    completed_segments: completed,
+                    total_segments,
+                });
+                raw_turns.extend(transcribe_single_segment(
+                    manager,
+                    options,
+                    TrackRole::System,
+                    speaker_label,
+                    &segment,
+                )?);
+                completed += 1;
             }
         }
     }
@@ -539,116 +490,19 @@ impl LiveTranscriber {
                 let mut sys_vad = LiveVadTracker::new(vad);
                 let mut collected = Vec::new();
 
-                let mut process_segment = |track: TrackRole,
-                                           seg: SpeechSegment|
-                 -> Result<(), PipelineError> {
-                    match &options.engine {
-                        TranscribeEngine::Universal {
-                            manager: universal,
-                            model_path,
-                            backend,
-                            language,
-                        } => {
-                            let segments = universal.transcribe_pcm_i16(
-                                model_path,
-                                *backend,
-                                &seg.pcm,
-                                language,
-                                &options.vocabulary,
-                            )?;
-                            for item in segments {
-                                if let Some(text) = clean_segment_text_with_options(
-                                    &item.text,
-                                    &options.vocabulary,
-                                    options.remove_filler_words,
-                                ) {
-                                    let start_ms = seg.start_ms.saturating_add(item.start_ms);
-                                    let end_ms = seg
-                                        .start_ms
-                                        .saturating_add(item.end_ms)
-                                        .max(start_ms.saturating_add(100));
-                                    let turn = TranscriptTurn {
-                                        start_ms,
-                                        end_ms,
-                                        speaker: default_speaker_label(track).to_owned(),
-                                        track,
-                                        text,
-                                    };
-                                    on_turn(turn.clone());
-                                    collected.push(turn);
-                                }
-                            }
-                        }
-                        TranscribeEngine::Whisper {
-                            server_path,
-                            model_path,
-                            backend,
-                            language,
-                        } => {
-                            let wav = encode_wav_16k_mono(&seg.pcm);
-                            let prompt = format_vocabulary_prompt(&options.vocabulary);
-                            let segments = manager.transcribe_wav_with_prompt(
-                                server_path,
-                                model_path,
-                                *backend,
-                                wav,
-                                language,
-                                prompt.as_deref(),
-                            )?;
-                            for item in segments {
-                                if item.no_speech_prob > 0.8 {
-                                    continue;
-                                }
-                                if let Some(text) = clean_segment_text_with_options(
-                                    &item.text,
-                                    &options.vocabulary,
-                                    options.remove_filler_words,
-                                ) {
-                                    let start_ms = seg.start_ms.saturating_add(item.start_ms);
-                                    let end_ms = seg
-                                        .start_ms
-                                        .saturating_add(item.end_ms)
-                                        .max(start_ms.saturating_add(100));
-                                    let turn = TranscriptTurn {
-                                        start_ms,
-                                        end_ms,
-                                        speaker: default_speaker_label(track).to_owned(),
-                                        track,
-                                        text,
-                                    };
-                                    on_turn(turn.clone());
-                                    collected.push(turn);
-                                }
-                            }
-                        }
-                        TranscribeEngine::Sherpa {
-                            binary_path,
-                            model,
-                            threads,
-                        } => {
-                            let wav = encode_wav_16k_mono(&seg.pcm);
-                            let texts =
-                                sherpa::transcribe_wav_batch(binary_path, model, &[wav], *threads)?;
-                            if let Some(raw_text) = texts.into_iter().next() {
-                                if let Some(text) = clean_segment_text_with_options(
-                                    &raw_text,
-                                    &options.vocabulary,
-                                    options.remove_filler_words,
-                                ) {
-                                    let turn = TranscriptTurn {
-                                        start_ms: seg.start_ms,
-                                        end_ms: seg.end_ms.max(seg.start_ms + 100),
-                                        speaker: default_speaker_label(track).to_owned(),
-                                        track,
-                                        text,
-                                    };
-                                    on_turn(turn.clone());
-                                    collected.push(turn);
-                                }
-                            }
+                let mut process_segment = |track: TrackRole, seg: SpeechSegment| {
+                    if let Ok(turns) = transcribe_single_segment(
+                        &manager,
+                        &options,
+                        track,
+                        default_speaker_label(track),
+                        &seg,
+                    ) {
+                        for turn in turns {
+                            on_turn(turn.clone());
+                            collected.push(turn);
                         }
                     }
-                    Ok(())
                 };
 
                 while let Ok(msg) = rx.recv() {
@@ -665,7 +519,7 @@ impl LiveTranscriber {
                                 if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
                                     return Ok(assemble_dialogue(collected));
                                 }
-                                process_segment(track, seg)?;
+                                process_segment(track, seg);
                             }
                         }
                         LiveMsg::Finish => break,
@@ -684,7 +538,7 @@ impl LiveTranscriber {
                         break;
                     }
                     if let Some(seg) = opt {
-                        process_segment(track, seg)?;
+                        process_segment(track, seg);
                     }
                 }
 
@@ -722,18 +576,5 @@ impl LiveTranscriber {
             .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.tx.try_send(LiveMsg::Finish);
         drop(self.handle.take());
-    }
-}
-
-/// Helper to create a shared `SyncSender`-backed audio tap closure.
-pub fn live_tap_sender(
-    transcriber: &Arc<std::sync::Mutex<Option<LiveTranscriber>>>,
-) -> impl Fn(TrackRole, &[f32]) + Send + Sync + '_ {
-    move |track, samples| {
-        if let Ok(guard) = transcriber.lock() {
-            if let Some(live) = guard.as_ref() {
-                live.try_push_audio(track, samples);
-            }
-        }
     }
 }

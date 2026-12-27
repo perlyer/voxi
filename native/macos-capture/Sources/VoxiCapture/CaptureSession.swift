@@ -116,7 +116,21 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let listenerRegistrar: AudioPropertyListenerRegistrar
     private var lastTimestamp = [UInt32: UInt64]()
     private var lastFormat = [UInt32: (sampleRate: UInt32, channels: UInt32)]()
-    private var generation: UInt64 = 0
+    private var _generation: UInt64 = 0
+    private let generationLock = NSLock()
+    private var generation: UInt64 {
+        get {
+            generationLock.lock()
+            defer { generationLock.unlock() }
+            return _generation
+        }
+        set {
+            generationLock.lock()
+            defer { generationLock.unlock() }
+            _generation = newValue
+        }
+    }
+    private var activeMicrophoneID: String?
     private var microphonePcmArmed = false
     private var activeOutputStream: ObjectIdentifier?
     // One serial queue owns timestamp/format state for both ScreenCaptureKit outputs.
@@ -204,7 +218,10 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             result = await startCapture()
             finished.signal()
         }
-        finished.wait()
+        if finished.wait(timeout: .now() + .seconds(8)) == .timedOut {
+            lifecycleState = .stopped
+            return -2
+        }
         return result
     }
 
@@ -226,12 +243,15 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             stopped.signal()
         }
-        stopped.wait()
+        if stopped.wait(timeout: .now() + .seconds(8)) == .timedOut {
+            result = -20
+        }
         guard result == 0 else {
             lifecycleState = .stopFailed
             return result
         }
         self.stream = nil
+        self.activeMicrophoneID = nil
         removeDeviceObserver()
         lifecycleState = .stopped
         return 0
@@ -267,12 +287,21 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         do {
             stream = try await streamFactory.make(microphoneID: microphoneID, output: self, queue: outputStateQueue)
         } catch {
+            let nsErr = error as NSError
+            if nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue {
+                emit(.permissionDenied, role: 0, timestamp: 0)
+                lifecycleState = .stopped
+                return -10
+            }
             emit(.fatal, role: 0, timestamp: 0, detail: 2)
             lifecycleState = .stopped
             return -12
         }
         self.stream = stream
+        self.activeMicrophoneID = microphoneID
         outputStateQueue.sync {
+            self.lastTimestamp.removeAll()
+            self.lastFormat.removeAll()
             self.generation = 1
             self.microphonePcmArmed = true
             self.activeOutputStream = ObjectIdentifier(stream)
@@ -280,15 +309,21 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         do {
             try await stream.startCapture()
         } catch {
-            emit(.fatal, role: 0, timestamp: 0, detail: 2)
+            let nsErr = error as NSError
+            if nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue {
+                emit(.permissionDenied, role: 0, timestamp: 0)
+            } else {
+                emit(.fatal, role: 0, timestamp: 0, detail: 2)
+            }
             do {
                 try await stopAndQuiesce(stream)
                 self.stream = nil
+                self.activeMicrophoneID = nil
                 lifecycleState = .stopped
             } catch {
                 lifecycleState = .stopFailed
             }
-            return -12
+            return nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue ? -10 : -12
         }
         guard installDeviceObserver() else {
             do {
@@ -337,15 +372,12 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         let source = ObjectIdentifier(stream)
-        let isActive = outputStateQueue.sync {
-            let matched = activeOutputStream == source
-            if matched {
-                microphonePcmArmed = false
-                activeOutputStream = nil
-            }
-            return matched
-        }
-        if isActive {
+        outputStateQueue.sync {
+            guard activeOutputStream == source else { return }
+            microphonePcmArmed = false
+            activeOutputStream = nil
+            // Emit inside outputStateQueue.sync so stopAndQuiesce cannot return
+            // and let Rust destroy CallbackState while this callback is executing.
             emit(.fatal, role: 0, timestamp: 0, detail: 9)
         }
     }
@@ -455,6 +487,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             microphoneUnavailable()
             return
         }
+        if self.preferredMicrophoneID != nil, self.activeMicrophoneID == microphoneID {
+            return
+        }
         rebindMicrophone(microphoneID: microphoneID, endpointID: endpointID)
     }
 
@@ -464,7 +499,14 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         emit(.deviceObserved, role: CaptureOutputType.audio.rawValue, timestamp: 0, detail: endpointID)
         guard deviceChangeState.observe(role: .audio, endpointID: endpointID) == .boundaryOnly else { return }
         emit(.deviceChanged, role: CaptureOutputType.audio.rawValue, timestamp: 0, detail: endpointID)
-        events.append(.deviceChanged(role: .audio, endpointID: endpointID))
+        recordEvent(.deviceChanged(role: .audio, endpointID: endpointID))
+    }
+
+    private func recordEvent(_ event: CaptureSessionEvent) {
+        if events.count >= 256 {
+            events.removeFirst(events.count - 255)
+        }
+        events.append(event)
     }
 
     func rebindMicrophoneForTesting(to microphoneID: String, endpointID: AudioObjectID) async throws {
@@ -521,8 +563,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     emit(.gap, role: CaptureOutputType.microphone.rawValue, timestamp: timestamp, detail: endpointID)
                     self.microphonePcmArmed = true
                 }
-                events.append(.deviceChanged(role: .microphone, endpointID: endpointID))
-                events.append(.gap(role: .microphone, timestamp: timestamp))
+                self.activeMicrophoneID = microphoneID
+                recordEvent(.deviceChanged(role: .microphone, endpointID: endpointID))
+                recordEvent(.gap(role: .microphone, timestamp: timestamp))
                 completion?.resume()
             } catch {
                 if let replacement {
@@ -540,7 +583,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 completion?.resume(throwing: error)
             }
         }
-        finished.wait()
+        _ = finished.wait(timeout: .now() + .seconds(8))
     }
 
     // The test stream fixture reaches the same ownership and arming decision as the native
@@ -570,7 +613,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             finished.signal()
         }
-        finished.wait()
+        if finished.wait(timeout: .now() + .seconds(8)) == .timedOut {
+            stopped = false
+        }
         guard stopped else {
             lifecycleState = .stopFailed
             emit(.fatal, role: 0, timestamp: 0, detail: 8)

@@ -71,6 +71,7 @@ function computeFitTransform(
   nodes: readonly LayoutNode[],
   width: number,
   height: number,
+  topClearance = 56,
 ): { zoom: number; pan: { x: number; y: number } } {
   if (nodes.length === 0 || width <= 0 || height <= 0) {
     return { zoom: 1, pan: { x: 0, y: 0 } };
@@ -86,18 +87,19 @@ function computeFitTransform(
     if (node.y - pad < minY) minY = node.y - pad;
     if (node.y + pad > maxY) maxY = node.y + pad;
   }
+  const usableH = Math.max(120, height - topClearance);
   const spanX = Math.max(140, maxX - minX);
   const spanY = Math.max(140, maxY - minY);
   const margin = 0.82;
   const fitZoom = Math.min(
     1.25,
-    Math.max(0.42, Math.min((width * margin) / spanX, (height * margin) / spanY)),
+    Math.max(0.42, Math.min((width * margin) / spanX, (usableH * margin) / spanY)),
   );
   const midX = (minX + maxX) / 2;
   const midY = (minY + maxY) / 2;
   return {
     zoom: fitZoom,
-    pan: { x: -midX * fitZoom, y: -midY * fitZoom + 16 },
+    pan: { x: -midX * fitZoom, y: -midY * fitZoom + topClearance / 2 },
   };
 }
 
@@ -312,7 +314,10 @@ export function GraphView({
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const hudRef = useRef<HTMLElement>(null);
   const searchBoxRef = useRef<HTMLDivElement>(null);
+  const userMovedCameraRef = useRef(false);
+  const renderCanvasRef = useRef<() => void>(() => {});
   const dragStateRef = useRef<{
     mode: "pan" | "node";
     nodeKey?: string;
@@ -387,6 +392,9 @@ export function GraphView({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+        return;
+      }
       if (searchOpen) {
         setSearchOpen(false);
       } else if (selected !== null) {
@@ -437,12 +445,19 @@ export function GraphView({
 
   const layout = useMemo(() => computeGraphLayout(graph), [graph]);
 
-  // Auto-fit camera cleanly across the full viewport when graph loads.
+  // Reset camera auto-fit when filters change (not on background refreshKey updates).
   useEffect(() => {
+    userMovedCameraRef.current = false;
+  }, [debouncedQuery, kindFilter, hideUnanalyzed]);
+
+  // Auto-fit camera cleanly across the full viewport when graph loads unless user moved camera.
+  useEffect(() => {
+    if (userMovedCameraRef.current) return;
     const wrap = wrapRef.current;
-    const width = Math.max(320, wrap?.clientWidth ?? 800);
-    const height = Math.max(260, wrap?.clientHeight ?? 600);
-    const fit = computeFitTransform(layout.nodes, width, height);
+    const width = Math.max(1, wrap?.clientWidth ?? 800);
+    const height = Math.max(1, wrap?.clientHeight ?? 600);
+    const topClearance = Math.max(56, (hudRef.current?.offsetHeight ?? 56) + 12);
+    const fit = computeFitTransform(layout.nodes, width, height, topClearance);
     setZoom(fit.zoom);
     setPan(fit.pan);
   }, [layout]);
@@ -485,6 +500,7 @@ export function GraphView({
       target.type === "entity" ? entityKey(target.id) : callKey(target.id);
     const pos = mergedPositions.get(key);
     if (pos) {
+      userMovedCameraRef.current = true;
       const nextZoom = Math.max(zoom, 0.95);
       setZoom(nextZoom);
       setPan({ x: -pos.x * nextZoom - 120, y: -pos.y * nextZoom });
@@ -495,14 +511,18 @@ export function GraphView({
   useEffect(() => {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
-    if (!canvas || !wrap) return;
+    if (!canvas || !wrap) {
+      renderCanvasRef.current = () => {};
+      return;
+    }
 
     const render = () => {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      const width = Math.max(320, wrap.clientWidth);
-      const height = Math.max(260, wrap.clientHeight);
+      const width = Math.max(1, wrap.clientWidth);
+      const height = Math.max(1, wrap.clientHeight);
+      const topClearance = Math.max(56, (hudRef.current?.offsetHeight ?? 56) + 12);
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const targetW = Math.round(width * dpr);
       const targetH = Math.round(height * dpr);
@@ -686,7 +706,9 @@ export function GraphView({
         return score(b) - score(a);
       });
 
-      const placedRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+      const placedRects: Array<{ x: number; y: number; w: number; h: number }> = [
+        { x: 0, y: 0, w: width, h: topClearance },
+      ];
       const overlapsPlaced = (rect: {
         x: number;
         y: number;
@@ -732,9 +754,15 @@ export function GraphView({
         };
 
         let chosenRect: typeof belowRect | null = null;
-        if (item.isSelected || item.isHovered || !overlapsPlaced(belowRect)) {
+        const belowFits =
+          belowRect.y >= topClearance && belowRect.y + belowRect.h <= height - 4;
+        const aboveFits =
+          aboveRect.y >= topClearance && aboveRect.y + aboveRect.h <= height - 4;
+        if (item.isSelected || item.isHovered) {
+          chosenRect = belowFits ? belowRect : aboveFits ? aboveRect : belowRect;
+        } else if (belowFits && !overlapsPlaced(belowRect)) {
           chosenRect = belowRect;
-        } else if (!overlapsPlaced(aboveRect)) {
+        } else if (aboveFits && !overlapsPlaced(aboveRect)) {
           chosenRect = aboveRect;
         }
 
@@ -754,14 +782,18 @@ export function GraphView({
       ctx.restore();
     };
 
+    renderCanvasRef.current = render;
     render();
-    const observer =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => render())
-        : null;
-    observer?.observe(wrap);
-    return () => observer?.disconnect();
   }, [graph, layout, mergedPositions, zoom, pan, selectedKey, hoveredKey]);
+
+  // Mount-only ResizeObserver avoids recreating the observer on every pan/zoom frame.
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => renderCanvasRef.current());
+    observer.observe(wrap);
+    return () => observer.disconnect();
+  }, []);
 
   const hitTestNode = (clientX: number, clientY: number): LayoutNode | null => {
     const canvas = canvasRef.current;
@@ -770,8 +802,8 @@ export function GraphView({
     const rect = canvas.getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
-    const width = Math.max(320, wrap.clientWidth);
-    const height = Math.max(260, wrap.clientHeight);
+    const width = Math.max(1, wrap.clientWidth);
+    const height = Math.max(1, wrap.clientHeight);
     const cx = width / 2 + pan.x;
     const cy = height / 2 + pan.y;
 
@@ -840,6 +872,7 @@ export function GraphView({
     }
 
     if (drag.mode === "pan") {
+      if (drag.moved) userMovedCameraRef.current = true;
       setPan({ x: drag.startOriginX + dx, y: drag.startOriginY + dy });
     } else if (drag.nodeKey) {
       const key = drag.nodeKey;
@@ -956,9 +989,10 @@ export function GraphView({
       const factor = e.deltaY < 0 ? 1.08 : 0.92;
       const nextZoom = Math.max(0.42, Math.min(2.6, curZoom * factor));
       if (wrap && nextZoom !== curZoom) {
+        userMovedCameraRef.current = true;
         const rect = canvas.getBoundingClientRect();
-        const width = Math.max(320, wrap.clientWidth);
-        const height = Math.max(260, wrap.clientHeight);
+        const width = Math.max(1, wrap.clientWidth);
+        const height = Math.max(1, wrap.clientHeight);
         const px = e.clientX - rect.left;
         const py = e.clientY - rect.top;
         const wx = (px - width / 2 - curPan.x) / curZoom;
@@ -1000,7 +1034,7 @@ export function GraphView({
         )}
       </div>
 
-      <header className="graph-hud">
+      <header className="graph-hud" ref={hudRef}>
         <div className="graph-search-box" ref={searchBoxRef}>
           <div className="graph-search">
             <IconSearch />
@@ -1354,7 +1388,10 @@ export function GraphView({
           className="icon-btn icon-btn--sm"
           aria-label={s.zoomIn}
           title={s.zoomIn}
-          onClick={() => setZoom((z) => Math.min(2.6, z * 1.18))}
+          onClick={() => {
+            userMovedCameraRef.current = true;
+            setZoom((z) => Math.min(2.6, z * 1.18));
+          }}
         >
           +
         </button>
@@ -1363,7 +1400,10 @@ export function GraphView({
           className="icon-btn icon-btn--sm"
           aria-label={s.zoomOut}
           title={s.zoomOut}
-          onClick={() => setZoom((z) => Math.max(0.42, z / 1.18))}
+          onClick={() => {
+            userMovedCameraRef.current = true;
+            setZoom((z) => Math.max(0.42, z / 1.18));
+          }}
         >
           −
         </button>
@@ -1373,10 +1413,12 @@ export function GraphView({
           aria-label={s.resetView}
           title={s.resetView}
           onClick={() => {
+            userMovedCameraRef.current = false;
             const wrap = wrapRef.current;
-            const width = Math.max(320, wrap?.clientWidth ?? 800);
-            const height = Math.max(260, wrap?.clientHeight ?? 600);
-            const fit = computeFitTransform(layout.nodes, width, height);
+            const width = Math.max(1, wrap?.clientWidth ?? 800);
+            const height = Math.max(1, wrap?.clientHeight ?? 600);
+            const topClearance = Math.max(56, (hudRef.current?.offsetHeight ?? 56) + 12);
+            const fit = computeFitTransform(layout.nodes, width, height, topClearance);
             setZoom(fit.zoom);
             setPan(fit.pan);
             setDraggedPositions({});
