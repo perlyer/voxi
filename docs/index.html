@@ -3,19 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Voxi — Privacy-First Local Call &amp; Screen Meeting Recorder with Built-in GGUF ASR &amp; Obsidian</title>
-  <meta name="description" content="Record Zoom, Google Meet, Microsoft Teams &amp; Discord calls locally without bots. Built-in 15-model GGUF transcription (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), audio/video import, smart screen capture &amp; markup, local LLM / Apple Intelligence notes, and Obsidian export." />
+  <title>Voxi — Privacy-First Local Call Recorder, Built-in GGUF ASR &amp; Obsidian Memory</title>
+  <meta name="description" content="Record Zoom, Google Meet, Microsoft Teams &amp; Discord calls locally without bots. Built-in 15-model GGUF speech engine (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), audio/video import, smart low-memory screenshots, AI templates, MCP server, and Obsidian export." />
   <link rel="canonical" href="https://perlyer.github.io/voxi/" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
+  <meta name="theme-color" content="#0b0b0d" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://perlyer.github.io/voxi/" />
   <meta property="og:title" content="Voxi — Local Call Recorder, Smart Screenshots &amp; Offline AI Notes" />
-  <meta property="og:description" content="Dual-track FLAC call recorder + smart low-memory screenshot alignment &amp; annotation, offline Whisper.cpp &amp; GigaAM v3 transcription, local LLM summaries, knowledge graph, and Obsidian export." />
+  <meta property="og:description" content="Dual-track FLAC call recorder with built-in 15-model GGUF transcription, smart screenshot alignment &amp; redaction, AI templates, MCP server, and Obsidian export." />
   <meta property="og:image" content="https://perlyer.github.io/voxi/og-preview.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Voxi — Local Call Recorder, Smart Screenshots &amp; Offline AI Notes" />
-  <meta name="twitter:description" content="100% offline call recorder, smart screenshot alignment, and visual meeting memory for macOS, Windows &amp; Linux." />
+  <meta name="twitter:description" content="100% offline call recorder, 15-model GGUF speech engine, smart screenshots, and visual meeting memory for macOS, Windows &amp; Linux." />
   <meta name="twitter:image" content="https://perlyer.github.io/voxi/og-preview.png" />
   <script type="application/ld+json">
   {
@@ -37,83 +39,769 @@
   }
   </script>
   <style>
-    :root { --bg: #0b0b0d; --card: #141418; --border: rgba(255,255,255,0.1); --text: #f8fafc; --muted: #94a3b8; --accent: #f97316; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: radial-gradient(900px 420px at 50% -120px, rgba(249,115,22,0.16), transparent 70%), var(--bg); color: var(--text); line-height: 1.6; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 48px 20px 64px; }
-    .badge { display: inline-block; font-size: 13px; font-weight: 600; color: #fed7aa; background: rgba(249,115,22,0.12); border: 1px solid rgba(249,115,22,0.34); padding: 4px 12px; border-radius: 999px; }
-    h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.1; letter-spacing: -0.03em; margin: 16px 0 14px; }
-    .lead { font-size: 18px; color: #cbd5e1; max-width: 740px; margin: 0 0 26px; }
-    .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 34px; }
-    .btn { display: inline-flex; align-items: center; padding: 12px 20px; border-radius: 10px; font-weight: 600; text-decoration: none; font-size: 15px; }
-    .btn-primary { background: var(--accent); color: #1a0b02; }
-    .btn-secondary { background: rgba(255,255,255,0.06); color: var(--text); border: 1px solid var(--border); }
-    .hero-img { width: 100%; height: auto; border-radius: 16px; border: 1px solid var(--border); box-shadow: 0 20px 50px rgba(0,0,0,0.5); margin-bottom: 40px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 40px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
-    .card h2 { font-size: 17px; margin: 0 0 8px; }
-    .card p { font-size: 14px; color: var(--muted); margin: 0; }
-    h2.sec { font-size: 24px; margin: 36px 0 14px; letter-spacing: -0.02em; }
-    details { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; }
-    summary { font-weight: 600; cursor: pointer; }
-    details p { color: var(--muted); font-size: 14px; margin: 10px 0 0; }
-    footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 14px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
-    footer a { color: #cbd5e1; text-decoration: none; }
+    :root {
+      color-scheme: dark;
+      --bg-canvas: #0b0b0d;
+      --bg-surface: #141417;
+      --bg-elevated: #1c1c21;
+      --bg-chrome: rgba(15, 15, 18, 0.84);
+      --bg-input: rgba(10, 10, 12, 0.88);
+      --bg-hover: rgba(255, 255, 255, 0.06);
+      --bg-active: rgba(255, 255, 255, 0.1);
+      --border-hairline: rgba(255, 255, 255, 0.07);
+      --border-subtle: rgba(255, 255, 255, 0.105);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --border-accent: rgba(249, 115, 22, 0.42);
+      --text-primary: #f8f7f4;
+      --text-secondary: rgba(241, 240, 237, 0.72);
+      --text-muted: rgba(226, 225, 220, 0.5);
+      --accent: #f97316;
+      --accent-hover: #fb923c;
+      --accent-soft: rgba(249, 115, 22, 0.14);
+      --btn-primary-bg: linear-gradient(180deg, #f97316 0%, #ea580c 100%);
+      --btn-primary-hover: linear-gradient(180deg, #fb923c 0%, #f97316 100%);
+      --btn-primary-border: rgba(255, 214, 178, 0.36);
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --shadow-card: 0 14px 40px rgba(0, 0, 0, 0.38), inset 0 0.5px 0 rgba(255, 255, 255, 0.06);
+      --shadow-frame: 0 28px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 0 90px rgba(249, 115, 22, 0.12);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; background: var(--bg-canvas); }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.6;
+      color: var(--text-primary);
+      background:
+        radial-gradient(980px 460px at 50% -140px, rgba(249, 115, 22, 0.18), transparent 72%),
+        radial-gradient(640px 360px at 14% 20%, rgba(249, 115, 22, 0.06), transparent 70%),
+        var(--bg-canvas);
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+    a { color: inherit; }
+    code, pre { font-family: var(--font-mono); }
+    .wrap { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Header */
+    .site-header {
+      position: sticky; top: 0; z-index: 40;
+      background: var(--bg-chrome);
+      backdrop-filter: blur(18px) saturate(140%);
+      -webkit-backdrop-filter: blur(18px) saturate(140%);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    .nav-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 62px; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; font-family: var(--font-display); font-weight: 700; font-size: 18px; letter-spacing: -0.02em; flex-shrink: 0; }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; display: block; }
+    .ver-pill { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: #fed7aa; background: var(--accent-soft); border: 1px solid var(--border-accent); border-radius: 999px; padding: 2px 8px; line-height: 1.4; }
+    .nav-links { display: flex; align-items: center; gap: 4px; }
+    .nav-links a { text-decoration: none; font-size: 13.5px; font-weight: 500; color: var(--text-secondary); padding: 6px 11px; border-radius: 7px; transition: background 120ms ease, color 120ms ease; }
+    .nav-links a:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .nav-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .lang-toggle { display: inline-flex; align-items: center; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 2px; gap: 2px; }
+    .lang-btn { border: 0; background: transparent; color: var(--text-muted); font-family: var(--font-sans); font-size: 12px; font-weight: 600; padding: 4px 8px; border-radius: 6px; cursor: pointer; transition: background 120ms ease, color 120ms ease; }
+    .lang-btn:hover { color: var(--text-primary); }
+    .lang-btn[aria-pressed="true"] { background: var(--bg-elevated); color: var(--text-primary); box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.14); }
+    .nav-gh { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border-subtle); transition: background 120ms ease, border-color 120ms ease; }
+    .nav-gh:hover { background: var(--bg-active); border-color: var(--border-strong); }
+
+    /* Buttons */
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; font-weight: 600; font-size: 14.5px; padding: 11px 20px; border-radius: 10px; border: 1px solid transparent; cursor: pointer; transition: transform 90ms ease, background 120ms ease, border-color 120ms ease; white-space: nowrap; }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-border); color: #160902; box-shadow: 0 8px 24px rgba(249, 115, 22, 0.3), inset 0 1px 0 rgba(255, 232, 208, 0.36); }
+    .btn-primary:hover { background: var(--btn-primary-hover); }
+    .btn-secondary { background: rgba(255, 255, 255, 0.055); border-color: var(--border-subtle); color: var(--text-primary); }
+    .btn-secondary:hover { background: var(--bg-active); border-color: var(--border-strong); }
+
+    /* Hero */
+    .hero { padding: 64px 0 40px; text-align: center; }
+    .hero-badge { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: #fed7aa; background: var(--accent-soft); border: 1px solid var(--border-accent); padding: 5px 14px; border-radius: 999px; margin-bottom: 22px; }
+    .hero-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    h1 { margin: 0 auto 18px; max-width: 840px; font-family: var(--font-display); font-size: clamp(34px, 5.2vw, 56px); line-height: 1.07; letter-spacing: -0.035em; font-weight: 700; }
+    .lead { margin: 0 auto 28px; max-width: 720px; font-size: clamp(16px, 2vw, 18.5px); line-height: 1.55; color: var(--text-secondary); }
+    .hero-cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 34px; }
+    .stats-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; max-width: 820px; margin: 0 auto 38px; }
+    .stat { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 14px 12px; box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.05); }
+    .stat-val { font-family: var(--font-display); font-size: 21px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; }
+    .stat-val .accent { color: #fb923c; }
+    .stat-lbl { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+    .hero-shot { border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-surface); box-shadow: var(--shadow-frame); line-height: 0; max-width: 980px; margin: 0 auto; }
+    .hero-shot img { width: 100%; height: auto; display: block; }
+
+    /* Sections */
+    section { padding: 64px 0 0; }
+    .sec-head { max-width: 690px; margin: 0 auto 32px; text-align: center; }
+    .sec-eyebrow { font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: #fb923c; margin-bottom: 8px; }
+    .sec-head h2 { margin: 0 0 10px; font-family: var(--font-display); font-size: clamp(26px, 3.6vw, 34px); letter-spacing: -0.03em; line-height: 1.15; }
+    .sec-head p { margin: 0; color: var(--text-secondary); font-size: 15.5px; }
+
+    /* Tour */
+    .tour-tabs { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 20px; }
+    .tour-tab { border: 1px solid var(--border-subtle); background: var(--bg-surface); color: var(--text-secondary); font-family: var(--font-sans); font-size: 13.5px; font-weight: 600; padding: 9px 14px; border-radius: 9px; cursor: pointer; transition: background 120ms ease, color 120ms ease, border-color 120ms ease; }
+    .tour-tab:hover { background: var(--bg-elevated); color: var(--text-primary); }
+    .tour-tab[aria-selected="true"] { background: var(--accent-soft); border-color: var(--border-accent); color: #ffedd5; }
+    .tour-panel { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 18px; box-shadow: var(--shadow-card); max-width: 980px; margin: 0 auto; }
+    .tour-media { border-radius: 12px; overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-canvas); line-height: 0; }
+    .tour-media img { width: 100%; height: auto; display: block; }
+    .tour-caption { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px 24px; padding: 16px 6px 4px; }
+    .tour-caption h3 { margin: 0; font-size: 17px; letter-spacing: -0.015em; }
+    .tour-caption p { margin: 0; font-size: 14px; color: var(--text-secondary); max-width: 650px; }
+
+    /* Features */
+    .feat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+    .card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 22px; box-shadow: var(--shadow-card); transition: border-color 140ms ease, transform 140ms ease; }
+    .card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+    .feat-icon { width: 36px; height: 36px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; background: var(--accent-soft); border: 1px solid var(--border-accent); color: #fb923c; margin-bottom: 14px; }
+    .card h3 { margin: 0 0 8px; font-size: 16.5px; letter-spacing: -0.015em; }
+    .card p { margin: 0; font-size: 14px; color: var(--text-secondary); line-height: 1.55; }
+    .card code { font-size: 12.5px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border-hairline); padding: 1px 5px; border-radius: 5px; color: #ffedd5; }
+
+    /* Models table */
+    .table-card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); overflow: hidden; box-shadow: var(--shadow-card); }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 640px; }
+    th, td { text-align: left; padding: 13px 18px; border-bottom: 1px solid var(--border-hairline); font-size: 13.8px; }
+    th { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); background: rgba(255, 255, 255, 0.02); }
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
+    .m-name { font-weight: 600; color: var(--text-primary); }
+    .m-tag { font-family: var(--font-mono); font-size: 11.5px; color: #fed7aa; background: var(--accent-soft); border: 1px solid var(--border-accent); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+    .m-size { font-family: var(--font-mono); font-size: 12.5px; color: var(--text-secondary); white-space: nowrap; }
+
+    /* Downloads */
+    .dl-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+    .dl-card { display: flex; flex-direction: column; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 24px 20px; text-align: center; box-shadow: var(--shadow-card); }
+    .dl-icon { width: 42px; height: 42px; margin: 0 auto 12px; display: block; }
+    .dl-card h3 { margin: 0 0 2px; font-size: 17px; }
+    .dl-arch { font-size: 12.5px; color: var(--text-muted); margin-bottom: 16px; }
+    .dl-main { display: block; width: 100%; text-decoration: none; font-size: 13.5px; font-weight: 700; padding: 10px 14px; border-radius: 8px; background: var(--btn-primary-bg); border: 1px solid var(--btn-primary-border); color: #160902; margin-bottom: 10px; transition: background 120ms ease; }
+    .dl-main:hover { background: var(--btn-primary-hover); }
+    .dl-alts { font-size: 12.5px; color: var(--text-secondary); line-height: 1.65; margin-top: auto; }
+    .dl-alts a { color: #fdba74; text-decoration: none; }
+    .dl-alts a:hover { text-decoration: underline; }
+
+    .gatekeeper { margin-top: 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-left: 3px solid var(--accent); border-radius: var(--radius-md); padding: 16px 18px; }
+    .gatekeeper-text { flex: 1 1 360px; font-size: 13.5px; color: var(--text-secondary); }
+    .gatekeeper-text strong { color: var(--text-primary); }
+    .gk-cmd { display: flex; align-items: center; gap: 10px; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 7px 10px 7px 12px; max-width: 100%; }
+    .gk-cmd code { font-size: 12.5px; color: var(--text-primary); white-space: nowrap; overflow-x: auto; }
+    .copy-btn { font-family: var(--font-sans); font-size: 12px; font-weight: 600; color: var(--text-secondary); background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border-subtle); border-radius: 6px; padding: 4px 10px; cursor: pointer; transition: background 120ms ease, color 120ms ease, border-color 120ms ease; flex-shrink: 0; }
+    .copy-btn:hover { background: var(--bg-active); color: var(--text-primary); }
+    .copy-btn.copied { color: #86efac; border-color: rgba(74, 222, 128, 0.36); background: rgba(74, 222, 128, 0.1); }
+    .checksum-row { margin-top: 14px; text-align: center; font-size: 13.5px; color: var(--text-muted); }
+    .checksum-row a { color: #fdba74; text-decoration: none; }
+    .checksum-row a:hover { text-decoration: underline; }
+
+    /* FAQ */
+    .faq-list { max-width: 820px; margin: 0 auto; }
+    details { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 16px 20px; margin-bottom: 10px; }
+    details[open] { border-color: var(--border-strong); }
+    summary { font-weight: 600; font-size: 15px; cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: "+"; font-family: var(--font-mono); font-size: 18px; color: #fb923c; line-height: 1; }
+    details[open] summary::after { content: "−"; }
+    details p { margin: 12px 0 0; font-size: 14px; color: var(--text-secondary); line-height: 1.6; }
+
+    /* Footer */
+    footer { margin-top: 72px; padding: 26px 0 42px; border-top: 1px solid var(--border-hairline); }
+    .footer-inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; font-size: 13.5px; color: var(--text-muted); }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 18px; }
+    footer a { color: var(--text-secondary); text-decoration: none; }
+    footer a:hover { color: var(--text-primary); }
+
+    @media (max-width: 960px) {
+      .feat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .nav-links { display: none; }
+    }
+    @media (max-width: 640px) {
+      .wrap { padding: 0 16px; }
+      .hero { padding-top: 40px; }
+      section { padding-top: 48px; }
+      .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .feat-grid, .dl-grid { grid-template-columns: 1fr; }
+      .hero-cta .btn { width: 100%; }
+      .tour-panel { padding: 12px; }
+      .gk-cmd { width: 100%; justify-content: space-between; }
+    }
   </style>
 </head>
 <body>
-  <main class="wrap">
-    <span class="badge">macOS · Windows · Linux · 100% Offline · MIT</span>
-    <h1>Voxi</h1>
-    <p class="lead">Privacy-first local call &amp; meeting recorder with a built-in 15-model GGUF speech engine (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), audio/video file import, smart low-memory screenshot alignment, and Obsidian visual memory.</p>
-    <div class="cta">
-      <a class="btn btn-primary" href="https://github.com/perlyer/voxi/releases/latest">Download Latest Release (v0.5.0)</a>
-      <a class="btn btn-secondary" href="https://github.com/perlyer/voxi">View on GitHub</a>
-      <a class="btn btn-secondary" href="https://github.com/perlyer/voxi/blob/main/README.ru.md">Русская версия</a>
+  <header class="site-header">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top" aria-label="Voxi home">
+        <img src="./assets/logo.png" width="28" height="28" alt="Voxi logo" />
+        <span>Voxi</span>
+        <span class="ver-pill">v0.5.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#tour" data-i18n="nav_tour">Tour</a>
+        <a href="#features" data-i18n="nav_features">Features</a>
+        <a href="#models" data-i18n="nav_models">Models</a>
+        <a href="#download" data-i18n="nav_download">Download</a>
+        <a href="#faq" data-i18n="nav_faq">FAQ</a>
+      </nav>
+      <div class="nav-actions">
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
+          <button type="button" class="lang-btn" data-lang="ru" aria-pressed="false">RU</button>
+        </div>
+        <a class="nav-gh" href="https://github.com/perlyer/voxi" rel="noopener">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </div>
     </div>
-    <img class="hero-img" src="./og-preview.png" alt="Voxi local meeting recorder and transcription preview" width="1280" height="640" />
+  </header>
 
-    <section class="grid" aria-label="Highlights">
-      <div class="card">
-        <h2>Bot-Free Dual-Track Capture</h2>
-        <p>ScreenCaptureKit (macOS), WASAPI loopback (Windows), and PipeWire/PulseAudio (Linux) record microphone and system audio as separate lossless FLAC tracks.</p>
-      </div>
-      <div class="card">
-        <h2>Smart Screenshots &amp; Markup</h2>
-        <p>Capture lightweight key frames (&lt; 20 MB RAM), align them after post-call transcription via speech cues &amp; OCR, and annotate or redact sensitive areas.</p>
-      </div>
-      <div class="card">
-        <h2>Built-in 15-Model GGUF Engine</h2>
-        <p>Run Parakeet v3, GigaAM v4, Qwen3-ASR, Canary, Cohere, or Whisper Turbo locally with Apple Metal — zero external servers, plus audio/video file import.</p>
-      </div>
-      <div class="card">
-        <h2>Local LLM, Apple Intelligence &amp; Obsidian</h2>
-        <p>Search transcripts and on-screen OCR in SQLite FTS5, summarize with Apple Intelligence or local LLMs, explore your optional Knowledge Graph, and export to Obsidian.</p>
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-badge">
+          <span class="hero-dot" aria-hidden="true"></span>
+          <span data-i18n="hero_badge">macOS · Windows · Linux · 100% Offline · MIT</span>
+        </div>
+        <h1 data-i18n="hero_title">Your calls stay on your machine.</h1>
+        <p class="lead" data-i18n="hero_lead">
+          Privacy-first local call &amp; meeting recorder with a built-in 15-model GGUF speech engine (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), audio/video import, smart screenshot alignment, MCP server, and Obsidian export.
+        </p>
+        <div class="hero-cta">
+          <a id="smart-dl-btn" class="btn btn-primary" href="#download">Download v0.5.0</a>
+          <a class="btn btn-secondary" href="https://github.com/perlyer/voxi" rel="noopener" data-i18n="cta_github">View on GitHub</a>
+          <a class="btn btn-secondary" href="https://github.com/perlyer/voxi/releases/latest" rel="noopener" data-i18n="cta_releases">All Releases</a>
+        </div>
+
+        <div class="stats-strip" aria-label="Key metrics">
+          <div class="stat">
+            <div class="stat-val">15<span class="accent">+</span></div>
+            <div class="stat-lbl" data-i18n="stat_models">Built-in GGUF models</div>
+          </div>
+          <div class="stat">
+            <div class="stat-val">2</div>
+            <div class="stat-lbl" data-i18n="stat_tracks">Lossless FLAC tracks</div>
+          </div>
+          <div class="stat">
+            <div class="stat-val">58 <span class="accent">KB</span></div>
+            <div class="stat-lbl" data-i18n="stat_diff">Visual frame diff</div>
+          </div>
+          <div class="stat">
+            <div class="stat-val">0</div>
+            <div class="stat-lbl" data-i18n="stat_bots">Meeting bots or cloud</div>
+          </div>
+        </div>
+
+        <div class="hero-shot">
+          <img src="./assets/hero.png" width="1024" height="720" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
+        </div>
       </div>
     </section>
 
-    <h2 class="sec">Frequently Asked Questions</h2>
-    <details>
-      <summary>Does Voxi join Zoom, Google Meet, or Teams calls as a bot?</summary>
-      <p>No. Voxi captures local audio at the OS level, so it works silently with any meeting app, Discord, Telegram, or browser tab.</p>
-    </details>
-    <details>
-      <summary>How does smart screen capture avoid high RAM or disk usage?</summary>
-      <p>Voxi never records heavy video streams. It compares tiny 58 KB luma diffs at 0.5–1 Hz, skips unchanged or excluded private windows, and matches key frames to transcript turns after post-call transcription.</p>
-    </details>
-    <details>
-      <summary>Can I use Voxi completely offline without API keys?</summary>
-      <p>Yes. Speech recognition (whisper.cpp / GigaAM v3), search (SQLite FTS5), and AI summaries (built-in llama-server, Ollama, or LM Studio) all run locally.</p>
-    </details>
-    <details>
-      <summary>Do I need Homebrew or a terminal to start transcribing?</summary>
-      <p>No. Voxi ships with a built-in Universal GGUF speech engine on macOS, Windows, and Linux — just pick one of 15 curated models inside Onboarding or Settings.</p>
-    </details>
+    <section id="tour">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-eyebrow" data-i18n="tour_eyebrow">Visual Tour</div>
+          <h2 data-i18n="tour_title">Every call, slide, and insight in one offline workspace</h2>
+          <p data-i18n="tour_sub">Zero terminal setup on macOS, Windows, and Linux — just pick a speech model and hit record.</p>
+        </div>
 
-    <footer>
-      <span>Built by <a href="https://github.com/perlyer">@perlyer</a> · MIT License</span>
-      <span><a href="https://github.com/perlyer/voxi/releases/latest">Releases</a> · <a href="https://github.com/perlyer/voxi/blob/main/SECURITY.md">Security</a></span>
-    </footer>
+        <div class="tour-tabs" role="tablist" aria-label="Visual tour">
+          <button type="button" class="tour-tab" role="tab" id="tab-hero" aria-selected="true" aria-controls="tour-panel" data-slide="hero" data-i18n="tab_hero">Transcript &amp; Playback</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-recording" aria-selected="false" aria-controls="tour-panel" data-slide="recording" data-i18n="tab_recording">Live Call Capture</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-visuals" aria-selected="false" aria-controls="tour-panel" data-slide="visuals" data-i18n="tab_visuals">Screen &amp; Annotations</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="tour-panel" data-slide="settings" data-i18n="tab_settings">Universal GGUF Engine</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-graph" aria-selected="false" aria-controls="tour-panel" data-slide="graph" data-i18n="tab_graph">Knowledge Graph &amp; AI</button>
+        </div>
+
+        <div class="tour-panel" id="tour-panel" role="tabpanel" aria-labelledby="tab-hero">
+          <div class="tour-media">
+            <img id="tour-img" src="./assets/hero.png" width="1024" height="720" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
+          </div>
+          <div class="tour-caption">
+            <h3 id="tour-cap-title">Transcript &amp; Playback</h3>
+            <p id="tour-cap-desc">Synchronized You / Other FLAC playback with speaker-colored waveforms, 1×–2× speed, clickable screenshot markers, inline speaker rename, and 1-click speaker filter chips.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-eyebrow" data-i18n="feat_eyebrow">Capabilities</div>
+          <h2 data-i18n="feat_title">Private by default, engineered for daily calls</h2>
+          <p data-i18n="feat_sub">Audio, screenshots, OCR text, SQLite FTS5 indexes, and local AI summaries never leave your device.</p>
+        </div>
+
+        <div class="feat-grid">
+          <article class="card">
+            <div class="feat-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+            </div>
+            <h3 data-i18n="f1_t">Built-in 15-Model GGUF Engine</h3>
+            <p data-i18n-html="f1_d">Ships with <code>transcribe-cpp</code> (Apple Metal on Apple Silicon, CPU everywhere), SHA-256 verified models, custom <code>.gguf</code> loading, and automatic idle RAM/VRAM unloading.</p>
+          </article>
+
+          <article class="card">
+            <div class="feat-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/></svg>
+            </div>
+            <h3 data-i18n="f2_t">Bot-Free Capture &amp; File Import</h3>
+            <p data-i18n-html="f2_d">ScreenCaptureKit (macOS), WASAPI loopback (Windows), and PipeWire/PulseAudio (Linux) into crash-safe dual-track FLAC — plus drag-and-drop import for <code>.mp3</code>, <code>.m4a</code>, <code>.mp4</code>, <code>.wav</code>, and <code>.mov</code>.</p>
+          </article>
+
+          <article class="card">
+            <div class="feat-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+            </div>
+            <h3 data-i18n="f3_t">Smart Screenshots, OCR &amp; Redaction</h3>
+            <p data-i18n-html="f3_d">Lightweight <code>58 KB</code> luma diffs at 0.5–1 Hz, automatic post-call speech &amp; OCR alignment (Apple Vision / Tesseract), password-manager exclusion, and destructive pixelate/solid redaction.</p>
+          </article>
+
+          <article class="card">
+            <div class="feat-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.6 5.3L20 9.1l-4 3.9.9 5.5L12 16l-4.9 2.5.9-5.5-4-3.9 5.4-.8Z"/></svg>
+            </div>
+            <h3 data-i18n="f4_t">AI Templates, Rules &amp; MCP Server</h3>
+            <p data-i18n-html="f4_d">Editable Markdown templates, keyword-based Project Rules with auto-export, a built-in AI configurator with diff preview, and a local stdio MCP server (<code>Voxi --mcp</code>) for Cursor &amp; Claude Desktop.</p>
+          </article>
+
+          <article class="card">
+            <div class="feat-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+            </div>
+            <h3 data-i18n="f5_t">Ask Voxi &amp; Obsidian Export</h3>
+            <p data-i18n-html="f5_d">Instant <code>SQLite FTS5</code> search across spoken transcripts and on-screen OCR, Q&amp;A with clickable <code>[MM:SS]</code> citations, optional Knowledge Graph, and Obsidian notes with embedded screenshots.</p>
+          </article>
+
+          <article class="card">
+            <div class="feat-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+            </div>
+            <h3 data-i18n="f6_t">Global Hotkeys &amp; System Tray</h3>
+            <p data-i18n-html="f6_d">Rebindable shortcuts (<code>⌘⇧0</code> record, <code>⌘⇧9</code> snap, <code>⌘⇧8</code> annotate HUD, <code>⌘⇧7</code> pause capture), autostart, CLI <code>--toggle-recording</code>, and automatic retention cleanup.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="models">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-eyebrow" data-i18n="mod_eyebrow">Speech Models</div>
+          <h2 data-i18n="mod_title">Pick the right offline ASR model in one click</h2>
+          <p data-i18n="mod_sub">Every downloadable model is checked against pinned SHA-256 hashes — or load any custom .gguf file.</p>
+        </div>
+
+        <div class="table-card">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="th_model">Model</th>
+                  <th data-i18n="th_engine">Engine</th>
+                  <th data-i18n="th_size">Size</th>
+                  <th data-i18n="th_best">Best For</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="m-name">Parakeet TDT 0.6B v3 / Ultra</td>
+                  <td><span class="m-tag">Built-in GGUF</span></td>
+                  <td class="m-size">705 MB</td>
+                  <td data-i18n="m1_best">Fast multilingual accuracy (25 languages incl. RU &amp; EN)</td>
+                </tr>
+                <tr>
+                  <td class="m-name">GigaAM v4 RNN-T / v3 E2E</td>
+                  <td><span class="m-tag">GGUF / ONNX</span></td>
+                  <td class="m-size">243 MB</td>
+                  <td data-i18n="m2_best">Top-tier Russian &amp; English speech recognition + punctuation</td>
+                </tr>
+                <tr>
+                  <td class="m-name">Qwen3-ASR 0.6B / 1.7B</td>
+                  <td><span class="m-tag">Built-in GGUF</span></td>
+                  <td class="m-size">811 MB / 1.8 GB</td>
+                  <td data-i18n="m3_best">Strong multilingual transcription across 30 languages</td>
+                </tr>
+                <tr>
+                  <td class="m-name">Canary 1B v2</td>
+                  <td><span class="m-tag">Built-in GGUF</span></td>
+                  <td class="m-size">1,032 MB</td>
+                  <td data-i18n="m4_best">High-accuracy NVIDIA multilingual ASR (25 languages)</td>
+                </tr>
+                <tr>
+                  <td class="m-name">Whisper Large v3 Turbo</td>
+                  <td><span class="m-tag">GGUF / whisper.cpp</span></td>
+                  <td class="m-size">845 MB / 574 MB</td>
+                  <td data-i18n="m5_best">99 languages with Metal / CUDA acceleration</td>
+                </tr>
+                <tr>
+                  <td class="m-name">Cohere Transcribe 2 / Nano</td>
+                  <td><span class="m-tag">Built-in GGUF</span></td>
+                  <td class="m-size">1.9 GB / 620 MB</td>
+                  <td data-i18n="m6_best">Long-form accuracy across 14–16 languages</td>
+                </tr>
+                <tr>
+                  <td class="m-name">SenseVoice Small / Moonshine Base</td>
+                  <td><span class="m-tag">Built-in GGUF</span></td>
+                  <td class="m-size">253 MB / 159 MB</td>
+                  <td data-i18n="m7_best">Lightweight CJK/multilingual &amp; fast English</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-eyebrow" data-i18n="dl_eyebrow">Download · v0.5.0</div>
+          <h2 data-i18n="dl_title">Install Voxi on macOS, Windows, or Linux</h2>
+          <p data-i18n="dl_sub">Zero Homebrew or terminal setup required — the Universal GGUF speech engine ships right inside the app.</p>
+        </div>
+
+        <div class="dl-grid">
+          <div class="dl-card">
+            <img class="dl-icon" src="./assets/os-macos.svg" width="42" height="42" alt="macOS Apple Silicon" />
+            <h3>macOS</h3>
+            <div class="dl-arch">Apple Silicon (M1–M4)</div>
+            <a class="dl-main" href="https://github.com/perlyer/voxi/releases/download/v0.5.0/Voxi_0.5.0_aarch64.dmg">.dmg (aarch64)</a>
+            <div class="dl-alts" data-i18n="dl_mac_note">Built-in Metal GGUF engine + optional Apple Intelligence (macOS 26+)</div>
+          </div>
+
+          <div class="dl-card">
+            <img class="dl-icon" src="./assets/os-windows.svg" width="42" height="42" alt="Windows" />
+            <h3>Windows</h3>
+            <div class="dl-arch">x64 · Windows 10 / 11</div>
+            <a class="dl-main" href="https://github.com/perlyer/voxi/releases/download/v0.5.0/Voxi_0.5.0_x64-setup.exe">Setup (.exe)</a>
+            <div class="dl-alts">
+              <a href="https://github.com/perlyer/voxi/releases/download/v0.5.0/Voxi_0.5.0_x64_en-US.msi">.msi Installer</a> ·
+              <span data-i18n="dl_win_note">WASAPI loopback</span>
+            </div>
+          </div>
+
+          <div class="dl-card">
+            <img class="dl-icon" src="./assets/os-linux.svg" width="42" height="42" alt="Linux" />
+            <h3>Linux</h3>
+            <div class="dl-arch">x64 · PipeWire / PulseAudio</div>
+            <a class="dl-main" href="https://github.com/perlyer/voxi/releases/download/v0.5.0/Voxi_0.5.0_amd64.AppImage">.AppImage (x64)</a>
+            <div class="dl-alts" data-i18n="dl_lin_note">Built-in GGUF engine + grim / scrot screenshot support</div>
+          </div>
+        </div>
+
+        <div class="gatekeeper">
+          <div class="gatekeeper-text" data-i18n-html="gk_note">
+            <strong>macOS Gatekeeper (ad-hoc signed open-source build):</strong> After dragging <code>Voxi.app</code> into <code>/Applications</code>, run once if macOS prompts to open it:
+          </div>
+          <div class="gk-cmd">
+            <code id="gk-code">xattr -dr com.apple.quarantine /Applications/Voxi.app</code>
+            <button type="button" class="copy-btn" data-copy-target="gk-code" data-i18n="copy_btn">Copy</button>
+          </div>
+        </div>
+
+        <p class="checksum-row">
+          <span data-i18n="checksum_pre">SHA-256 verification files (.sha256) are attached to every installer on</span>
+          <a href="https://github.com/perlyer/voxi/releases/latest" rel="noopener">GitHub Releases (v0.5.0)</a>.
+        </p>
+      </div>
+    </section>
+
+    <section id="faq">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-eyebrow" data-i18n="faq_eyebrow">FAQ</div>
+          <h2 data-i18n="faq_title">Frequently asked questions</h2>
+        </div>
+
+        <div class="faq-list">
+          <details>
+            <summary data-i18n="q1">Does Voxi join Zoom, Google Meet, or Teams calls as a bot?</summary>
+            <p data-i18n="a1">No. Voxi captures local audio at the OS level (ScreenCaptureKit, WASAPI loopback, PipeWire), so it works silently with any meeting app, Discord, Telegram, or browser tab.</p>
+          </details>
+          <details>
+            <summary data-i18n="q2">How does smart screen capture avoid high RAM or disk usage?</summary>
+            <p data-i18n="a2">Voxi never records heavy video streams. It compares tiny 58 KB luma diffs at 0.5–1 Hz, skips unchanged or revisiting frames, and matches key frames to transcript turns after post-call transcription.</p>
+          </details>
+          <details>
+            <summary data-i18n="q3">How are passwords and private windows protected?</summary>
+            <p data-i18n="a3">Screen capture is opt-in (Off by default), skips password managers (1Password, Bitwarden, KeePassXC) and private browser windows, pauses via ⌘⇧7, and supports destructive solid/pixelate redaction before export.</p>
+          </details>
+          <details>
+            <summary data-i18n="q4">Can I use Voxi completely offline without API keys?</summary>
+            <p data-i18n="a4">Yes. Speech recognition (Universal GGUF / whisper.cpp / GigaAM), OCR (Apple Vision / Tesseract), search (SQLite FTS5), and AI summaries (Apple Intelligence, built-in llama-server, Ollama, or LM Studio) all run locally.</p>
+          </details>
+          <details>
+            <summary data-i18n="q5">Do I need Homebrew or a terminal to start transcribing?</summary>
+            <p data-i18n="a5">No. Voxi ships with a built-in Universal GGUF speech engine on macOS, Windows, and Linux — just pick one of 15 curated models inside Onboarding or Settings.</p>
+          </details>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <span><span data-i18n="footer_built">Built by</span> <a href="https://github.com/perlyer" rel="noopener">@perlyer</a> · MIT License</span>
+      <div class="footer-links">
+        <a href="https://github.com/perlyer/voxi/releases/latest" rel="noopener" data-i18n="footer_releases">Releases</a>
+        <a href="https://github.com/perlyer/voxi/blob/main/SECURITY.md" rel="noopener" data-i18n="footer_security">Security</a>
+        <a href="https://github.com/perlyer/voxi/blob/main/README.ru.md" rel="noopener">README.ru</a>
+        <a href="https://github.com/perlyer/voxi" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var slides = {
+        hero: {
+          src: "./assets/hero.png",
+          altEn: "Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription",
+          altRu: "Приложение Voxi с двухдорожечной волной, фильтрами спикеров и локальной транскрибацией",
+          titleEn: "Transcript & Playback",
+          titleRu: "Транскрипт и плеер",
+          descEn: "Synchronized You / Other FLAC playback with speaker-colored waveforms, 1×–2× speed, clickable screenshot markers, inline speaker rename, and 1-click speaker filter chips.",
+          descRu: "Синхронное воспроизведение FLAC-дорожек You / Other, цветная волна спикеров, скорость 1×–2×, метки скриншотов на шкале и фильтры спикеров в один клик."
+        },
+        recording: {
+          src: "./assets/recording.png",
+          altEn: "Voxi dual-track live recording view with quick screenshot and annotation controls",
+          altRu: "Живая запись звонка в Voxi с двумя волнами и панелью быстрых скриншотов",
+          titleEn: "Live Call Capture",
+          titleRu: "Живая запись звонка",
+          descEn: "Crash-safe append-only FLAC spool with dual live waveforms, real-time transcript preview, and instant snap/annotate controls.",
+          descRu: "Отказоустойчивая запись FLAC в реальном времени с двумя волнами, живым транскриптом и мгновенными кнопками скриншота и аннотации."
+        },
+        visuals: {
+          src: "./assets/visuals.png",
+          altEn: "Voxi Screen tab showing annotated screenshots aligned to transcript timestamps and filmstrip",
+          altRu: "Вкладка Screen в Voxi со скриншотами, привязанными к таймкодам транскрипта",
+          titleEn: "Screen Tab & Annotations",
+          titleRu: "Вкладка Screen и аннотации",
+          descEn: "Key slides synced to spoken cues and OCR timestamps with collapsible filmstrip, zoom (100%–500%), arrows, callouts, and destructive pixelate redaction.",
+          descRu: "Ключевые слайды, привязанные к репликам и OCR, с лентой миниатюр, зумом (100%–500%), стрелками, заметками и необратимым размытием."
+        },
+        settings: {
+          src: "./assets/settings.png",
+          altEn: "Voxi Universal GGUF Speech Engine settings with 15 curated models and RAM auto-unload",
+          altRu: "Настройки встроенного движка Universal GGUF в Voxi с 15 моделями и автовыгрузкой из ОЗУ",
+          titleEn: "Universal GGUF Engine",
+          titleRu: "Встроенный движок GGUF",
+          descEn: "15 curated SHA-256 verified models (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo), custom .gguf support, and automatic idle RAM/VRAM unloading.",
+          descRu: "15 проверенных по SHA-256 моделей (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo), загрузка своих .gguf и автовыгрузка из RAM/VRAM."
+        },
+        graph: {
+          src: "./assets/graph.png",
+          altEn: "Interactive Knowledge Graph connecting calls, projects, people, and topics",
+          altRu: "Интерактивный граф знаний, связывающий звонки, проекты, людей и темы",
+          titleEn: "Knowledge Graph & Batch AI",
+          titleRu: "Граф знаний и пакетный ИИ",
+          descEn: "Optional HTML5 Canvas Knowledge Graph connecting calls, people, projects, and topics, alongside batch archive analysis and Obsidian Markdown export.",
+          descRu: "Опциональный граф знаний на HTML5 Canvas, связывающий звонки, людей и проекты, пакетный анализ архива и экспорт в Obsidian."
+        }
+      };
+
+      var i18n = {
+        en: {
+          nav_tour: "Tour", nav_features: "Features", nav_models: "Models", nav_download: "Download", nav_faq: "FAQ",
+          hero_badge: "macOS · Windows · Linux · 100% Offline · MIT",
+          hero_title: "Your calls stay on your machine.",
+          hero_lead: "Privacy-first local call & meeting recorder with a built-in 15-model GGUF speech engine (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), audio/video import, smart screenshot alignment, MCP server, and Obsidian export.",
+          cta_github: "View on GitHub", cta_releases: "All Releases",
+          stat_models: "Built-in GGUF models", stat_tracks: "Lossless FLAC tracks", stat_diff: "Visual frame diff", stat_bots: "Meeting bots or cloud",
+          tour_eyebrow: "Visual Tour", tour_title: "Every call, slide, and insight in one offline workspace", tour_sub: "Zero terminal setup on macOS, Windows, and Linux — just pick a speech model and hit record.",
+          tab_hero: "Transcript & Playback", tab_recording: "Live Call Capture", tab_visuals: "Screen & Annotations", tab_settings: "Universal GGUF Engine", tab_graph: "Knowledge Graph & AI",
+          feat_eyebrow: "Capabilities", feat_title: "Private by default, engineered for daily calls", feat_sub: "Audio, screenshots, OCR text, SQLite FTS5 indexes, and local AI summaries never leave your device.",
+          f1_t: "Built-in 15-Model GGUF Engine",
+          f1_d: 'Ships with <code>transcribe-cpp</code> (Apple Metal on Apple Silicon, CPU everywhere), SHA-256 verified models, custom <code>.gguf</code> loading, and automatic idle RAM/VRAM unloading.',
+          f2_t: "Bot-Free Capture & File Import",
+          f2_d: 'ScreenCaptureKit (macOS), WASAPI loopback (Windows), and PipeWire/PulseAudio (Linux) into crash-safe dual-track FLAC — plus drag-and-drop import for <code>.mp3</code>, <code>.m4a</code>, <code>.mp4</code>, <code>.wav</code>, and <code>.mov</code>.',
+          f3_t: "Smart Screenshots, OCR & Redaction",
+          f3_d: 'Lightweight <code>58 KB</code> luma diffs at 0.5–1 Hz, automatic post-call speech & OCR alignment (Apple Vision / Tesseract), password-manager exclusion, and destructive pixelate/solid redaction.',
+          f4_t: "AI Templates, Rules & MCP Server",
+          f4_d: 'Editable Markdown templates, keyword-based Project Rules with auto-export, a built-in AI configurator with diff preview, and a local stdio MCP server (<code>Voxi --mcp</code>) for Cursor & Claude Desktop.',
+          f5_t: "Ask Voxi & Obsidian Export",
+          f5_d: 'Instant <code>SQLite FTS5</code> search across spoken transcripts and on-screen OCR, Q&A with clickable <code>[MM:SS]</code> citations, optional Knowledge Graph, and Obsidian notes with embedded screenshots.',
+          f6_t: "Global Hotkeys & System Tray",
+          f6_d: 'Rebindable shortcuts (<code>⌘⇧0</code> record, <code>⌘⇧9</code> snap, <code>⌘⇧8</code> annotate HUD, <code>⌘⇧7</code> pause capture), autostart, CLI <code>--toggle-recording</code>, and automatic retention cleanup.',
+          mod_eyebrow: "Speech Models", mod_title: "Pick the right offline ASR model in one click", mod_sub: "Every downloadable model is checked against pinned SHA-256 hashes — or load any custom .gguf file.",
+          th_model: "Model", th_engine: "Engine", th_size: "Size", th_best: "Best For",
+          m1_best: "Fast multilingual accuracy (25 languages incl. RU & EN)",
+          m2_best: "Top-tier Russian & English speech recognition + punctuation",
+          m3_best: "Strong multilingual transcription across 30 languages",
+          m4_best: "High-accuracy NVIDIA multilingual ASR (25 languages)",
+          m5_best: "99 languages with Metal / CUDA acceleration",
+          m6_best: "Long-form accuracy across 14–16 languages",
+          m7_best: "Lightweight CJK/multilingual & fast English",
+          dl_eyebrow: "Download · v0.5.0", dl_title: "Install Voxi on macOS, Windows, or Linux", dl_sub: "Zero Homebrew or terminal setup required — the Universal GGUF speech engine ships right inside the app.",
+          dl_mac_note: "Built-in Metal GGUF engine + optional Apple Intelligence (macOS 26+)",
+          dl_win_note: "WASAPI loopback",
+          dl_lin_note: "Built-in GGUF engine + grim / scrot screenshot support",
+          gk_note: '<strong>macOS Gatekeeper (ad-hoc signed open-source build):</strong> After dragging <code>Voxi.app</code> into <code>/Applications</code>, run once if macOS prompts to open it:',
+          copy_btn: "Copy", copied_btn: "Copied",
+          checksum_pre: "SHA-256 verification files (.sha256) are attached to every installer on",
+          faq_eyebrow: "FAQ", faq_title: "Frequently asked questions",
+          q1: "Does Voxi join Zoom, Google Meet, or Teams calls as a bot?",
+          a1: "No. Voxi captures local audio at the OS level (ScreenCaptureKit, WASAPI loopback, PipeWire), so it works silently with any meeting app, Discord, Telegram, or browser tab.",
+          q2: "How does smart screen capture avoid high RAM or disk usage?",
+          a2: "Voxi never records heavy video streams. It compares tiny 58 KB luma diffs at 0.5–1 Hz, skips unchanged or revisiting frames, and matches key frames to transcript turns after post-call transcription.",
+          q3: "How are passwords and private windows protected?",
+          a3: "Screen capture is opt-in (Off by default), skips password managers (1Password, Bitwarden, KeePassXC) and private browser windows, pauses via ⌘⇧7, and supports destructive solid/pixelate redaction before export.",
+          q4: "Can I use Voxi completely offline without API keys?",
+          a4: "Yes. Speech recognition (Universal GGUF / whisper.cpp / GigaAM), OCR (Apple Vision / Tesseract), search (SQLite FTS5), and AI summaries (Apple Intelligence, built-in llama-server, Ollama, or LM Studio) all run locally.",
+          q5: "Do I need Homebrew or a terminal to start transcribing?",
+          a5: "No. Voxi ships with a built-in Universal GGUF speech engine on macOS, Windows, and Linux — just pick one of 15 curated models inside Onboarding or Settings.",
+          footer_built: "Built by", footer_releases: "Releases", footer_security: "Security",
+          dl_default: "Download v0.5.0", dl_mac: "Download for macOS (v0.5.0)", dl_win: "Download for Windows (v0.5.0)", dl_linux: "Download AppImage for Linux (v0.5.0)"
+        },
+        ru: {
+          nav_tour: "Обзор", nav_features: "Возможности", nav_models: "Модели", nav_download: "Скачать", nav_faq: "FAQ",
+          hero_badge: "macOS · Windows · Linux · 100% оффлайн · MIT",
+          hero_title: "Ваши созвоны остаются на вашем компьютере.",
+          hero_lead: "Приватный локальный рекордер звонков и встреч со встроенным движком GGUF (15 моделей: Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper), импортом аудио/видео, умными скриншотами, MCP-сервером и экспортом в Obsidian.",
+          cta_github: "Открыть на GitHub", cta_releases: "Все релизы",
+          stat_models: "Встроенных GGUF-моделей", stat_tracks: "FLAC-дорожки без потерь", stat_diff: "Визуальный diff кадра", stat_bots: "Ботов и облака",
+          tour_eyebrow: "Обзор интерфейса", tour_title: "Все звонки, слайды и заметки в одном оффлайн-приложении", tour_sub: "Без терминала и Homebrew на macOS, Windows и Linux — выберите модель и нажмите запись.",
+          tab_hero: "Транскрипт и плеер", tab_recording: "Живая запись", tab_visuals: "Скриншоты и аннотации", tab_settings: "Движок GGUF", tab_graph: "Граф знаний и ИИ",
+          feat_eyebrow: "Возможности", feat_title: "Приватность по умолчанию, скорость для ежедневных звонков", feat_sub: "Аудио, скриншоты, OCR, индекс SQLite FTS5 и локальные ИИ-саммари не покидают ваше устройство.",
+          f1_t: "Встроенный движок GGUF (15 моделей)",
+          f1_d: 'В комплекте <code>transcribe-cpp</code> (Apple Metal на Apple Silicon, CPU везде), проверка моделей по SHA-256, загрузка своих <code>.gguf</code> и автовыгрузка из RAM/VRAM при простое.',
+          f2_t: "Запись без ботов и импорт файлов",
+          f2_d: 'ScreenCaptureKit (macOS), WASAPI loopback (Windows) и PipeWire/PulseAudio (Linux) в надёжный двухдорожечный FLAC — плюс импорт <code>.mp3</code>, <code>.m4a</code>, <code>.mp4</code>, <code>.wav</code> и <code>.mov</code>.',
+          f3_t: "Умные скриншоты, OCR и размытие",
+          f3_d: 'Лёгкий diff яркости <code>58 KB</code> (0.5–1 Гц), привязка к речи и OCR (Apple Vision / Tesseract) после созвона, исключение менеджеров паролей и необратимое размытие.',
+          f4_t: "Шаблоны ИИ, правила и MCP-сервер",
+          f4_d: 'Редактируемые Markdown-шаблоны, правила проектов с автоэкспортом, ИИ-конфигуратор с предпросмотром diff и локальный MCP-сервер (<code>Voxi --mcp</code>) для Cursor и Claude Desktop.',
+          f5_t: "Ask Voxi и экспорт в Obsidian",
+          f5_d: 'Мгновенный поиск <code>SQLite FTS5</code> по речи и OCR на экране, ответы с кликабельными ссылками <code>[MM:SS]</code>, граф знаний и заметки Obsidian со встроенными скриншотами.',
+          f6_t: "Горячие клавиши и системный трей",
+          f6_d: 'Переназначаемые клавиши (<code>⌘⇧0</code> запись, <code>⌘⇧9</code> снимок, <code>⌘⇧8</code> аннотации, <code>⌘⇧7</code> пауза захвата), автозапуск, CLI <code>--toggle-recording</code> и автоочистка старых записей.',
+          mod_eyebrow: "Модели речи", mod_title: "Выберите оффлайн-модель ASR в один клик", mod_sub: "Каждая модель проверяется по SHA-256 — или загрузите любой свой файл .gguf.",
+          th_model: "Модель", th_engine: "Движок", th_size: "Размер", th_best: "Для чего лучше",
+          m1_best: "Быстрая мультиязычная точность (25 языков, включая RU и EN)",
+          m2_best: "Лучшее распознавание русской и английской речи + пунктуация",
+          m3_best: "Сильная мультиязычная транскрибация на 30 языках",
+          m4_best: "Высокоточный мультиязычный ASR NVIDIA (25 языков)",
+          m5_best: "99 языков с ускорением Metal / CUDA",
+          m6_best: "Точность на длинных записях (14–16 языков)",
+          m7_best: "Лёгкие CJK/мультиязычная и быстрая английская модели",
+          dl_eyebrow: "Загрузка · v0.5.0", dl_title: "Установите Voxi на macOS, Windows или Linux", dl_sub: "Homebrew и терминал не нужны — движок Universal GGUF уже встроен в приложение.",
+          dl_mac_note: "Встроенный движок Metal GGUF + опционально Apple Intelligence (macOS 26+)",
+          dl_win_note: "WASAPI loopback",
+          dl_lin_note: "Встроенный движок GGUF + поддержка grim / scrot",
+          gk_note: '<strong>macOS Gatekeeper (ad-hoc подпись open-source сборки):</strong> после переноса <code>Voxi.app</code> в <code>/Applications</code> выполните один раз, если macOS не даёт открыть приложение:',
+          copy_btn: "Копировать", copied_btn: "Скопировано",
+          checksum_pre: "Файлы проверки целостности (.sha256) приложены к каждому установщику на",
+          faq_eyebrow: "Вопросы и ответы", faq_title: "Частые вопросы",
+          q1: "Подключается ли Voxi к Zoom, Meet или Teams как бот?",
+          a1: "Нет. Voxi записывает звук локально на уровне ОС (ScreenCaptureKit, WASAPI loopback, PipeWire) и работает незаметно в любом приложении, Discord, Telegram или браузере.",
+          q2: "Почему умные скриншоты не тратят много RAM и диска?",
+          a2: "Voxi не пишет тяжёлое видео. Он сравнивает кадры 58 КБ с частотой 0.5–1 Гц, пропускает дубли и после расшифровки привязывает ключевые кадры к репликам.",
+          q3: "Как защищены пароли и приватные окна?",
+          a3: "Захват экрана включается вручную (выключен по умолчанию), автоматически пропускает менеджеры паролей (1Password, Bitwarden, KeePassXC) и окна инкогнито, ставится на паузу по ⌘⇧7 и поддерживает необратимое размытие.",
+          q4: "Работает ли Voxi полностью оффлайн без API-ключей?",
+          a4: "Да. Распознавание речи (Universal GGUF / whisper.cpp / GigaAM), OCR (Apple Vision / Tesseract), поиск (SQLite FTS5) и ИИ-саммари (Apple Intelligence, встроенный llama-server, Ollama или LM Studio) работают локально.",
+          q5: "Нужен ли Homebrew или терминал для старта?",
+          a5: "Нет. Движок Universal GGUF встроен прямо в Voxi на macOS, Windows и Linux — просто выберите одну из 15 моделей в мастере настройки или в Настройках.",
+          footer_built: "Сделал", footer_releases: "Релизы", footer_security: "Безопасность",
+          dl_default: "Скачать v0.5.0", dl_mac: "Скачать для macOS (v0.5.0)", dl_win: "Скачать для Windows (v0.5.0)", dl_linux: "Скачать AppImage для Linux (v0.5.0)"
+        }
+      };
+
+      var currentLang = "en";
+      var currentSlide = "hero";
+
+      function detectOs() {
+        var ua = (navigator.userAgent || "").toLowerCase();
+        var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "").toLowerCase();
+        if (ua.indexOf("mac") !== -1 || plat.indexOf("mac") !== -1) {
+          return { key: "dl_mac", href: "https://github.com/perlyer/voxi/releases/download/v0.5.0/Voxi_0.5.0_aarch64.dmg" };
+        }
+        if (ua.indexOf("win") !== -1 || plat.indexOf("win") !== -1) {
+          return { key: "dl_win", href: "https://github.com/perlyer/voxi/releases/download/v0.5.0/Voxi_0.5.0_x64-setup.exe" };
+        }
+        if (ua.indexOf("linux") !== -1 || plat.indexOf("linux") !== -1) {
+          return { key: "dl_linux", href: "https://github.com/perlyer/voxi/releases/download/v0.5.0/Voxi_0.5.0_amd64.AppImage" };
+        }
+        return { key: "dl_default", href: "#download" };
+      }
+
+      var osDl = detectOs();
+
+      function applySlide(id) {
+        var s = slides[id];
+        if (!s) return;
+        currentSlide = id;
+        var img = document.getElementById("tour-img");
+        img.src = s.src;
+        img.alt = currentLang === "ru" ? s.altRu : s.altEn;
+        document.getElementById("tour-cap-title").textContent = currentLang === "ru" ? s.titleRu : s.titleEn;
+        document.getElementById("tour-cap-desc").textContent = currentLang === "ru" ? s.descRu : s.descEn;
+        document.getElementById("tour-panel").setAttribute("aria-labelledby", "tab-" + id);
+        document.querySelectorAll(".tour-tab").forEach(function (btn) {
+          btn.setAttribute("aria-selected", btn.getAttribute("data-slide") === id ? "true" : "false");
+        });
+      }
+
+      function applyLang(lang) {
+        if (!i18n[lang]) lang = "en";
+        currentLang = lang;
+        document.documentElement.lang = lang;
+        var dict = i18n[lang];
+        document.querySelectorAll("[data-i18n]").forEach(function (el) {
+          var k = el.getAttribute("data-i18n");
+          if (dict[k]) el.textContent = dict[k];
+        });
+        document.querySelectorAll("[data-i18n-html]").forEach(function (el) {
+          var k = el.getAttribute("data-i18n-html");
+          if (dict[k]) el.innerHTML = dict[k];
+        });
+        var sb = document.getElementById("smart-dl-btn");
+        if (sb) { sb.href = osDl.href; sb.textContent = dict[osDl.key] || dict.dl_default; }
+        document.querySelectorAll(".lang-btn").forEach(function (btn) {
+          btn.setAttribute("aria-pressed", btn.getAttribute("data-lang") === lang ? "true" : "false");
+        });
+        applySlide(currentSlide);
+        try { localStorage.setItem("voxi-site-lang", lang); } catch (e) {}
+      }
+
+      document.querySelectorAll(".tour-tab").forEach(function (btn) {
+        btn.addEventListener("click", function () { applySlide(btn.getAttribute("data-slide")); });
+      });
+      document.querySelectorAll(".lang-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () { applyLang(btn.getAttribute("data-lang")); });
+      });
+      document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var el = document.getElementById(btn.getAttribute("data-copy-target"));
+          if (!el || !navigator.clipboard) return;
+          navigator.clipboard.writeText(el.textContent || "").then(function () {
+            btn.classList.add("copied");
+            btn.textContent = i18n[currentLang].copied_btn;
+            setTimeout(function () {
+              btn.classList.remove("copied");
+              btn.textContent = i18n[currentLang].copy_btn;
+            }, 1600);
+          }).catch(function () {});
+        });
+      });
+
+      var init = "en";
+      try {
+        var qp = new URLSearchParams(window.location.search).get("lang");
+        var saved = localStorage.getItem("voxi-site-lang");
+        if (qp === "ru" || qp === "en") init = qp;
+        else if (saved === "ru" || saved === "en") init = saved;
+      } catch (e) {}
+      applyLang(init);
+    })();
+  </script>
 </body>
 </html>

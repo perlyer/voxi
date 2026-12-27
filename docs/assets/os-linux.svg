@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none">
+  <ellipse cx="24" cy="27" rx="13.5" ry="15" fill="#2E2B28"/>
+  <ellipse cx="24" cy="14" rx="8.5" ry="9" fill="#2E2B28"/>
+  <ellipse cx="24" cy="30" rx="8.5" ry="10.2" fill="#F5F2ED"/>
+  <ellipse cx="20.6" cy="12.5" rx="2.3" ry="2.8" fill="#FFFFFF"/>
+  <ellipse cx="27.4" cy="12.5" rx="2.3" ry="2.8" fill="#FFFFFF"/>
+  <circle cx="21.1" cy="12.8" r="1.15" fill="#181614"/>
+  <circle cx="26.9" cy="12.8" r="1.15" fill="#181614"/>
+  <path fill="#E9B44C" d="M24 14.5c-2.6 0-4.2 1.3-4.2 2.4 0 1.3 2 2.8 4.2 2.8s4.2-1.5 4.2-2.8c0-1.1-1.6-2.4-4.2-2.4z"/>
+  <ellipse cx="16.5" cy="40.5" rx="6" ry="3.2" fill="#E9B44C" transform="rotate(-10 16.5 40.5)"/>
+  <ellipse cx="31.5" cy="40.5" rx="6" ry="3.2" fill="#E9B44C" transform="rotate(10 31.5 40.5)"/>
+  <path fill="#2E2B28" d="M12.5 22c-3 3.2-4.8 7.5-4.3 10 .5 2.2 2.4 2.4 3.7.7 1.2-1.6 2-5.4 2.5-8.4z"/>
+  <path fill="#2E2B28" d="M35.5 22c3 3.2 4.8 7.5 4.3 10-.5 2.2-2.4 2.4-3.7.7-1.2-1.6-2-5.4-2.5-8.4z"/>
+</svg>
