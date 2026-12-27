@@ -31,7 +31,7 @@
 
 **Voxi** без ботов и виртуальных аудиокабелей записывает созвоны в Zoom, Google Meet, Microsoft Teams, Discord и Telegram в две FLAC-дорожки (`You` / `Other`), импортирует и расшифровывает готовые аудио/видеофайлы, фиксирует важные моменты на экране без тяжёлой видеозаписи и расшифровывает речь **100% локально** через встроенный **универсальный GGUF-движок** (`transcribe-cpp` с Apple Metal — 15 моделей: Parakeet v3, GigaAM v4, Qwen3-ASR, Canary, Cohere, Whisper Turbo), а также legacy `whisper.cpp` и `sherpa-onnx`. Аудио, привязанные к репликам скриншоты, OCR-текст, поиск FTS5, саммари через локальную LLM или Apple Intelligence, заметки в **Obsidian** и опциональный граф знаний остаются только на вашем компьютере.
 
-## Что внутри (v0.5.1)
+## Что внутри (v0.5.2)
 
 - **Встроенный универсальный GGUF-движок (без внешних программ).** Поставляется со встроенным `transcribe-cpp` (Apple Metal на Apple Silicon, CPU везде) и 15 проверенными по SHA-256 моделями (`Parakeet TDT v3 / Ultra`, `GigaAM v4 / v3`, `Qwen3-ASR 0.6B / 1.7B`, `Canary 1B v2`, `Whisper Small / Medium / Large v3 Turbo`, `Cohere Transcribe 2 / Nano`, `SenseVoice Small`, `Moonshine Base`), поддержкой собственного `.gguf`-файла и автовыгрузкой модели из RAM/VRAM при простое. Legacy `whisper.cpp` и `sherpa-onnx` также доступны.
 - **Импорт аудио и видео.** Расшифровывайте готовые записи (`.mp3`, `.m4a`, `.mp4`, `.wav`, `.flac`, `.ogg`, `.aiff`, `.aac`, `.mov`, `.webm`, `.opus`) по кнопке «Импорт аудио» или перетаскиванием файлов в окно.
