@@ -150,7 +150,7 @@ mod platform {
 
         let sys_thread = {
             let sink = Arc::clone(&sink);
-            let running = Arc::clone(&running);
+            let running_sys = Arc::clone(&running);
             match thread::Builder::new()
                 .name("voxi-pulse-monitor".to_owned())
                 .spawn(move || {
@@ -160,7 +160,7 @@ mod platform {
                         TrackRole::System,
                         2,
                         sink.clone(),
-                        running,
+                        running_sys,
                         sys_level,
                         start,
                     ) {

@@ -92,7 +92,7 @@ mod platform {
     use voxi_capture_api::{monotonic_ns, CaptureError, CaptureEvent, CaptureSink, PcmFrame};
     use voxi_domain::TrackRole;
     use wasapi::{
-        get_default_device, get_default_device_for_role, initialize_mta, DeviceEnumerator,
+        get_default_device, get_default_device_for_role, initialize_mta, DeviceCollection,
         Direction, Role, SampleType, ShareMode, WasapiError, WaveFormat,
     };
 
@@ -134,7 +134,7 @@ mod platform {
 
         let sys_thread = {
             let sink = Arc::clone(&sink);
-            let running = Arc::clone(&running);
+            let running_sys = Arc::clone(&running);
             match thread::Builder::new()
                 .name("voxi-wasapi-loopback".to_owned())
                 .spawn(move || {
@@ -144,7 +144,7 @@ mod platform {
                         true,
                         None,
                         sink.clone(),
-                        running,
+                        running_sys,
                         sys_level,
                         start,
                     ) {
@@ -169,9 +169,16 @@ mod platform {
             get_default_device(&Direction::Render)
         } else {
             if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(enumerator) = DeviceEnumerator::new() {
-                    if let Ok(dev) = enumerator.get_device(id) {
-                        return Ok(dev);
+                if let Ok(collection) = DeviceCollection::new(&Direction::Capture) {
+                    for dev in &collection {
+                        let Ok(dev) = dev else {
+                            continue;
+                        };
+                        if dev.get_id().ok().as_deref() == Some(id)
+                            || dev.get_friendlyname().ok().as_deref() == Some(id)
+                        {
+                            return Ok(dev);
+                        }
                     }
                 }
             }
