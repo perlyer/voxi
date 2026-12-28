@@ -756,6 +756,8 @@ mod tests {
     #[test]
     fn mcp_masks_api_keys_and_applies_project_rule() {
         let tmp = TempDir::new().unwrap();
+        let export_folder = tmp.path().join("acme").join("meetings");
+        let export_folder_str = export_folder.display().to_string();
         let mut initial = AppSettings::default();
         initial.ai.api_key = "sk-super-secret".to_owned();
         fs::write(
@@ -793,7 +795,7 @@ mod tests {
                                 "name": "Acme",
                                 "match_keywords": ["acme", "релиз", "спринт"],
                                 "template_ids": ["summary", "tasks", "roadmap"],
-                                "export_folder": "/tmp/acme/meetings",
+                                "export_folder": export_folder_str,
                                 "auto_export": true
                             },
                             {
@@ -815,7 +817,7 @@ mod tests {
         assert_eq!(saved.ai.project_rules[0].name, "Acme");
         assert_eq!(
             saved.ai.project_rules[0].export_folder.as_deref(),
-            Some("/tmp/acme/meetings")
+            Some(export_folder_str.as_str())
         );
     }
 
