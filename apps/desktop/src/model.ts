@@ -443,39 +443,6 @@ export interface AnalysisEntity {
   name: string;
 }
 
-export type EntityKind = "project" | "person" | "company" | "topic";
-
-export interface GraphEntityNode {
-  id: number;
-  kind: EntityKind | string;
-  name: string;
-  conversation_count: number;
-}
-
-export interface GraphConversationNode {
-  conversation_id: string;
-  title: string;
-  created_at_ms: number;
-  duration_ms: number;
-  summary: string | null;
-  has_analysis: boolean;
-  entity_ids: number[];
-}
-
-export interface GraphConversationLink {
-  source_id: string;
-  target_id: string;
-  relation: string;
-  reason: string;
-  weight: number;
-}
-
-export interface KnowledgeGraphView {
-  entities: GraphEntityNode[];
-  conversations: GraphConversationNode[];
-  links: GraphConversationLink[];
-}
-
 export interface AnalysisV1 {
   schema_version: 1;
   conversation_id: string;
@@ -865,7 +832,6 @@ export interface AppSettings {
   start_hidden?: boolean;
   audio_feedback_enabled?: boolean;
   retention_days?: number | null;
-  show_graph?: boolean;
   show_whats_new_on_update?: boolean;
   last_seen_version?: string | null;
   post_transcription_hook_enabled?: boolean;
@@ -913,16 +879,7 @@ export interface AudioTracksAvailability {
   system: boolean;
 }
 
-export interface RelatedRecordingSummary {
-  conversation_id: string;
-  title: string;
-  created_at_ms: number;
-  duration_ms: number;
-  relation: string;
-  reason: string;
-}
-
-export type SidebarView = "library" | "ask" | "graph";
+export type SidebarView = "library" | "ask";
 
 export interface AskHistoryTurn {
   role: "user" | "assistant";
@@ -964,7 +921,6 @@ export interface DesktopViewState {
   screenshots?: ScreenshotEntry[];
   audio_base_url: string | null;
   audio_tracks: AudioTracksAvailability;
-  related_recordings: RelatedRecordingSummary[];
   analyzing_conversation_id: string | null;
   analysis_stage?: string | null;
   batch_progress?: BatchProgressView | null;
@@ -1131,7 +1087,6 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
       start_hidden: candidate.settings.start_hidden ?? false,
       audio_feedback_enabled: candidate.settings.audio_feedback_enabled ?? true,
       retention_days: candidate.settings.retention_days ?? null,
-      show_graph: candidate.settings.show_graph ?? true,
       show_whats_new_on_update: candidate.settings.show_whats_new_on_update ?? true,
       last_seen_version: candidate.settings.last_seen_version ?? null,
       post_transcription_hook_enabled: candidate.settings.post_transcription_hook_enabled ?? false,
@@ -1176,7 +1131,6 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
     screenshots: Array.isArray(candidate.screenshots) ? candidate.screenshots : [],
     audio_base_url: candidate.audio_base_url ?? null,
     audio_tracks: candidate.audio_tracks ?? { microphone: false, system: false },
-    related_recordings: candidate.related_recordings ?? [],
     analyzing_conversation_id: candidate.analyzing_conversation_id ?? null,
     batch_progress: candidate.batch_progress ?? null,
     llama: candidate.llama,

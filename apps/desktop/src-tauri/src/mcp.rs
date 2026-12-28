@@ -800,7 +800,7 @@ mod tests {
                             },
                             {
                                 "action": "set_general",
-                                "show_graph": false
+                                "audio_feedback_enabled": false
                             }
                         ]
                     }
@@ -812,7 +812,7 @@ mod tests {
 
         let saved = state::load_settings(&tmp.path().join(SETTINGS_FILE));
         assert_eq!(saved.ai.api_key, "sk-super-secret");
-        assert!(!saved.show_graph);
+        assert!(!saved.audio_feedback_enabled);
         assert_eq!(saved.ai.project_rules.len(), 1);
         assert_eq!(saved.ai.project_rules[0].name, "Acme");
         assert_eq!(

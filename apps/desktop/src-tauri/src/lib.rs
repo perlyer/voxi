@@ -606,6 +606,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let emitter = Arc::new(TauriEmitter(app.handle().clone()));
             let backend = AppBackend::open(data_root, emitter).map_err(std::io::Error::other)?;
             AppBackend::start_idle_reaper(&backend);
+            AppBackend::start_settings_watcher(&backend);
             let initial_view = backend.snapshot();
             let shortcut_enabled = initial_view.settings.global_shortcut_enabled;
             let shortcuts_cfg = initial_view.settings.shortcuts.clone();
@@ -760,6 +761,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                         save_window_bounds(window.app_handle(), false);
                     }
+                    WindowEvent::Focused(true) => {
+                        if let Some(backend) = window.app_handle().try_state::<Arc<AppBackend>>() {
+                            let backend = Arc::clone(backend.inner());
+                            tauri::async_runtime::spawn_blocking(move || {
+                                backend.sync_external_settings_and_emit();
+                            });
+                        }
+                    }
                     WindowEvent::CloseRequested { api, .. } => {
                         save_window_bounds(window.app_handle(), true);
                         api.prevent_close();
@@ -777,6 +786,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::analyze_recording,
             commands::run_ai_templates,
             commands::delete_ai_note,
+            commands::update_ai_note,
             commands::export_ai_notes,
             commands::propose_ai_config,
             commands::get_ai_config_prompt,
@@ -816,7 +826,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::check_preflight,
             commands::copy_diagnostics,
             commands::open_permission_settings,
-            commands::get_knowledge_graph,
             commands::ask_voxi,
             commands::export_obsidian,
             commands::check_updates,

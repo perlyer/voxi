@@ -1075,6 +1075,52 @@ export function SettingsModal({
   const hasChanges = currentSnapshot !== initialSnapshotRef.current;
   hasChangesRef.current = hasChanges;
 
+  const lastExternalSettingsJsonRef = useRef<string>(
+    JSON.stringify(view.settings),
+  );
+  useEffect(() => {
+    const incomingJson = JSON.stringify(view.settings);
+    if (incomingJson === lastExternalSettingsJsonRef.current) {
+      return;
+    }
+    lastExternalSettingsJsonRef.current = incomingJson;
+    if (hasChangesRef.current) {
+      return;
+    }
+    const nextScreen = {
+      ...defaultScreenCaptureSettings(view.engine.platform),
+      ...(view.settings.screen_capture ?? {}),
+    };
+    const nextRuleKeywords: Record<string, string> = {};
+    for (const rule of view.settings.ai.project_rules ?? []) {
+      nextRuleKeywords[rule.id] = rule.match_keywords.join(", ");
+    }
+    rebaseBaselinePendingRef.current = true;
+    setDraft({
+      ...view.settings,
+      asr_engine: view.settings.asr_engine ?? "universal",
+      screen_capture: nextScreen,
+    });
+    setVocabText(view.settings.custom_vocabulary.join(", "));
+    setExcludedApps(nextScreen.excluded_apps ?? [...DEFAULT_EXCLUDED_APPS]);
+    setDiskBudgetText(String(nextScreen.disk_budget_mb ?? 500));
+    setRetentionDaysText(String(nextScreen.filmstrip_retention_days ?? 14));
+    setRuleKeywordsText(nextRuleKeywords);
+    const nextTemplates =
+      view.settings.ai.templates && view.settings.ai.templates.length > 0
+        ? view.settings.ai.templates
+        : defaultAiTemplatesForLang(view.settings.ui_language);
+    setSelectedTemplateId((prev) =>
+      nextTemplates.some((t) => t.id === prev) ? prev : nextTemplates[0].id,
+    );
+    const nextRules = view.settings.ai.project_rules ?? [];
+    setSelectedRuleId((prev) =>
+      prev && nextRules.some((r) => r.id === prev)
+        ? prev
+        : (nextRules[0]?.id ?? null),
+    );
+  }, [view.settings, view.engine.platform]);
+
   const requestClose = () => {
     if (hasChangesRef.current) {
       setConfirmDiscardOpen(true);
@@ -3632,21 +3678,6 @@ export function SettingsModal({
                     </div>
                   </div>
                   <div className="settings-toggle-list">
-                    <label className="settings-toggle">
-                      <span>
-                        <strong>{s.showGraphLabel}</strong>
-                        <small>{s.showGraphHint}</small>
-                      </span>
-                      <input
-                        type="checkbox"
-                        className="settings-switch"
-                        checked={draft.show_graph ?? true}
-                        onChange={(e) =>
-                          setDraft({ ...draft, show_graph: e.target.checked })
-                        }
-                      />
-                    </label>
-
                     <label className="settings-toggle">
                       <span>
                         <strong>{s.audioFeedbackLabel}</strong>

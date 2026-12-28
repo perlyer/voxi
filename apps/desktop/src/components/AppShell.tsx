@@ -17,7 +17,6 @@ export interface AppShellProps {
   selectionLocked: boolean;
   hideSidebar?: boolean;
   searchInputRef?: RefObject<HTMLInputElement>;
-  onChangeView: (view: SidebarView) => void;
   onToggleAsk: () => void;
   onSelectRecording: (conversationId: string) => void;
   onRenameRecording: (conversationId: string, title: string | null) => void;
@@ -41,7 +40,6 @@ export function AppShell({
   selectionLocked,
   hideSidebar = false,
   searchInputRef,
-  onChangeView,
   onToggleAsk,
   onSelectRecording,
   onRenameRecording,
@@ -77,7 +75,6 @@ export function AppShell({
           newRecordingPending={newRecordingPending}
           selectionLocked={selectionLocked}
           searchInputRef={searchInputRef}
-          onChangeView={onChangeView}
           onToggleAsk={onToggleAsk}
           onSelectRecording={onSelectRecording}
           onRenameRecording={onRenameRecording}
@@ -92,10 +89,8 @@ export function AppShell({
           availableUpdate={availableUpdate}
         />
       )}
-      <div className={`app-main${activeView === "graph" ? " app-main--graph" : ""}`}>
-        {activeView !== "graph" && (
-          <CursorDotField dimmed={view.stage === "result_ready"} />
-        )}
+      <div className="app-main">
+        <CursorDotField dimmed={view.stage === "result_ready"} />
         {children}
       </div>
     </main>

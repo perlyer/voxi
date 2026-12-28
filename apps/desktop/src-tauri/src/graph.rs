@@ -7,8 +7,8 @@ use std::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use voxi_domain::{
-    AnalysisActionItem, AnalysisV1, ScreenshotEntry, ScreenshotStatus, ScreenshotsV1,
-    TranscriptTurn,
+    AnalysisActionItem, AnalysisNotesV1, AnalysisV1, ScreenshotEntry, ScreenshotStatus,
+    ScreenshotsV1, TranscriptTurn,
 };
 use voxi_screen_capture::render::flatten_annotated_jpeg;
 use voxi_whisper::format_timestamp_mm_ss;
@@ -18,34 +18,6 @@ use crate::ai::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct GraphEntityNode {
-    pub id: i64,
-    pub kind: String,
-    pub name: String,
-    pub conversation_count: usize,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct GraphConversationNode {
-    pub conversation_id: String,
-    pub title: String,
-    pub created_at_ms: i64,
-    pub duration_ms: u64,
-    pub summary: Option<String>,
-    pub has_analysis: bool,
-    pub entity_ids: Vec<i64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct GraphConversationLink {
-    pub source_id: String,
-    pub target_id: String,
-    pub relation: String,
-    pub reason: String,
-    pub weight: i64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RelatedRecordingSummary {
     pub conversation_id: String,
     pub title: String,
@@ -53,13 +25,6 @@ pub struct RelatedRecordingSummary {
     pub duration_ms: u64,
     pub relation: String,
     pub reason: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-pub struct KnowledgeGraphView {
-    pub entities: Vec<GraphEntityNode>,
-    pub conversations: Vec<GraphConversationNode>,
-    pub links: Vec<GraphConversationLink>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -774,6 +739,7 @@ fn sample_evenly_strided_text(title: Option<&str>, turns: &[TranscriptTurn]) -> 
     parts.join(" ")
 }
 
+#[cfg(test)]
 pub fn list_related_conversations(
     conn: &Connection,
     conversation_id: &str,
@@ -923,219 +889,6 @@ pub fn build_memory_context(
         known_entities,
         related_calls,
         visual_context: Vec::new(),
-    }
-}
-
-pub fn build_knowledge_graph(
-    conn: &Connection,
-    query: Option<&str>,
-    entity_kind: Option<&str>,
-) -> KnowledgeGraphView {
-    build_knowledge_graph_for_lang(conn, query, entity_kind, "ru")
-}
-
-pub fn build_knowledge_graph_for_lang(
-    conn: &Connection,
-    query: Option<&str>,
-    entity_kind: Option<&str>,
-    ui_language: &str,
-) -> KnowledgeGraphView {
-    let untitled = default_untitled(ui_language);
-    let trimmed_query = query.unwrap_or("").trim();
-    let lower_query = trimmed_query.to_lowercase();
-    let normalized_kind = entity_kind
-        .map(|k| k.trim().to_ascii_lowercase())
-        .filter(|k| matches!(k.as_str(), "project" | "person" | "company" | "topic"));
-
-    let fts_matches: HashSet<String> = if !trimmed_query.is_empty() {
-        let tokens = extract_search_tokens(trimmed_query, 8);
-        if let Some(fts_query) = build_fts_or_query(&tokens) {
-            conn.prepare(
-                "SELECT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?1",
-            )
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map(params![fts_query], |row| row.get::<_, String>(0))
-                    .ok()
-                    .map(|rows| rows.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default()
-        } else {
-            HashSet::new()
-        }
-    } else {
-        HashSet::new()
-    };
-
-    // Load conversation_entities map first.
-    let mut entity_ids_by_conv: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut convs_by_entity: HashMap<i64, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT conversation_id, entity_id FROM conversation_entities ORDER BY entity_id ASC",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        }) {
-            for (conv_id, ent_id) in rows.flatten() {
-                entity_ids_by_conv.entry(conv_id).or_default().push(ent_id);
-                *convs_by_entity.entry(ent_id).or_default() += 1;
-            }
-        }
-    }
-
-    // Load entities.
-    let all_entities: Vec<GraphEntityNode> = conn
-        .prepare("SELECT id, kind, display_name FROM entities ORDER BY display_name ASC")
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map([], |row| {
-                let id: i64 = row.get(0)?;
-                Ok(GraphEntityNode {
-                    id,
-                    kind: row.get(1)?,
-                    name: row.get(2)?,
-                    conversation_count: *convs_by_entity.get(&id).unwrap_or(&0),
-                })
-            })
-            .ok()
-            .map(|rows| rows.filter_map(Result::ok).collect())
-        })
-        .unwrap_or_default();
-
-    let kind_filtered_entity_ids: HashSet<i64> = all_entities
-        .iter()
-        .filter(|e| normalized_kind.as_deref().map_or(true, |k| e.kind == k))
-        .map(|e| e.id)
-        .collect();
-
-    let entity_name_by_id: HashMap<i64, String> = all_entities
-        .iter()
-        .map(|e| (e.id, e.name.to_lowercase()))
-        .collect();
-
-    // Load matching recordings newest first (apply filters BEFORE LIMIT 200 so older matches stay visible).
-    let all_conversations: Vec<GraphConversationNode> = conn
-        .prepare(
-            "SELECT r.id, COALESCE(r.title, ?1), r.created_at_ms, r.duration_ms, a.summary
-             FROM recordings r
-             LEFT JOIN analyses a ON a.conversation_id = r.id
-             ORDER BY r.created_at_ms DESC",
-        )
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map(params![untitled], |row| {
-                let id: String = row.get(0)?;
-                let summary: Option<String> = row.get(4)?;
-                let has_analysis = summary.is_some();
-                let entity_ids = entity_ids_by_conv.get(&id).cloned().unwrap_or_default();
-                Ok(GraphConversationNode {
-                    conversation_id: id,
-                    title: row.get(1)?,
-                    created_at_ms: row.get(2)?,
-                    duration_ms: row.get::<_, i64>(3)?.max(0) as u64,
-                    summary,
-                    has_analysis,
-                    entity_ids,
-                })
-            })
-            .ok()
-            .map(|rows| rows.filter_map(Result::ok).collect())
-        })
-        .unwrap_or_default();
-
-    let conversations: Vec<GraphConversationNode> = all_conversations
-        .into_iter()
-        .filter(|conv| {
-            if normalized_kind.is_some()
-                && !conv
-                    .entity_ids
-                    .iter()
-                    .any(|id| kind_filtered_entity_ids.contains(id))
-            {
-                return false;
-            }
-            if !lower_query.is_empty() {
-                let in_fts = fts_matches.contains(&conv.conversation_id);
-                let in_title = conv.title.to_lowercase().contains(&lower_query);
-                let in_summary = conv
-                    .summary
-                    .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&lower_query));
-                let in_entities = conv.entity_ids.iter().any(|id| {
-                    entity_name_by_id
-                        .get(id)
-                        .is_some_and(|name| name.contains(&lower_query))
-                });
-                if !(in_fts || in_title || in_summary || in_entities) {
-                    return false;
-                }
-            }
-            true
-        })
-        .take(200)
-        .map(|mut conv| {
-            if normalized_kind.is_some() {
-                conv.entity_ids
-                    .retain(|id| kind_filtered_entity_ids.contains(id));
-            }
-            conv
-        })
-        .collect();
-
-    let visible_conv_ids: HashSet<&str> = conversations
-        .iter()
-        .map(|c| c.conversation_id.as_str())
-        .collect();
-
-    let mut visible_counts: HashMap<i64, usize> = HashMap::new();
-    for conv in &conversations {
-        for &eid in &conv.entity_ids {
-            *visible_counts.entry(eid).or_default() += 1;
-        }
-    }
-
-    let entities: Vec<GraphEntityNode> = all_entities
-        .into_iter()
-        .filter(|e| visible_counts.contains_key(&e.id))
-        .map(|mut e| {
-            e.conversation_count = *visible_counts.get(&e.id).unwrap_or(&0);
-            e
-        })
-        .collect();
-
-    let links: Vec<GraphConversationLink> = conn
-        .prepare(
-            "SELECT source_id, target_id, relation, reason, weight
-             FROM conversation_links
-             ORDER BY weight DESC",
-        )
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map([], |row| {
-                Ok(GraphConversationLink {
-                    source_id: row.get(0)?,
-                    target_id: row.get(1)?,
-                    relation: row.get(2)?,
-                    reason: row.get(3)?,
-                    weight: row.get(4)?,
-                })
-            })
-            .ok()
-            .map(|rows| {
-                rows.filter_map(Result::ok)
-                    .filter(|l| {
-                        visible_conv_ids.contains(l.source_id.as_str())
-                            && visible_conv_ids.contains(l.target_id.as_str())
-                    })
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
-
-    KnowledgeGraphView {
-        entities,
-        conversations,
-        links,
     }
 }
 
@@ -1843,6 +1596,11 @@ pub fn write_obsidian_export_data(
         let analysis = payload_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<AnalysisV1>(raw).ok());
+        let template_notes = fs::read(recordings_root.join(&conv_id).join("notes.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<AnalysisNotesV1>(&raw).ok())
+            .map(|doc| doc.items)
+            .unwrap_or_default();
         let turns = crate::state::load_turns_from_dir(recordings_root, &conv_id);
 
         let mut md = String::new();
@@ -1863,7 +1621,19 @@ pub fn write_obsidian_export_data(
         md.push_str("---\n\n");
         md.push_str(&format!("# {title}\n\n"));
 
-        if let Some(a) = &analysis {
+        if !template_notes.is_empty() {
+            for note in &template_notes {
+                let body = note.markdown.trim();
+                if body.is_empty() {
+                    continue;
+                }
+                if template_notes.len() > 1 {
+                    md.push_str(&format!("## {}\n\n", note.title.trim()));
+                }
+                md.push_str(body);
+                md.push_str("\n\n");
+            }
+        } else if let Some(a) = &analysis {
             if !a.summary.trim().is_empty() {
                 md.push_str("## Summary\n\n");
                 md.push_str(a.summary.trim());
@@ -2180,42 +1950,20 @@ mod tests {
         )
         .unwrap();
 
-        let graph = build_knowledge_graph(&conn, None, None);
-        assert_eq!(graph.conversations.len(), 2);
-        assert_eq!(graph.entities.len(), 2);
-
         let related_for_s2 = list_related_conversations(&conn, &s2);
         assert_eq!(related_for_s2.len(), 1);
         assert_eq!(related_for_s2[0].conversation_id, s1);
         assert_eq!(related_for_s2[0].relation, "ai_related");
-        let project = graph.entities.iter().find(|e| e.kind == "project").unwrap();
-        assert_eq!(project.conversation_count, 2);
-        assert!(graph
-            .links
-            .iter()
-            .any(|l| l.relation == "shared_entity" && l.weight == 1));
-        assert!(graph
-            .links
-            .iter()
-            .any(|l| l.relation == "ai_related" && l.reason == "Развитие архитектуры"));
-
-        let filtered_fts = build_knowledge_graph(&conn, Some("FTS5"), None);
-        assert_eq!(filtered_fts.conversations.len(), 1);
-        assert_eq!(filtered_fts.conversations[0].conversation_id, s2);
-
-        let filtered_people = build_knowledge_graph(&conn, None, Some("person"));
-        assert_eq!(filtered_people.entities.len(), 1);
-        assert_eq!(filtered_people.conversations.len(), 1);
-        assert_eq!(filtered_people.conversations[0].conversation_id, s1);
 
         remove_conversation(&conn, &s1).unwrap();
-        let after_delete = build_knowledge_graph(&conn, None, None);
-        assert!(after_delete.links.is_empty());
-        assert!(!after_delete.entities.iter().any(|e| e.kind == "person"));
+        assert!(list_related_conversations(&conn, &s2).is_empty());
     }
 
     #[test]
     fn matches_cyrillic_prefixes_and_samples_across_long_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_root = tmp.path().join("recordings");
+        fs::create_dir_all(&rec_root).unwrap();
         let conn = setup_db();
         let id1 = ConversationId::new();
         let s1 = id1.to_string();
@@ -2237,9 +1985,9 @@ mod tests {
 
         index_conversation_transcript(&conn, &s1, "Acme [Release]", &long_turns).unwrap();
 
-        let prefix_hit = build_knowledge_graph(&conn, Some("реферал"), None);
-        assert_eq!(prefix_hit.conversations.len(), 1);
-        assert_eq!(prefix_hit.conversations[0].conversation_id, s1);
+        let ask_hits = gather_ask_context(&conn, &rec_root, "реферал", None);
+        assert_eq!(ask_hits.len(), 1);
+        assert_eq!(ask_hits[0].conversation_id, s1);
 
         let sampled = sample_evenly_strided_text(Some("Acme [Release]"), &long_turns);
         assert!(sampled.contains("Acme"));
@@ -2536,7 +2284,7 @@ mod tests {
             .join("s_secret.jpg")
             .exists());
 
-        // English graph fallback uses "Recording" rather than Russian "Запись".
+        // English fallback uses "Recording" rather than Russian "Запись".
         let id3 = ConversationId::new().to_string();
         conn.execute(
             "INSERT INTO recordings (id, title, created_at_ms, duration_ms, status, storage_bytes)
@@ -2544,12 +2292,8 @@ mod tests {
             params![id3],
         )
         .unwrap();
-        let en_graph = build_knowledge_graph_for_lang(&conn, None, None, "en");
-        let untitled = en_graph
-            .conversations
-            .iter()
-            .find(|c| c.conversation_id == id3)
-            .unwrap();
-        assert_eq!(untitled.title, "Recording");
+        let en_ctx = gather_ask_context_for_lang(&conn, &rec_root, "anything", Some(&id3), "en");
+        assert_eq!(en_ctx.len(), 1);
+        assert_eq!(en_ctx[0].title, "Recording");
     }
 }

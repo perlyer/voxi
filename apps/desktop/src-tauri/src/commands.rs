@@ -10,7 +10,7 @@ use crate::{
         probe_local_servers, test_connection as run_ai_connection_test, AiConfigProposal,
         AiConnectionCheck, AiSettings, AnalysisPreset, AskAnswer, AskHistoryTurn, LocalAiProbe,
     },
-    graph::{KnowledgeGraphView, ObsidianExportResult},
+    graph::ObsidianExportResult,
     platform::{self, AudioInputDevice, UpdateCheckResult},
     state::{AppBackend, AppSettings, DesktopViewState, StorageItem},
 };
@@ -79,6 +79,19 @@ pub async fn delete_ai_note(
 ) -> Result<DesktopViewState, String> {
     let backend = Arc::clone(backend.inner());
     tokio::task::spawn_blocking(move || backend.delete_ai_note(conversation_id, note_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn update_ai_note(
+    backend: Backend<'_>,
+    conversation_id: String,
+    note_id: String,
+    markdown: String,
+) -> Result<DesktopViewState, String> {
+    let backend = Arc::clone(backend.inner());
+    tokio::task::spawn_blocking(move || backend.update_ai_note(conversation_id, note_id, markdown))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -414,11 +427,17 @@ pub async fn copy_analysis(app: AppHandle, backend: Backend<'_>) -> Result<(), S
 }
 
 #[tauri::command]
-pub async fn copy_full_note(app: AppHandle, backend: Backend<'_>) -> Result<(), String> {
+pub async fn copy_full_note(
+    app: AppHandle,
+    backend: Backend<'_>,
+    note_id: Option<String>,
+) -> Result<(), String> {
     let backend = Arc::clone(backend.inner());
-    let text = tokio::task::spawn_blocking(move || backend.selected_full_note_markdown())
-        .await
-        .map_err(|e| e.to_string())??;
+    let text = tokio::task::spawn_blocking(move || {
+        backend.selected_full_note_markdown_for(note_id.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     copy_on_main_if_macos(&app, text).await
 }
 
@@ -692,18 +711,6 @@ pub async fn open_permission_settings(kind: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || platform::open_permission_settings(&kind))
         .await
         .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn get_knowledge_graph(
-    backend: Backend<'_>,
-    query: Option<String>,
-    entity_kind: Option<String>,
-) -> Result<KnowledgeGraphView, String> {
-    let backend = Arc::clone(backend.inner());
-    tokio::task::spawn_blocking(move || backend.knowledge_graph(query, entity_kind))
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

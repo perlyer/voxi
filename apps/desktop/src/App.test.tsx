@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   analyzeRecording: vi.fn(),
   runAiTemplates: vi.fn(),
   deleteAiNote: vi.fn(),
+  updateAiNote: vi.fn(),
   exportAiNotes: vi.fn(),
   proposeAiConfig: vi.fn(),
   getAiConfigPrompt: vi.fn(),
@@ -25,7 +26,6 @@ const mocks = vi.hoisted(() => ({
   testAiConnection: vi.fn(),
   probeLocalAiServers: vi.fn(),
   getDefaultMicrophone: vi.fn(),
-  getKnowledgeGraph: vi.fn(),
   askVoxi: vi.fn(),
   exportObsidian: vi.fn(),
   selectRecording: vi.fn(),
@@ -118,7 +118,6 @@ function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
         managed_gguf_path: null,
       },
       global_shortcut_enabled: true,
-      show_graph: true,
       last_seen_version: "0.5.3",
       show_whats_new_on_update: true,
     },
@@ -131,7 +130,6 @@ function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
     analysis: null,
     audio_base_url: "http://127.0.0.1:41234/session-token",
     audio_tracks: { microphone: false, system: false },
-    related_recordings: [],
     analyzing_conversation_id: null,
     batch_progress: null,
     llama: undefined,
@@ -152,11 +150,6 @@ describe("App", () => {
       notes: null,
       error: null,
     });
-    mocks.getKnowledgeGraph.mockResolvedValue({
-      entities: [],
-      conversations: [],
-      links: [],
-    });
     mocks.getStorageUsage.mockResolvedValue([]);
     mocks.probeLocalAiServers.mockResolvedValue([]);
     mocks.getDefaultMicrophone.mockResolvedValue(null);
@@ -167,6 +160,7 @@ describe("App", () => {
     mocks.unloadAsrModel.mockResolvedValue(makeView());
     mocks.deleteScreenshot.mockResolvedValue(makeView());
     mocks.runAiTemplates.mockResolvedValue(makeView());
+    mocks.updateAiNote.mockResolvedValue(makeView());
     mocks.proposeAiConfig.mockResolvedValue({
       summary: "Обновлены настройки",
       changes: ["Правило «Acme»"],
@@ -467,9 +461,9 @@ describe("App", () => {
     expect(
       screen.getByText("Договорились сделать лёгкий ИИ-разбор через Ollama."),
     ).toBeInTheDocument();
-    expect(screen.getByText("Проверить работу с 3B-моделью")).toBeInTheDocument();
+    expect(screen.getByText(/Проверить работу с 3B-моделью/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /\[01:08\]/ }));
+    fireEvent.click(screen.getByRole("button", { name: "01:08" }));
     await waitFor(() => {
       const highlighted = container.querySelector(".transcript-list > li.is-highlighted");
       expect(highlighted).not.toBeNull();
@@ -560,7 +554,7 @@ describe("App", () => {
     );
   });
 
-  it("keeps Text node intact and restores button label immediately on pointerdown during scramble", async () => {
+  it("scrambles via CSS overlay without mutating Text node or layout styles, and restores immediately on pointerdown", async () => {
     vi.useFakeTimers();
     try {
       const cleanupFx = installScrambleHover(document);
@@ -578,10 +572,20 @@ describe("App", () => {
       fireEvent.pointerEnter(btn);
       vi.advanceTimersByTime(30);
       expect(span.firstChild).toBe(initialTextNode);
+      expect(span.textContent).toBe("Сохранить");
+      expect(span.classList.contains("ax-scrambling")).toBe(true);
+      expect(span.getAttribute("data-ax-scramble")).not.toBeNull();
+      // Must never mutate layout-affecting styles that cause vertical/horizontal jumps.
+      expect(btn.style.width).toBe("");
+      expect(btn.style.height).toBe("");
+      expect(btn.style.overflow).toBe("");
+      expect(btn.style.whiteSpace).toBe("");
 
       fireEvent.pointerDown(btn);
       expect(span.textContent).toBe("Сохранить");
       expect(span.firstChild).toBe(initialTextNode);
+      expect(span.classList.contains("ax-scrambling")).toBe(false);
+      expect(span.hasAttribute("data-ax-scramble")).toBe(false);
 
       fireEvent.click(btn);
       expect(onClicked).toHaveBeenCalledTimes(1);
@@ -600,70 +604,46 @@ describe("App", () => {
     expect(screen.getByText("Local store and whisper.cpp")).toBeInTheDocument();
   });
 
-  it("switches to Graph view, searches a node on demand, and opens recording", async () => {
-    const viewWithRecordings = makeView({
-      stage: "ready",
-      recordings: [
-        {
-          conversation_id: "c1",
-          title: "Архитектура Voxi",
-          created_at_ms: 1_700_000_000_000,
-          duration_ms: 90_000,
-          status: "completed",
-          storage_bytes: 1024,
-          has_transcript: true,
-          has_analysis: true,
-          error_message: null,
+  it("syncs externally added MCP templates into open SettingsModal live without restart", async () => {
+    const stateSub: { cb: ((state: DesktopViewState) => void) | null } = {
+      cb: null,
+    };
+    mocks.subscribeState.mockImplementation(async (cb) => {
+      stateSub.cb = cb;
+      return () => {};
+    });
+    const initial = makeView({ revision: 1 });
+    mocks.getState.mockResolvedValue(initial);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: /Шаблоны/ }));
+    expect(screen.queryByText("Собеседование: разбор")).not.toBeInTheDocument();
+
+    // Simulate backend emitting refreshed settings after MCP updated settings.json.
+    stateSub.cb?.({
+      ...initial,
+      revision: 2,
+      settings: {
+        ...initial.settings,
+        ai: {
+          ...initial.settings.ai,
+          templates: [
+            ...(initial.settings.ai.templates ?? []),
+            {
+              id: "interview_debrief",
+              name: "Собеседование: разбор",
+              filename: "interview_debrief.md",
+              prompt: "Разбери собеседование",
+              run_by_default: false,
+            },
+          ],
         },
-      ],
-    });
-    mocks.getState.mockResolvedValue(viewWithRecordings);
-    mocks.getKnowledgeGraph.mockResolvedValue({
-      entities: [
-        { id: 1, kind: "project", name: "Apollo", conversation_count: 1 },
-      ],
-      conversations: [
-        {
-          conversation_id: "c1",
-          title: "Архитектура релиза",
-          created_at_ms: 1_700_000_000_000,
-          duration_ms: 90_000,
-          summary: "Собрали локальный граф разговоров на SQLite FTS5.",
-          has_analysis: true,
-          entity_ids: [1],
-        },
-      ],
-      links: [],
+      },
     });
 
-    const { container } = render(<App />);
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Граф" })).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole("tab", { name: "Граф" }));
-    await waitFor(() => {
-      expect(mocks.getKnowledgeGraph).toHaveBeenCalled();
-    });
-
-    // Inspector stays hidden until a node is selected.
-    expect(container.querySelector(".graph-inspector")).toBeNull();
-
-    const searchInput = screen.getByPlaceholderText("Поиск по графу…");
-    fireEvent.focus(searchInput);
-    fireEvent.change(searchInput, { target: { value: "Apollo" } });
-
-    const optionBtn = await screen.findByRole("option", { name: /Apollo/ });
-    fireEvent.click(optionBtn);
-
-    expect(container.querySelector(".graph-inspector")).not.toBeNull();
-    expect(
-      screen.getByText("Собрали локальный граф разговоров на SQLite FTS5."),
-    ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Открыть запись" }));
-    await waitFor(() => {
-      expect(mocks.selectRecording).toHaveBeenCalledWith("c1");
+      expect(screen.getByText("Собеседование: разбор")).toBeInTheDocument();
     });
   });
 
@@ -851,23 +831,13 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Загрузка… 50%" })).toBeInTheDocument();
   });
 
-  it("renders dual-track AudioPlayer and Related Calls inside TranscriptView", async () => {
+  it("renders dual-track AudioPlayer inside TranscriptView", async () => {
     mocks.getState.mockResolvedValue(
       makeView({
         stage: "result_ready",
         selected_conversation_id: "0194b1a0-1000-7000-8000-000000000001",
         recording_title: "Созвон по рекордеру",
         audio_tracks: { microphone: true, system: true },
-        related_recordings: [
-          {
-            conversation_id: "0194b1a0-1000-7000-8000-000000000002",
-            title: "Архитектура графа",
-            created_at_ms: 1_700_000_100_000,
-            duration_ms: 90_000,
-            relation: "ai_related",
-            reason: "Общая архитектура памяти",
-          },
-        ],
         recordings: [
           {
             conversation_id: "0194b1a0-1000-7000-8000-000000000001",
@@ -911,102 +881,6 @@ describe("App", () => {
     const muteYou = screen.getByRole("button", { name: "Выключить дорожку You" });
     fireEvent.click(muteYou);
     expect(screen.getByRole("button", { name: "Включить дорожку You" })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /Архитектура графа/ }));
-    await waitFor(() => {
-      expect(mocks.selectRecording).toHaveBeenCalledWith(
-        "0194b1a0-1000-7000-8000-000000000002",
-      );
-    });
-  });
-
-  it("supports Hide unanalyzed filter and Analyze with AI action inside GraphView", async () => {
-    mocks.getState.mockResolvedValue(
-      makeView({
-        stage: "ready",
-        settings: {
-          ...makeView().settings,
-          ai: {
-            ...makeView().settings.ai,
-            provider: "local",
-          },
-        },
-        recordings: [
-          {
-            conversation_id: "c-analyzed",
-            title: "Разобранный созвон",
-            created_at_ms: 1_700_000_000_000,
-            duration_ms: 60_000,
-            status: "ready",
-            storage_bytes: 1024,
-            has_transcript: true,
-            has_analysis: true,
-            error_message: null,
-          },
-          {
-            conversation_id: "c-raw",
-            title: "Черновик без разбора",
-            created_at_ms: 1_700_000_050_000,
-            duration_ms: 40_000,
-            status: "ready",
-            storage_bytes: 1024,
-            has_transcript: true,
-            has_analysis: false,
-            error_message: null,
-          },
-        ],
-      }),
-    );
-    mocks.getKnowledgeGraph.mockResolvedValue({
-      entities: [],
-      conversations: [
-        {
-          conversation_id: "c-analyzed",
-          title: "Разобранный созвон",
-          created_at_ms: 1_700_000_000_000,
-          duration_ms: 60_000,
-          summary: "Саммари готово.",
-          has_analysis: true,
-          entity_ids: [],
-        },
-        {
-          conversation_id: "c-raw",
-          title: "Черновик без разбора",
-          created_at_ms: 1_700_000_050_000,
-          duration_ms: 40_000,
-          summary: null,
-          has_analysis: false,
-          entity_ids: [],
-        },
-      ],
-      links: [],
-    });
-
-    render(<App />);
-    await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Граф" })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("tab", { name: "Граф" }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/2 созвонов/)).toBeInTheDocument();
-    });
-
-    const searchInput = screen.getByPlaceholderText("Поиск по графу…");
-    fireEvent.focus(searchInput);
-    fireEvent.change(searchInput, { target: { value: "Черновик" } });
-    fireEvent.click(await screen.findByRole("option", { name: /Черновик без разбора/ }));
-
-    fireEvent.click(screen.getByRole("button", { name: "Разобрать с ИИ" }));
-    await waitFor(() => {
-      expect(mocks.analyzeRecording).toHaveBeenCalledWith("c-raw");
-    });
-
-    const hideBtn = screen.getByRole("button", { name: "Скрыть неразобранные" });
-    fireEvent.click(hideBtn);
-    await waitFor(() => {
-      expect(screen.getByText(/1 созвонов/)).toBeInTheDocument();
-    });
   });
 
   it("supports Ask Voxi via dedicated sidebar button without Tasks screen", async () => {
@@ -1490,101 +1364,6 @@ describe("App", () => {
         null,
         null,
       );
-    });
-  });
-
-  it("supports batch archive analysis and cancel in GraphView", async () => {
-    const viewWithLocalAi = makeView({
-      stage: "result_ready",
-      selected_conversation_id: "c1",
-      settings: {
-        ...makeView().settings,
-        ai: {
-          provider: "local",
-          base_url: "http://127.0.0.1:8080/v1",
-          model: "qwen3-4b",
-          api_key: "",
-          auto_analyze: false,
-        },
-      },
-      recordings: [
-        {
-          conversation_id: "c1",
-          created_at_ms: 1_710_000_000_000,
-          duration_ms: 60_000,
-          status: "completed",
-          title: "Call 1",
-          storage_bytes: 120_000,
-          has_transcript: true,
-          has_analysis: false,
-          error_message: null,
-        },
-        {
-          conversation_id: "c2",
-          created_at_ms: 1_710_000_050_000,
-          duration_ms: 60_000,
-          status: "completed",
-          title: "Call 2",
-          storage_bytes: 120_000,
-          has_transcript: true,
-          has_analysis: false,
-          error_message: null,
-        },
-      ],
-    });
-    mocks.getState.mockResolvedValue(viewWithLocalAi);
-    mocks.getKnowledgeGraph.mockResolvedValue({
-      entities: [],
-      conversations: [
-        {
-          conversation_id: "c1",
-          title: "Call 1",
-          created_at_ms: 1_710_000_000_000,
-          duration_ms: 60_000,
-          has_analysis: false,
-          summary: "",
-          entity_ids: [],
-        },
-        {
-          conversation_id: "c2",
-          title: "Call 2",
-          created_at_ms: 1_710_000_050_000,
-          duration_ms: 60_000,
-          has_analysis: false,
-          summary: "",
-          entity_ids: [],
-        },
-      ],
-      links: [],
-    });
-    mocks.batchAnalyzeUnanalyzed.mockResolvedValue({
-      ...viewWithLocalAi,
-      revision: 2,
-      batch_progress: {
-        completed: 1,
-        total: 2,
-        failed: 0,
-        current_title: "Call 2",
-      },
-    });
-    mocks.cancelBatch.mockResolvedValue(viewWithLocalAi);
-
-    render(<App />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Граф" }));
-
-    const batchBtn = await screen.findByRole("button", {
-      name: "Разобрать все (2)",
-    });
-    fireEvent.click(batchBtn);
-
-    await waitFor(() => {
-      expect(mocks.batchAnalyzeUnanalyzed).toHaveBeenCalledTimes(1);
-    });
-
-    const stopBtn = await screen.findByRole("button", { name: "Остановить" });
-    fireEvent.click(stopBtn);
-    await waitFor(() => {
-      expect(mocks.cancelBatch).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -2566,6 +2345,32 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Roadmap / План" }));
     expect(await screen.findByText(/Новые шаблоны ИИ/)).toBeInTheDocument();
 
+    // Interactive checkbox toggle saves straight back through updateAiNote.
+    const taskBox = screen.getByRole("checkbox");
+    fireEvent.click(taskBox);
+    await waitFor(() => {
+      expect(mocks.updateAiNote).toHaveBeenCalledWith(
+        "c-load",
+        "roadmap",
+        "## Фичи\n- [x] Новые шаблоны ИИ",
+      );
+    });
+
+    // Inline edit mode updates Markdown directly.
+    fireEvent.click(screen.getByRole("button", { name: "Редактировать" }));
+    const editor = screen.getByRole("textbox", { name: "Редактировать" });
+    fireEvent.change(editor, {
+      target: { value: "## Фичи\n- [x] Новые шаблоны ИИ\n- Своя заметка" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(mocks.updateAiNote).toHaveBeenCalledWith(
+        "c-load",
+        "roadmap",
+        "## Фичи\n- [x] Новые шаблоны ИИ\n- Своя заметка",
+      );
+    });
+
     fireEvent.click(screen.getByRole("button", { name: "Экспорт .md" }));
     await waitFor(() => {
       expect(mocks.exportAiNotes).toHaveBeenCalledWith(
@@ -3108,13 +2913,22 @@ describe("App", () => {
     expect(screen.queryByText(/Moonshine Base/)).not.toBeInTheDocument();
   });
 
-  it("hides Knowledge Graph tab when show_graph is false", async () => {
+  it("does not render Knowledge Graph tab in sidebar", async () => {
     mocks.getState.mockResolvedValue(
       makeView({
-        settings: {
-          ...makeView().settings,
-          show_graph: false,
-        },
+        recordings: [
+          {
+            conversation_id: "c1",
+            title: "Call 1",
+            created_at_ms: 1_700_000_000_000,
+            duration_ms: 60_000,
+            status: "ready",
+            storage_bytes: 1024,
+            has_transcript: true,
+            has_analysis: false,
+            error_message: null,
+          },
+        ],
       }),
     );
 
@@ -3495,13 +3309,18 @@ describe("App", () => {
     expect(mocks.openResultFolder).toHaveBeenCalledWith(undefined);
   });
 
-  it("invokes batchAnalyzeUnanalyzed from GraphView without forwarding MouseEvent (BUG-004)", async () => {
-    const view = makeView({
-      stage: "ready",
+  it("cancels active AI template analysis immediately when clicking Stop button", async () => {
+    const running = makeView({
+      revision: 1,
+      stage: "result_ready",
+      selected_conversation_id: "c1",
+      recording_title: "Interview",
+      analyzing_conversation_id: "c1",
+      analysis_stage: "1/3 · Собеседование: разбор…",
       recordings: [
         {
           conversation_id: "c1",
-          title: "Unanalyzed Call",
+          title: "Interview",
           created_at_ms: 1_700_000_000_000,
           duration_ms: 90_000,
           status: "ready",
@@ -3511,43 +3330,52 @@ describe("App", () => {
           error_message: null,
         },
       ],
-    });
-    view.settings.ai = {
-      ...view.settings.ai,
-      provider: "cloud",
-      base_url: "https://api.openai.com/v1",
-      model: "gpt-4o-mini",
-      api_key: "sk-test",
-    };
-    mocks.getState.mockResolvedValue(view);
-    mocks.getKnowledgeGraph.mockResolvedValue({
-      entities: [],
-      conversations: [
+      turns: [
         {
-          conversation_id: "c1",
-          title: "Unanalyzed Call",
-          created_at_ms: 1_700_000_000_000,
-          duration_ms: 90_000,
-          summary: null,
-          has_analysis: false,
-          entity_ids: [],
+          start_ms: 1_000,
+          end_ms: 4_000,
+          speaker: "You",
+          track: "microphone",
+          text: "Tell me about your stack",
         },
       ],
-      links: [],
+      notes: [
+        {
+          id: "interview_debrief",
+          template_id: "interview_debrief",
+          title: "Собеседование: разбор",
+          filename: "interview_debrief.md",
+          model: "deepseek-flash",
+          generated_at_ms: 1_700_000_010_000,
+          prompt_used: "Debrief",
+          markdown: "## Итог\nГотово",
+        },
+      ],
     });
-    mocks.batchAnalyzeUnanalyzed.mockResolvedValue(view);
+    mocks.getState.mockResolvedValue(running);
+    mocks.cancelAnalysis.mockResolvedValue({
+      ...running,
+      revision: 2,
+      analyzing_conversation_id: null,
+      analysis_stage: null,
+    });
 
     render(<App />);
-    const graphBtn = await screen.findByRole("tab", { name: /Граф/ });
-    fireEvent.click(graphBtn);
+    fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/ }));
 
-    const batchBtn = await screen.findByRole("button", { name: /Разобрать все \(1\)/ });
-    fireEvent.click(batchBtn);
+    const stopBtn = await screen.findByRole("button", {
+      name: "Остановить разбор",
+    });
+    fireEvent.click(stopBtn);
 
     await waitFor(() => {
-      expect(mocks.batchAnalyzeUnanalyzed).toHaveBeenCalledTimes(1);
+      expect(mocks.cancelAnalysis).toHaveBeenCalledTimes(1);
     });
-    expect(mocks.batchAnalyzeUnanalyzed).toHaveBeenCalledWith(undefined);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Остановить разбор" }),
+      ).not.toBeInTheDocument();
+    });
   });
 
   it("opens SettingsModal on a valid speech tab when triggered from FailureView (BUG-005)", async () => {

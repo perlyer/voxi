@@ -186,23 +186,6 @@ export function IconList() {
   );
 }
 
-export function IconGraph() {
-  return (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <path
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.35"
-        d="M4.6 4.6 L8 8 M11.4 4.8 L8 8 M8 8 V12"
-      />
-      <circle cx="8" cy="8" r="2" fill="currentColor" />
-      <circle cx="4" cy="4" r="1.45" fill="none" stroke="currentColor" strokeWidth="1.35" />
-      <circle cx="12" cy="4.2" r="1.45" fill="none" stroke="currentColor" strokeWidth="1.35" />
-      <circle cx="8" cy="12.6" r="1.45" fill="none" stroke="currentColor" strokeWidth="1.35" />
-    </svg>
-  );
-}
-
 export function IconMic() {
   return (
     <svg viewBox="0 0 16 16" aria-hidden="true">

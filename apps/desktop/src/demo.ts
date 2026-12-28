@@ -5,8 +5,6 @@ import {
   DEFAULT_SCREEN_CAPTURE_SETTINGS,
   type AskAnswer,
   type DesktopViewState,
-  type EntityKind,
-  type KnowledgeGraphView,
   type RecordingSummary,
   type ScreenshotEntry,
 } from "./model";
@@ -19,7 +17,6 @@ export type DemoPreset =
   | "settings-screen"
   | "settings-shortcuts"
   | "onboarding"
-  | "graph"
   | "ask";
 
 export function getDemoPreset(): DemoPreset | null {
@@ -35,7 +32,6 @@ export function getDemoPreset(): DemoPreset | null {
     param === "settings-screen" ||
     param === "settings-shortcuts" ||
     param === "onboarding" ||
-    param === "graph" ||
     param === "ask"
   ) {
     return param;
@@ -252,7 +248,6 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
       custom_sherpa_path: null,
       ui_language: "en",
       global_shortcut_enabled: true,
-      show_graph: true,
       show_whats_new_on_update: true,
       last_seen_version: APP_VERSION,
       auto_check_updates: true,
@@ -325,24 +320,6 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
       microphone: true,
       system: true,
     },
-    related_recordings: [
-      {
-        conversation_id: DEMO_RECORDINGS[1].conversation_id,
-        title: DEMO_RECORDINGS[1].title,
-        created_at_ms: DEMO_RECORDINGS[1].created_at_ms,
-        duration_ms: DEMO_RECORDINGS[1].duration_ms,
-        relation: "ai_related",
-        reason: "SQLite FTS5 & memory context design",
-      },
-      {
-        conversation_id: DEMO_RECORDINGS[2].conversation_id,
-        title: DEMO_RECORDINGS[2].title,
-        created_at_ms: DEMO_RECORDINGS[2].created_at_ms,
-        duration_ms: DEMO_RECORDINGS[2].duration_ms,
-        relation: "shared_entity",
-        reason: "Voxi, Timofei",
-      },
-    ],
     turns: [
       {
         start_ms: 4_000,
@@ -500,149 +477,6 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
   }
 
   return base;
-}
-
-export function buildDemoGraph(
-  query?: string,
-  entityKind?: EntityKind | null,
-): KnowledgeGraphView {
-  const entities = [
-    { id: 1, kind: "project", name: "Voxi", conversation_count: 3 },
-    { id: 2, kind: "topic", name: "whisper.cpp", conversation_count: 2 },
-    { id: 3, kind: "topic", name: "Apple Metal", conversation_count: 2 },
-    { id: 4, kind: "person", name: "Timofei", conversation_count: 2 },
-    { id: 5, kind: "company", name: "Acme Cloud", conversation_count: 1 },
-    { id: 6, kind: "project", name: "Knowledge Graph", conversation_count: 2 },
-  ];
-
-  const conversations = [
-    {
-      conversation_id: DEMO_RECORDINGS[0].conversation_id,
-      title: DEMO_RECORDINGS[0].title,
-      created_at_ms: DEMO_RECORDINGS[0].created_at_ms,
-      duration_ms: DEMO_RECORDINGS[0].duration_ms,
-      summary:
-        "Moved local transcription onto whisper.cpp with Apple Metal acceleration and VAD trimming.",
-      has_analysis: true,
-      entity_ids: [1, 2, 3, 4],
-    },
-    {
-      conversation_id: DEMO_RECORDINGS[1].conversation_id,
-      title: DEMO_RECORDINGS[1].title,
-      created_at_ms: DEMO_RECORDINGS[1].created_at_ms,
-      duration_ms: DEMO_RECORDINGS[1].duration_ms,
-      summary:
-        "Deep dive on SQLite FTS5 indexing, Rust async runtimes, and Acme Cloud deployment tradeoffs.",
-      has_analysis: true,
-      entity_ids: [1, 5, 6],
-    },
-    {
-      conversation_id: DEMO_RECORDINGS[2].conversation_id,
-      title: DEMO_RECORDINGS[2].title,
-      created_at_ms: DEMO_RECORDINGS[2].created_at_ms,
-      duration_ms: DEMO_RECORDINGS[2].duration_ms,
-      summary:
-        "Synced Stage 2 map-reduce summarization and Stage 3 entity chronicle requirements.",
-      has_analysis: true,
-      entity_ids: [1, 4, 6],
-    },
-    {
-      conversation_id: DEMO_RECORDINGS[3].conversation_id,
-      title: DEMO_RECORDINGS[3].title,
-      created_at_ms: DEMO_RECORDINGS[3].created_at_ms,
-      duration_ms: DEMO_RECORDINGS[3].duration_ms,
-      summary: null,
-      has_analysis: false,
-      entity_ids: [2, 3],
-    },
-  ];
-
-  const links = [
-    {
-      source_id: DEMO_RECORDINGS[0].conversation_id,
-      target_id: DEMO_RECORDINGS[1].conversation_id,
-      relation: "shared_entity",
-      reason: "Voxi",
-      weight: 1,
-    },
-    {
-      source_id: DEMO_RECORDINGS[0].conversation_id,
-      target_id: DEMO_RECORDINGS[2].conversation_id,
-      relation: "shared_entity",
-      reason: "Voxi, Timofei",
-      weight: 2,
-    },
-    {
-      source_id: DEMO_RECORDINGS[1].conversation_id,
-      target_id: DEMO_RECORDINGS[2].conversation_id,
-      relation: "ai_related",
-      reason: "SQLite FTS5 & memory context design",
-      weight: 2,
-    },
-    {
-      source_id: DEMO_RECORDINGS[0].conversation_id,
-      target_id: DEMO_RECORDINGS[3].conversation_id,
-      relation: "shared_entity",
-      reason: "whisper.cpp, Apple Metal",
-      weight: 2,
-    },
-    {
-      source_id: DEMO_RECORDINGS[1].conversation_id,
-      target_id: DEMO_RECORDINGS[2].conversation_id,
-      relation: "shared_entity",
-      reason: "Voxi, Knowledge Graph",
-      weight: 2,
-    },
-  ];
-
-  const lowerQ = (query ?? "").trim().toLowerCase();
-  const kindEntityIds = new Set(
-    entities
-      .filter((e) => !entityKind || e.kind === entityKind)
-      .map((e) => e.id),
-  );
-  const entityNameById = new Map(entities.map((e) => [e.id, e.name.toLowerCase()]));
-
-  const filteredConversations = conversations
-    .filter((conv) => {
-      if (entityKind && !conv.entity_ids.some((id) => kindEntityIds.has(id))) {
-        return false;
-      }
-      if (lowerQ) {
-        const hit =
-          conv.title.toLowerCase().includes(lowerQ) ||
-          (conv.summary ?? "").toLowerCase().includes(lowerQ) ||
-          conv.entity_ids.some((id) =>
-            (entityNameById.get(id) ?? "").includes(lowerQ),
-          );
-        if (!hit) return false;
-      }
-      return true;
-    })
-    .map((conv) => ({
-      ...conv,
-      entity_ids: entityKind
-        ? conv.entity_ids.filter((id) => kindEntityIds.has(id))
-        : conv.entity_ids,
-    }));
-
-  const visibleConvIds = new Set(filteredConversations.map((c) => c.conversation_id));
-  const counts = new Map<number, number>();
-  for (const c of filteredConversations) {
-    for (const eid of c.entity_ids) {
-      counts.set(eid, (counts.get(eid) ?? 0) + 1);
-    }
-  }
-
-  return {
-    entities: entities
-      .filter((e) => counts.has(e.id))
-      .map((e) => ({ ...e, conversation_count: counts.get(e.id) ?? 0 })),
-    conversations: filteredConversations,
-    links: links.filter(
-      (l) => visibleConvIds.has(l.source_id) && visibleConvIds.has(l.target_id),
-    ),
-  };
 }
 
 export function buildDemoAskAnswer(question: string): AskAnswer {

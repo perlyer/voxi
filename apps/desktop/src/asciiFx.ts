@@ -70,7 +70,9 @@ function findLabelNode(control: Element): HTMLElement | null {
 
 /**
  * Installs delegated Scramble Decode hover micro-interactions across Voxi controls.
- * Always restores the exact original text on completion, leave, or click.
+ * Renders the scramble frame strictly in a CSS `::after` overlay without mutating
+ * the Text node or any layout styles (`width`/`height`/`overflow`/`whiteSpace`),
+ * eliminating vertical and horizontal layout jitter completely.
  */
 export function installScrambleHover(root: Document): () => void {
   const hoveredControls = new WeakSet<HTMLElement>();
@@ -78,38 +80,26 @@ export function installScrambleHover(root: Document): () => void {
     HTMLElement,
     {
       timer: number;
+      labelNode: HTMLElement;
       textNode: Text;
       original: string;
-      lastWritten: string;
-      prevMinWidth: string;
-      prevWidth: string;
-      prevMaxWidth: string;
-      prevHeight: string;
-      prevMaxHeight: string;
-      prevOverflow: string;
-      prevWhiteSpace: string;
     }
   >();
 
-  const cancel = (el: HTMLElement, shouldRestoreText: boolean) => {
+  const cancel = (el: HTMLElement) => {
     el.classList.remove("is-ax-hovered");
     const entry = active.get(el);
     if (!entry) return;
     window.clearInterval(entry.timer);
-    if (
-      shouldRestoreText &&
-      entry.textNode.isConnected &&
-      entry.textNode.nodeValue === entry.lastWritten
-    ) {
-      entry.textNode.nodeValue = entry.original;
-    }
-    el.style.minWidth = entry.prevMinWidth;
-    el.style.width = entry.prevWidth;
-    el.style.maxWidth = entry.prevMaxWidth;
-    el.style.height = entry.prevHeight;
-    el.style.maxHeight = entry.prevMaxHeight;
-    el.style.overflow = entry.prevOverflow;
-    el.style.whiteSpace = entry.prevWhiteSpace;
+    const { labelNode } = entry;
+    labelNode.classList.remove(
+      "ax-scrambling",
+      "ax-scrambling--rel",
+      "ax-scrambling--self",
+    );
+    labelNode.removeAttribute("data-ax-scramble");
+    labelNode.style.removeProperty("--ax-scramble-color");
+    labelNode.style.removeProperty("--ax-scramble-justify");
     active.delete(el);
   };
 
@@ -129,54 +119,78 @@ export function installScrambleHover(root: Document): () => void {
 
     const original = textNode.nodeValue ?? "";
     if (original.trim().length < 2) return;
+    if (labelNode.hasAttribute("data-tooltip")) return;
 
-    const prevMinWidth = control.style.minWidth;
-    const prevWidth = control.style.width;
-    const prevMaxWidth = control.style.maxWidth;
-    const prevHeight = control.style.height;
-    const prevMaxHeight = control.style.maxHeight;
-    const prevOverflow = control.style.overflow;
-    const prevWhiteSpace = control.style.whiteSpace;
-    const rect = control.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      const lockedW = `${Math.ceil(rect.width)}px`;
-      const lockedH = `${Math.ceil(rect.height)}px`;
-      control.style.minWidth = lockedW;
-      control.style.width = lockedW;
-      control.style.maxWidth = lockedW;
-      control.style.height = lockedH;
-      control.style.maxHeight = lockedH;
-      if (!control.hasAttribute("data-tooltip")) {
-        control.style.overflow = "hidden";
-      }
-      control.style.whiteSpace = "nowrap";
+    // Skip multi-line wrapped labels so the single-line overlay never clips or shifts.
+    if (
+      typeof labelNode.getClientRects === "function" &&
+      labelNode.getClientRects().length > 1
+    ) {
+      return;
     }
+
+    const view = root.defaultView ?? (typeof window !== "undefined" ? window : null);
+    if (view && typeof view.getComputedStyle === "function") {
+      if (!/jsdom/i.test(view.navigator?.userAgent ?? "")) {
+        const afterContent = view.getComputedStyle(labelNode, "::after").content;
+        if (
+          afterContent &&
+          afterContent !== "none" &&
+          afterContent !== "normal" &&
+          afterContent !== '""' &&
+          afterContent !== "''"
+        ) {
+          return;
+        }
+      }
+
+      const computed = view.getComputedStyle(labelNode);
+      if (!computed.position || computed.position === "static") {
+        labelNode.classList.add("ax-scrambling--rel");
+      }
+      if (labelNode === control) {
+        labelNode.classList.add("ax-scrambling--self");
+        const justify =
+          computed.justifyContent && computed.justifyContent !== "normal"
+            ? computed.justifyContent
+            : computed.textAlign === "left" || computed.textAlign === "start"
+              ? "flex-start"
+              : computed.textAlign === "right" || computed.textAlign === "end"
+                ? "flex-end"
+                : "center";
+        labelNode.style.setProperty("--ax-scramble-justify", justify);
+      }
+      if (computed.color) {
+        labelNode.style.setProperty("--ax-scramble-color", computed.color);
+      }
+    } else {
+      labelNode.classList.add("ax-scrambling--rel");
+      if (labelNode === control) {
+        labelNode.classList.add("ax-scrambling--self");
+      }
+    }
+
+    labelNode.setAttribute("data-ax-scramble", original);
+    labelNode.classList.add("ax-scrambling");
     control.classList.add("is-ax-hovered");
 
     let frame = 0;
     const totalFrames = 6;
     const entry = {
       timer: 0,
+      labelNode,
       textNode,
       original,
-      lastWritten: original,
-      prevMinWidth,
-      prevWidth,
-      prevMaxWidth,
-      prevHeight,
-      prevMaxHeight,
-      prevOverflow,
-      prevWhiteSpace,
     };
 
     entry.timer = window.setInterval(() => {
       frame += 1;
-      if (!textNode.isConnected || !control.isConnected) {
-        cancel(control, false);
-        return;
-      }
-      if (textNode.nodeValue !== entry.lastWritten) {
-        cancel(control, false);
+      if (
+        !textNode.isConnected ||
+        !control.isConnected ||
+        textNode.nodeValue !== original
+      ) {
+        cancel(control);
         return;
       }
       const revealCount = Math.floor((frame / totalFrames) * original.length);
@@ -189,10 +203,9 @@ export function installScrambleHover(root: Document): () => void {
           out += SCRAMBLE_GLYPHS[(frame + i * 3) % SCRAMBLE_GLYPHS.length];
         }
       }
-      textNode.nodeValue = out;
-      entry.lastWritten = out;
+      labelNode.setAttribute("data-ax-scramble", out);
       if (frame >= totalFrames) {
-        cancel(control, true);
+        cancel(control);
       }
     }, 22);
 
@@ -210,7 +223,7 @@ export function installScrambleHover(root: Document): () => void {
       return;
     }
     hoveredControls.delete(control);
-    cancel(control, true);
+    cancel(control);
   };
 
   const onImmediateRestore = (event: Event) => {
@@ -218,7 +231,7 @@ export function installScrambleHover(root: Document): () => void {
     const control = event.target.closest(INTERACTIVE_SELECTOR);
     if (control instanceof HTMLElement) {
       hoveredControls.delete(control);
-      cancel(control, true);
+      cancel(control);
     }
   };
 
@@ -233,7 +246,7 @@ export function installScrambleHover(root: Document): () => void {
     root.removeEventListener("pointerdown", onImmediateRestore, true);
     root.removeEventListener("click", onImmediateRestore, true);
     for (const el of Array.from(active.keys())) {
-      cancel(el, true);
+      cancel(el);
     }
   };
 }

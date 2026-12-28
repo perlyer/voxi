@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
@@ -25,6 +25,43 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(180);
 const AI_LOG_MAX_BYTES: u64 = 256 * 1024;
 const APPLE_INTELLIGENCE_SENTINEL: &str = "apple-intelligence://local";
+const MAX_MARKDOWN_CONTINUATIONS: usize = 2;
+
+/// Cooperative + immediate async cancellation signal for in-flight AI HTTP requests.
+#[derive(Debug, Default)]
+pub struct CancelSignal {
+    canceled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&self) {
+        self.canceled.store(false, Ordering::Release);
+    }
+
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_canceled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 pub fn is_apple_intelligence_available() -> bool {
     #[cfg(target_os = "macos")]
@@ -690,6 +727,44 @@ fn build_client(timeout: Duration) -> Result<Client, String> {
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
 }
 
+fn build_async_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .redirect(ai_redirect_policy())
+        .build()
+        .map_err(|e| format!("Failed to initialize async HTTP client: {e}"))
+}
+
+fn run_async_with_cancel<T, F>(cancel: Option<&CancelSignal>, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    if cancel.is_some_and(CancelSignal::is_canceled) {
+        return Err("AI_ANALYSIS_CANCELED".to_owned());
+    }
+    let wrapped = async move {
+        if let Some(sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => Err("AI_ANALYSIS_CANCELED".to_owned()),
+                res = fut => res,
+            }
+        } else {
+            fut.await
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(wrapped)
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to build async runtime: {e}"))?;
+        rt.block_on(wrapped)
+    }
+}
+
 fn is_local_url(base_url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
         return false;
@@ -989,7 +1064,7 @@ pub fn analyze_screenshot_image(
     let api_key = runtime.api_key.as_str();
 
     let b64 = encode_base64(jpeg_bytes);
-    let client = build_client(INFERENCE_TIMEOUT)?;
+    let client = build_async_client(INFERENCE_TIMEOUT)?;
     let lang_hint = if ui_language.eq_ignore_ascii_case("en") {
         "Respond concisely in English (1-2 sentences)."
     } else {
@@ -1066,7 +1141,7 @@ pub fn analyze_transcript_with_controls(
     ui_language: &str,
     existing_title: Option<&str>,
     memory: &AiMemoryContext,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&CancelSignal>,
     on_stage: Option<&dyn Fn(String)>,
     log_path: Option<&Path>,
 ) -> Result<AnalysisOutput, String> {
@@ -1074,7 +1149,7 @@ pub fn analyze_transcript_with_controls(
     let base_url = runtime.base_url;
     let model = runtime.model.as_str();
     let api_key = runtime.api_key.as_str();
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    if cancel.is_some_and(CancelSignal::is_canceled) {
         return Err("AI_ANALYSIS_CANCELED".to_owned());
     }
 
@@ -1083,7 +1158,7 @@ pub fn analyze_transcript_with_controls(
         return Err("Transcript has no speech turns to analyze".to_owned());
     }
 
-    let client = build_client(INFERENCE_TIMEOUT)?;
+    let client = build_async_client(INFERENCE_TIMEOUT)?;
     let full_text = lines.join("\n");
     let memory_block = format_memory_context_block(memory);
     let fallback_lang = if ui_language == "en" {
@@ -1155,7 +1230,7 @@ Rules for related_conversations: include an id from Related previous calls ONLY 
 Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names of projects/people/companies."
         );
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if cancel.is_some_and(CancelSignal::is_canceled) {
                 return Err("AI_ANALYSIS_CANCELED".to_owned());
             }
             if let Some(cb) = on_stage {
@@ -1183,7 +1258,7 @@ Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names o
             let capped_note: String = source_note.chars().take(900).collect();
             notes.push(format!("### Part {}/{total}\n{capped_note}", idx + 1));
         }
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if cancel.is_some_and(CancelSignal::is_canceled) {
             return Err("AI_ANALYSIS_CANCELED".to_owned());
         }
         if let Some(cb) = on_stage {
@@ -1217,7 +1292,7 @@ Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names o
                     raw_json.chars().count()
                 ),
             );
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if cancel.is_some_and(CancelSignal::is_canceled) {
                 return Err("AI_ANALYSIS_CANCELED".to_owned());
             }
             if let Some(cb) = on_stage {
@@ -1301,7 +1376,7 @@ Output plain text only: no quotes, no markdown, no bullets, no prefixes like \"T
     );
     let user_prompt = format!("Transcript:\n{excerpt}");
     let messages = [json!({ "role": "user", "content": user_prompt })];
-    let client = build_client(INFERENCE_TIMEOUT)?;
+    let client = build_async_client(INFERENCE_TIMEOUT)?;
     let raw = chat_completion_messages_with_budget(
         &client,
         &base_url,
@@ -1375,50 +1450,111 @@ fn clean_generated_title(raw: &str) -> Option<String> {
     Some(capped)
 }
 
-fn send_with_transient_retries<F>(
-    mut attempt_fn: F,
-    cancel: Option<&AtomicBool>,
-) -> Result<(reqwest::StatusCode, String), String>
-where
-    F: FnMut() -> Result<(reqwest::StatusCode, String), String>,
-{
+async fn send_post_with_transient_retries(
+    client: &reqwest::Client,
+    url: &str,
+    body: &Value,
+    headers: &[(&str, &str)],
+    bearer_token: Option<&str>,
+    cancel: Option<&CancelSignal>,
+) -> Result<(reqwest::StatusCode, String), String> {
     let delays_ms = [1_000_u64, 2_500_u64];
     for retry_idx in 0..=delays_ms.len() {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if cancel.is_some_and(CancelSignal::is_canceled) {
             return Err("AI_ANALYSIS_CANCELED".to_owned());
         }
-        match attempt_fn() {
-            Ok((status, text)) => {
+        let mut req = client.post(url);
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        if let Some(token) = bearer_token.filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(token);
+        }
+        let send_res = req.json(body).send().await;
+        match send_res {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("Failed to read AI response: {e}"))?;
                 let code = status.as_u16();
                 let transient = matches!(code, 429 | 500 | 502 | 503 | 504);
                 if transient && retry_idx < delays_ms.len() {
-                    thread::sleep(Duration::from_millis(delays_ms[retry_idx]));
+                    tokio::time::sleep(Duration::from_millis(delays_ms[retry_idx])).await;
                     continue;
                 }
                 return Ok((status, text));
             }
             Err(err) => {
                 if retry_idx < delays_ms.len() {
-                    thread::sleep(Duration::from_millis(delays_ms[retry_idx]));
+                    tokio::time::sleep(Duration::from_millis(delays_ms[retry_idx])).await;
                     continue;
                 }
-                return Err(err);
+                return Err(format!("AI request failed: {err}"));
             }
         }
     }
     Err("AI request failed after retries".to_owned())
 }
 
+struct CompletionChunk {
+    text: Option<String>,
+    raw_text: Option<String>,
+    truncated: bool,
+    has_reasoning: bool,
+    parsed: Value,
+}
+
+fn strip_think_tags_preserving_edges(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    let had_tag = {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("<think>") || lower.contains("<thought>")
+    };
+    strip_tag_block_empty(&mut text, "<think>", "</think>");
+    strip_tag_block_empty(&mut text, "<thought>", "</thought>");
+    if had_tag {
+        text.trim_start_matches(['\r', '\n']).to_owned()
+    } else {
+        text
+    }
+}
+
+fn append_continuation(accumulated: &mut String, raw_chunk: &str) {
+    let cleaned = strip_think_tags_preserving_edges(raw_chunk);
+    let chunk = cleaned.trim_end();
+    if chunk.is_empty() {
+        return;
+    }
+
+    let acc_chars: Vec<char> = accumulated.chars().collect();
+    let chunk_chars: Vec<char> = chunk.chars().collect();
+    let max_overlap = acc_chars.len().min(chunk_chars.len()).min(120);
+    let mut overlap = 0usize;
+    for len in (6..=max_overlap).rev() {
+        if acc_chars[acc_chars.len() - len..] == chunk_chars[..len] {
+            overlap = len;
+            break;
+        }
+    }
+
+    let tail: String = chunk_chars[overlap..].iter().collect();
+    if !tail.is_empty() {
+        accumulated.push_str(&tail);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chat_completion_messages(
-    client: &Client,
+    client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
     model: &str,
     system_prompt: &str,
     messages: &[Value],
     json_mode: bool,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&CancelSignal>,
     log_path: Option<&Path>,
 ) -> Result<String, String> {
     let base_max_tokens = if json_mode { 4096_u32 } else { 1500_u32 };
@@ -1437,55 +1573,43 @@ fn chat_completion_messages(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn chat_completion_messages_with_budget(
-    client: &Client,
+fn execute_single_completion(
+    client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
     model: &str,
     system_prompt: &str,
     messages: &[Value],
     json_mode: bool,
-    base_max_tokens: u32,
-    cancel: Option<&AtomicBool>,
+    disable_thinking: bool,
+    token_budget: u32,
+    cancel: Option<&CancelSignal>,
     log_path: Option<&Path>,
-) -> Result<String, String> {
-    if base_url == APPLE_INTELLIGENCE_SENTINEL {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("AI_ANALYSIS_CANCELED".to_owned());
-        }
-        append_ai_log(log_path, "request provider=apple_intelligence");
-        return call_apple_intelligence(system_prompt, messages);
-    }
-
-    let local_endpoint = is_local_url(base_url);
-
+) -> Result<CompletionChunk, String> {
     if is_anthropic_url(base_url) {
         let url = format!("{base_url}/messages");
-        let body = json!({
-            "model": model,
-            "max_tokens": base_max_tokens,
-            "temperature": 0.2,
-            "system": system_prompt,
-            "messages": messages,
-        });
-        let (status, body_text) = send_with_transient_retries(
-            || {
-                let mut req = client
-                    .post(&url)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&body);
-                if !api_key.is_empty() {
-                    req = req.header("x-api-key", api_key);
-                }
-                let resp = req.send().map_err(|e| format!("AI request failed: {e}"))?;
-                let status = resp.status();
-                let text = resp
-                    .text()
-                    .map_err(|e| format!("Failed to read AI response: {e}"))?;
-                Ok((status, text))
-            },
-            cancel,
-        )?;
+        let send_anthropic = |budget: u32| -> Result<(reqwest::StatusCode, String), String> {
+            let body = json!({
+                "model": model,
+                "max_tokens": budget,
+                "temperature": 0.2,
+                "system": system_prompt,
+                "messages": messages,
+            });
+            let mut headers: Vec<(&str, &str)> = vec![("anthropic-version", "2023-06-01")];
+            if !api_key.is_empty() {
+                headers.push(("x-api-key", api_key));
+            }
+            run_async_with_cancel(
+                cancel,
+                send_post_with_transient_retries(client, &url, &body, &headers, None, cancel),
+            )
+        };
+
+        let (mut status, mut body_text) = send_anthropic(token_budget)?;
+        if (status.as_u16() == 400 || status.as_u16() == 422) && token_budget > 4096 {
+            (status, body_text) = send_anthropic(4096)?;
+        }
         if !status.is_success() {
             let preview: String = body_text.chars().take(240).collect();
             append_ai_log(
@@ -1512,19 +1636,20 @@ fn chat_completion_messages_with_budget(
         let content = parsed
             .get("content")
             .ok_or_else(|| "Anthropic response missing content".to_owned())?;
-        return extract_message_text(content).ok_or_else(|| {
-            let stop_reason = parsed
-                .get("stop_reason")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            if stop_reason == "max_tokens" {
-                "AI_EMPTY_REASONING_LIMIT".to_owned()
-            } else {
-                format!("AI response returned empty text (stop_reason={stop_reason})")
-            }
+        let stop_reason = parsed
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return Ok(CompletionChunk {
+            text: extract_message_text(content),
+            raw_text: extract_message_text_raw(content),
+            truncated: stop_reason == "max_tokens",
+            has_reasoning: false,
+            parsed,
         });
     }
 
+    let local_endpoint = is_local_url(base_url);
     let url = format!("{base_url}/chat/completions");
     let reasoning_openai = is_openai_reasoning_model(base_url, model);
     let mut full_messages = Vec::with_capacity(messages.len() + 1);
@@ -1533,18 +1658,18 @@ fn chat_completion_messages_with_budget(
 
     let send_once = |with_json_format: bool,
                      with_freq_penalty: bool,
-                     disable_thinking: bool,
-                     token_budget: u32|
+                     disable_think: bool,
+                     budget: u32|
      -> Result<(reqwest::StatusCode, String), String> {
         let mut body = json!({
             "model": model,
             "messages": full_messages,
         });
         if reasoning_openai {
-            body["max_completion_tokens"] = json!(token_budget);
+            body["max_completion_tokens"] = json!(budget);
         } else {
             body["temperature"] = json!(0.2);
-            body["max_tokens"] = json!(token_budget);
+            body["max_tokens"] = json!(budget);
         }
         if with_freq_penalty && !json_mode && !reasoning_openai {
             body["frequency_penalty"] = json!(0.25);
@@ -1552,135 +1677,260 @@ fn chat_completion_messages_with_budget(
         if with_json_format && json_mode {
             body["response_format"] = json!({ "type": "json_object" });
         }
-        if disable_thinking {
+        if disable_think {
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         }
 
-        send_with_transient_retries(
-            || {
-                let mut req = client.post(&url);
-                if local_endpoint {
-                    req = req.header("connection", "close");
-                }
-                req = req.json(&body);
-                if !api_key.is_empty() {
-                    req = req.bearer_auth(api_key);
-                }
-
-                let resp = req.send().map_err(|e| format!("AI request failed: {e}"))?;
-                let status = resp.status();
-                let text = resp
-                    .text()
-                    .map_err(|e| format!("Failed to read AI response: {e}"))?;
-                Ok((status, text))
-            },
+        let headers: Vec<(&str, &str)> = if local_endpoint {
+            vec![("connection", "close")]
+        } else {
+            Vec::new()
+        };
+        run_async_with_cancel(
             cancel,
+            send_post_with_transient_retries(client, &url, &body, &headers, Some(api_key), cancel),
         )
     };
 
-    let execute_compatible = |disable_thinking: bool, token_budget: u32| -> Result<Value, String> {
-        let (mut status, mut body_text) =
-            send_once(json_mode, !json_mode, disable_thinking, token_budget)?;
-        let had_optional_params = disable_thinking || !json_mode;
-        // If optional params (frequency_penalty / chat_template_kwargs) are rejected, keep response_format first.
-        if (status.as_u16() == 400 || status.as_u16() == 422) && json_mode && disable_thinking {
-            (status, body_text) = send_once(true, false, false, token_budget)?;
+    let (mut status, mut body_text) =
+        send_once(json_mode, !json_mode, disable_thinking, token_budget)?;
+    let had_optional_params = disable_thinking || !json_mode;
+    // If optional params (frequency_penalty / chat_template_kwargs) are rejected, keep response_format first.
+    if (status.as_u16() == 400 || status.as_u16() == 422) && json_mode && disable_thinking {
+        (status, body_text) = send_once(true, false, false, token_budget)?;
+    }
+    if (status.as_u16() == 400 || status.as_u16() == 422) && (json_mode || had_optional_params) {
+        (status, body_text) = send_once(false, false, false, token_budget)?;
+    }
+    if (status.as_u16() == 400 || status.as_u16() == 422) && token_budget > 4096 {
+        let fallback_budget = if token_budget > 8192 { 8192 } else { 4096 };
+        (status, body_text) = send_once(json_mode, false, false, fallback_budget)?;
+        if (status.as_u16() == 400 || status.as_u16() == 422) && fallback_budget > 4096 {
+            (status, body_text) = send_once(false, false, false, 4096)?;
         }
-        if (status.as_u16() == 400 || status.as_u16() == 422) && (json_mode || had_optional_params)
-        {
-            (status, body_text) = send_once(false, false, false, token_budget)?;
-        }
+    }
 
-        if !status.is_success() {
-            let preview: String = body_text.chars().take(240).collect();
-            append_ai_log(
-                log_path,
-                &format!(
-                    "openai_http model={model} json_mode={json_mode} status={status} body_len={}",
-                    body_text.len()
-                ),
-            );
-            return Err(format!(
-                "AI server error (HTTP {status}): {}",
-                preview.trim()
-            ));
-        }
-        let parsed: Value = serde_json::from_str(&body_text)
-            .map_err(|e| format!("Invalid AI JSON response: {e}"))?;
-        if let Some(err_obj) = parsed.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown provider error");
-            return Err(format!("AI server error: {}", msg.trim()));
-        }
-        Ok(parsed)
-    };
-
-    // For local servers running Qwen3/thinking models, disable thinking upfront when safe, falling back on 400.
-    let mut parsed = execute_compatible(local_endpoint, base_max_tokens)?;
-    let extract_choice = |val: &Value| -> Result<Option<String>, String> {
-        let choice = val
-            .pointer("/choices/0")
-            .ok_or_else(|| "AI response missing choices[0]".to_owned())?;
-        let message = choice
+    if !status.is_success() {
+        let preview: String = body_text.chars().take(240).collect();
+        append_ai_log(
+            log_path,
+            &format!(
+                "openai_http model={model} json_mode={json_mode} status={status} body_len={}",
+                body_text.len()
+            ),
+        );
+        return Err(format!(
+            "AI server error (HTTP {status}): {}",
+            preview.trim()
+        ));
+    }
+    let parsed: Value =
+        serde_json::from_str(&body_text).map_err(|e| format!("Invalid AI JSON response: {e}"))?;
+    if let Some(err_obj) = parsed.get("error") {
+        let msg = err_obj
             .get("message")
-            .ok_or_else(|| "AI response missing choices[0].message".to_owned())?;
-        if let Some(text) = message.get("content").and_then(extract_message_text) {
-            return Ok(Some(text));
-        }
-        Ok(None)
-    };
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown provider error");
+        return Err(format!("AI server error: {}", msg.trim()));
+    }
 
-    let finish_reason = parsed
-        .pointer("/choices/0/finish_reason")
+    let choice = parsed
+        .pointer("/choices/0")
+        .ok_or_else(|| "AI response missing choices[0]".to_owned())?;
+    let message = choice
+        .get("message")
+        .ok_or_else(|| "AI response missing choices[0].message".to_owned())?;
+    let text = message.get("content").and_then(extract_message_text);
+    let raw_text = message.get("content").and_then(extract_message_text_raw);
+    let finish_reason = choice
+        .get("finish_reason")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let has_reasoning = parsed
-        .pointer("/choices/0/message/reasoning_content")
-        .or_else(|| parsed.pointer("/choices/0/message/reasoning"))
+    let has_reasoning = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
 
-    let first_text = extract_choice(&parsed)?;
-    let needs_length_retry = match (&first_text, json_mode, finish_reason) {
-        (Some(text), true, "length") => {
+    Ok(CompletionChunk {
+        text,
+        raw_text,
+        truncated: finish_reason == "length",
+        has_reasoning,
+        parsed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_completion_messages_with_budget(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    json_mode: bool,
+    base_max_tokens: u32,
+    cancel: Option<&CancelSignal>,
+    log_path: Option<&Path>,
+) -> Result<String, String> {
+    if base_url == APPLE_INTELLIGENCE_SENTINEL {
+        if cancel.is_some_and(CancelSignal::is_canceled) {
+            return Err("AI_ANALYSIS_CANCELED".to_owned());
+        }
+        append_ai_log(log_path, "request provider=apple_intelligence");
+        return call_apple_intelligence(system_prompt, messages);
+    }
+
+    let local_endpoint = is_local_url(base_url);
+    let first = execute_single_completion(
+        client,
+        base_url,
+        api_key,
+        model,
+        system_prompt,
+        messages,
+        json_mode,
+        local_endpoint,
+        base_max_tokens,
+        cancel,
+        log_path,
+    )?;
+
+    // For Markdown/text responses cut off by the token limit, seamlessly continue
+    // so long documents (and reasoning models sharing max_tokens) never truncate mid-sentence.
+    if !json_mode && first.truncated {
+        if let Some(mut accumulated) = first.text.clone() {
+            append_ai_log(
+                log_path,
+                &format!(
+                    "truncated_continue model={model} first_len={} has_reasoning={}",
+                    accumulated.len(),
+                    first.has_reasoning
+                ),
+            );
+            for step in 0..MAX_MARKDOWN_CONTINUATIONS {
+                if cancel.is_some_and(CancelSignal::is_canceled) {
+                    return Err("AI_ANALYSIS_CANCELED".to_owned());
+                }
+                let mut cont_messages = messages.to_vec();
+                cont_messages.push(json!({ "role": "assistant", "content": accumulated }));
+                cont_messages.push(json!({
+                    "role": "user",
+                    "content": "Your previous Markdown response was cut off by the output length limit. Continue seamlessly from the exact character where you stopped, preserving Markdown formatting (tables, lists, headings). Do not repeat any text already written."
+                }));
+                match execute_single_completion(
+                    client,
+                    base_url,
+                    api_key,
+                    model,
+                    system_prompt,
+                    &cont_messages,
+                    false,
+                    local_endpoint,
+                    base_max_tokens,
+                    cancel,
+                    log_path,
+                ) {
+                    Ok(next) => {
+                        let Some(piece) = next.raw_text.or(next.text) else {
+                            break;
+                        };
+                        let before_len = accumulated.len();
+                        append_continuation(&mut accumulated, &piece);
+                        if accumulated.len() == before_len || !next.truncated {
+                            break;
+                        }
+                        append_ai_log(
+                            log_path,
+                            &format!(
+                                "truncated_continue_more model={model} step={} acc_len={}",
+                                step + 1,
+                                accumulated.len()
+                            ),
+                        );
+                    }
+                    Err(err) if err == "AI_ANALYSIS_CANCELED" => return Err(err),
+                    Err(err) => {
+                        append_ai_log(
+                            log_path,
+                            &format!("truncated_continue_err model={model} err={err}"),
+                        );
+                        break;
+                    }
+                }
+            }
+            return Ok(accumulated);
+        }
+    }
+
+    let needs_json_length_retry = match (&first.text, json_mode, first.truncated) {
+        (Some(text), true, true) => {
             let cleaned = strip_think_and_fences(text);
             extract_and_parse_json_object(&cleaned).is_none()
         }
         (Some(_), _, _) => false,
-        (None, _, _) => finish_reason == "length" || has_reasoning,
+        (None, _, _) => first.truncated || first.has_reasoning,
     };
 
-    if let Some(text) = &first_text {
-        if !needs_length_retry {
+    if let Some(text) = &first.text {
+        if !needs_json_length_retry {
             return Ok(text.clone());
         }
     }
 
     // If reasoning/length exhausted the output budget or truncated JSON, retry once with a larger budget.
-    if (needs_length_retry || finish_reason == "length" || has_reasoning)
-        && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    if (needs_json_length_retry || first.truncated || first.has_reasoning)
+        && !cancel.is_some_and(CancelSignal::is_canceled)
     {
         append_ai_log(
             log_path,
             &format!(
-                "retry_budget model={model} json_mode={json_mode} finish_reason={finish_reason} has_reasoning={has_reasoning} first_len={}",
-                first_text.as_deref().map_or(0, str::len)
+                "retry_budget model={model} json_mode={json_mode} truncated={} has_reasoning={} first_len={}",
+                first.truncated,
+                first.has_reasoning,
+                first.text.as_deref().map_or(0, str::len)
             ),
         );
-        let retry_budget = base_max_tokens.saturating_mul(2).min(8192);
-        parsed = execute_compatible(true, retry_budget)?;
-        if let Some(text) = extract_choice(&parsed)? {
+        let retry_budget = base_max_tokens.saturating_mul(2).clamp(4096, 16384);
+        let retry = execute_single_completion(
+            client,
+            base_url,
+            api_key,
+            model,
+            system_prompt,
+            messages,
+            json_mode,
+            !is_anthropic_url(base_url),
+            retry_budget,
+            cancel,
+            log_path,
+        )?;
+        if let Some(text) = retry.text {
             return Ok(text);
         }
     }
 
-    if let Some(text) = first_text {
+    if let Some(text) = first.text {
         return Ok(text);
     }
 
-    let diag = diagnose_empty_openai_response(&parsed);
+    if is_anthropic_url(base_url) {
+        let stop_reason = first
+            .parsed
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return if stop_reason == "max_tokens" {
+            Err("AI_EMPTY_REASONING_LIMIT".to_owned())
+        } else {
+            Err(format!(
+                "AI response returned empty text (stop_reason={stop_reason})"
+            ))
+        };
+    }
+
+    let diag = diagnose_empty_openai_response(&first.parsed);
     append_ai_log(
         log_path,
         &format!("empty_choice model={model} json_mode={json_mode} diag={diag}"),
@@ -1716,9 +1966,15 @@ fn diagnose_empty_openai_response(parsed: &Value) -> String {
 }
 
 fn extract_message_text(value: &Value) -> Option<String> {
-    if let Some(s) = value.as_str() {
+    extract_message_text_raw(value).and_then(|s| {
         let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn extract_message_text_raw(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_owned());
     }
     if let Some(arr) = value.as_array() {
         let joined = arr
@@ -1726,8 +1982,7 @@ fn extract_message_text(value: &Value) -> Option<String> {
             .filter_map(|item| item.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n");
-        let trimmed = joined.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        return (!joined.trim().is_empty()).then_some(joined);
     }
     None
 }
@@ -1777,6 +2032,22 @@ fn strip_tag_block(text: &mut String, open_tag: &str, close_tag: &str) {
         if let Some(rel_end) = lower[start..].find(close_tag) {
             let end = start + rel_end + close_tag.len();
             text.replace_range(start..end, " ");
+        } else {
+            text.truncate(start);
+            break;
+        }
+    }
+}
+
+fn strip_tag_block_empty(text: &mut String, open_tag: &str, close_tag: &str) {
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(start) = lower.find(open_tag) else {
+            break;
+        };
+        if let Some(rel_end) = lower[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
+            text.replace_range(start..end, "");
         } else {
             text.truncate(start);
             break;
@@ -2453,7 +2724,7 @@ pub fn answer_question(
         .map(|(role, content)| json!({ "role": role, "content": content }))
         .collect();
 
-    let client = build_client(INFERENCE_TIMEOUT)?;
+    let client = build_async_client(INFERENCE_TIMEOUT)?;
     let raw = chat_completion_messages(
         &client,
         &base_url,
@@ -2605,6 +2876,20 @@ fn strip_markdown_outer_fence(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+fn build_template_user_message(
+    conversation_title: &str,
+    visual_block: &str,
+    combined_source: &str,
+    template_name: &str,
+    clean_prompt: &str,
+) -> String {
+    // Keep the transcript context as the leading prefix so multi-template runs get
+    // automatic prompt-cache hits on DeepSeek / OpenAI / Anthropic / local KV cache.
+    format!(
+        "Call title: {conversation_title}{visual_block}\n\nTranscript:\n{combined_source}\n\n---\nDocument: {template_name}\n\nInstructions:\n{clean_prompt}"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_template_markdown(
     settings: &AiSettings,
@@ -2613,13 +2898,13 @@ pub fn generate_template_markdown(
     conversation_title: &str,
     turns: &[TranscriptTurn],
     visual_context: &[String],
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&CancelSignal>,
     log_path: Option<&Path>,
 ) -> Result<(String, String), String> {
     if settings.provider == AiProvider::Disabled {
         return Err("AI provider is disabled in Settings".to_owned());
     }
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    if cancel.is_some_and(CancelSignal::is_canceled) {
         return Err("AI_ANALYSIS_CANCELED".to_owned());
     }
     let clean_prompt = template_prompt.trim();
@@ -2638,7 +2923,7 @@ pub fn generate_template_markdown(
     let api_key = runtime.api_key;
 
     let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
-    let client = build_client(Duration::from_secs(if is_local { 300 } else { 120 }))?;
+    let client = build_async_client(Duration::from_secs(if is_local { 300 } else { 150 }))?;
     let max_transcript_chars = if base_url == APPLE_INTELLIGENCE_SENTINEL {
         8_000
     } else if is_local {
@@ -2658,7 +2943,7 @@ pub fn generate_template_markdown(
     }
 
     let chunks = chunk_transcript_lines(&lines, max_transcript_chars);
-    let system_prompt = "You are a precise meeting notes assistant. Follow the user's template instructions faithfully and output clean GitHub-flavored Markdown. Preserve [MM:SS] timestamps when referencing moments in the call. Never invent facts, owners, or dates that are not present in the transcript.";
+    let system_prompt = "You are a precise meeting notes assistant. Follow the user's template instructions faithfully and output clean GitHub-flavored Markdown (including tables when requested). Preserve [MM:SS] timestamps when referencing moments in the call. Never invent facts, owners, or dates that are not present in the transcript.";
 
     let combined_source = if chunks.len() == 1 {
         chunks[0].clone()
@@ -2666,7 +2951,7 @@ pub fn generate_template_markdown(
         let mut partials = Vec::with_capacity(chunks.len());
         let map_system = "Extract all facts, decisions, tasks, feature ideas, owners, and [MM:SS] timestamps relevant to the user's instructions from this transcript segment. Output concise Markdown bullet points without omitting concrete details.";
         for (idx, chunk) in chunks.iter().enumerate() {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if cancel.is_some_and(CancelSignal::is_canceled) {
                 return Err("AI_ANALYSIS_CANCELED".to_owned());
             }
             let user_msg = format!(
@@ -2684,12 +2969,16 @@ pub fn generate_template_markdown(
         partials.join("\n\n")
     };
 
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    if cancel.is_some_and(CancelSignal::is_canceled) {
         return Err("AI_ANALYSIS_CANCELED".to_owned());
     }
 
-    let final_user_msg = format!(
-        "Call title: {conversation_title}\nDocument: {template_name}\n\nInstructions:\n{clean_prompt}{visual_block}\n\nTranscript:\n{combined_source}"
+    let final_user_msg = build_template_user_message(
+        conversation_title,
+        &visual_block,
+        &combined_source,
+        template_name,
+        clean_prompt,
     );
     let msgs = vec![json!({ "role": "user", "content": final_user_msg })];
     let raw = chat_completion_messages_with_budget(
@@ -2700,7 +2989,7 @@ pub fn generate_template_markdown(
         system_prompt,
         &msgs,
         false,
-        4096,
+        8192,
         cancel,
         log_path,
     )?;
@@ -2713,170 +3002,6 @@ pub fn generate_template_markdown(
         return Err("AI returned an empty response".to_owned());
     }
     Ok((cleaned, model))
-}
-
-#[derive(Clone, Debug)]
-pub struct TemplateBatchJob {
-    pub id: String,
-    pub name: String,
-    pub prompt: String,
-}
-
-fn parse_batch_template_sections(raw: &str, expected_ids: &[&str]) -> HashMap<String, String> {
-    let mut text = raw.to_owned();
-    strip_tag_block(&mut text, "<think>", "</think>");
-    strip_tag_block(&mut text, "<thought>", "</thought>");
-    let mut results = HashMap::new();
-    let mut cursor = 0usize;
-
-    while let Some(rel_start) = text[cursor..].find("<<<VOXI_DOC:") {
-        let tag_start = cursor + rel_start + "<<<VOXI_DOC:".len();
-        let Some(rel_close) = text[tag_start..].find(">>>") else {
-            break;
-        };
-        let raw_id = text[tag_start..tag_start + rel_close].trim();
-        let body_start = tag_start + rel_close + 3;
-
-        let next_end = text[body_start..].find("<<<END_VOXI_DOC>>>");
-        let next_doc = text[body_start..].find("<<<VOXI_DOC:");
-        let (body_end, next_cursor) = match (next_end, next_doc) {
-            (Some(e), Some(d)) if e < d => {
-                (body_start + e, body_start + e + "<<<END_VOXI_DOC>>>".len())
-            }
-            (_, Some(d)) => (body_start + d, body_start + d),
-            (Some(e), None) => (body_start + e, body_start + e + "<<<END_VOXI_DOC>>>".len()),
-            (None, None) => (text.len(), text.len()),
-        };
-
-        let body = strip_markdown_outer_fence(text[body_start..body_end].trim());
-        if !body.is_empty() {
-            if let Some(matched) = expected_ids
-                .iter()
-                .find(|id| id.eq_ignore_ascii_case(raw_id))
-            {
-                results.insert((*matched).to_owned(), body);
-            }
-        }
-        cursor = next_cursor;
-    }
-
-    results
-}
-
-/// Generates multiple template documents from a single transcript pass so users
-/// pay input tokens only once regardless of how many templates are selected.
-#[allow(clippy::too_many_arguments)]
-pub fn generate_templates_batch_markdown(
-    settings: &AiSettings,
-    jobs: &[TemplateBatchJob],
-    conversation_title: &str,
-    turns: &[TranscriptTurn],
-    visual_context: &[String],
-    cancel: Option<&AtomicBool>,
-    log_path: Option<&Path>,
-) -> Result<(HashMap<String, String>, String), String> {
-    if jobs.is_empty() {
-        return Err("No templates provided".to_owned());
-    }
-    if settings.provider == AiProvider::Disabled {
-        return Err("AI provider is disabled in Settings".to_owned());
-    }
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err("AI_ANALYSIS_CANCELED".to_owned());
-    }
-
-    let lines = format_transcript_lines(turns);
-    if lines.is_empty() {
-        return Err("Transcript is empty — transcribe the recording first".to_owned());
-    }
-
-    let runtime = resolve_ai_runtime(settings, true, true)?;
-    let base_url = runtime.base_url;
-    let model = runtime.model;
-    let api_key = runtime.api_key;
-
-    let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
-    let client = build_client(Duration::from_secs(if is_local { 360 } else { 150 }))?;
-    let max_transcript_chars = if base_url == APPLE_INTELLIGENCE_SENTINEL {
-        8_000
-    } else if is_local {
-        16_000
-    } else {
-        64_000
-    };
-
-    let mut visual_block = String::new();
-    if !visual_context.is_empty() {
-        visual_block.push_str("\n\nOn-screen context (key screenshots / OCR):\n");
-        for item in visual_context.iter().take(12) {
-            visual_block.push_str("- ");
-            visual_block.push_str(item);
-            visual_block.push('\n');
-        }
-    }
-
-    let mut specs = String::new();
-    for (idx, job) in jobs.iter().enumerate() {
-        specs.push_str(&format!(
-            "### Document {} — id=\"{}\" ({})\nInstructions:\n{}\n\n",
-            idx + 1,
-            job.id,
-            job.name,
-            job.prompt.trim()
-        ));
-    }
-
-    let chunks = chunk_transcript_lines(&lines, max_transcript_chars);
-    let combined_source = if chunks.len() == 1 {
-        chunks[0].clone()
-    } else {
-        let mut partials = Vec::with_capacity(chunks.len());
-        let map_system = "Extract all facts, decisions, tasks, roadmap items, owners, and [MM:SS] timestamps from this transcript segment so downstream documents can be compiled accurately. Output concise Markdown bullet points.";
-        for (idx, chunk) in chunks.iter().enumerate() {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                return Err("AI_ANALYSIS_CANCELED".to_owned());
-            }
-            let user_msg = format!(
-                "Call: {conversation_title}\nTranscript part {}/{}:\n{chunk}",
-                idx + 1,
-                chunks.len()
-            );
-            let msgs = vec![json!({ "role": "user", "content": user_msg })];
-            let part = chat_completion_messages_with_budget(
-                &client, &base_url, &api_key, &model, map_system, &msgs, false, 2048, cancel,
-                log_path,
-            )?;
-            partials.push(format!("### Part {}\n{}", idx + 1, part.trim()));
-        }
-        partials.join("\n\n")
-    };
-
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err("AI_ANALYSIS_CANCELED".to_owned());
-    }
-
-    let system_prompt = "You are a precise meeting notes assistant. Produce ALL requested documents in a single response in clean GitHub-flavored Markdown. Wrap EACH document strictly between <<<VOXI_DOC:ID>>> and <<<END_VOXI_DOC>>> using the exact ID given for each document. Preserve [MM:SS] timestamps and never invent facts not present in the transcript.";
-    let final_user_msg = format!(
-        "Call title: {conversation_title}\n\nDocuments to generate:\n{specs}Output format:\nFor each document, emit:\n<<<VOXI_DOC:ID>>>\n...markdown content...\n<<<END_VOXI_DOC>>>{visual_block}\n\nTranscript:\n{combined_source}"
-    );
-    let msgs = vec![json!({ "role": "user", "content": final_user_msg })];
-    let budget = (jobs.len() as u32).saturating_mul(2048).clamp(4096, 8192);
-    let raw = chat_completion_messages_with_budget(
-        &client,
-        &base_url,
-        &api_key,
-        &model,
-        system_prompt,
-        &msgs,
-        false,
-        budget,
-        cancel,
-        log_path,
-    )?;
-
-    let expected_ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
-    let parsed = parse_batch_template_sections(&raw, &expected_ids);
-    Ok((parsed, model))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2912,8 +3037,6 @@ pub enum ConfigAction {
         id: String,
     },
     SetGeneral {
-        #[serde(default)]
-        show_graph: Option<bool>,
         #[serde(default)]
         audio_feedback_enabled: Option<bool>,
         #[serde(default)]
@@ -3184,7 +3307,6 @@ pub fn apply_config_actions(
                 }
             }
             ConfigAction::SetGeneral {
-                show_graph,
                 audio_feedback_enabled,
                 autostart_enabled,
                 start_hidden,
@@ -3192,14 +3314,6 @@ pub fn apply_config_actions(
                 clear_retention,
                 ui_language,
             } => {
-                if let Some(v) = show_graph {
-                    next.show_graph = *v;
-                    changes.push(if is_en {
-                        format!("Knowledge graph: {}", if *v { "on" } else { "hidden" })
-                    } else {
-                        format!("Граф знаний: {}", if *v { "включён" } else { "скрыт" })
-                    });
-                }
                 if let Some(v) = audio_feedback_enabled {
                     next.audio_feedback_enabled = *v;
                     changes.push(if is_en {
@@ -3491,7 +3605,6 @@ pub fn apply_config_actions(
 fn build_config_state_summary(current: &crate::state::AppSettings) -> Value {
     json!({
         "ui_language": current.ui_language,
-        "show_graph": current.show_graph,
         "remove_filler_words": current.remove_filler_words,
         "audio_feedback_enabled": current.audio_feedback_enabled,
         "autostart_enabled": current.autostart_enabled,
@@ -3537,7 +3650,7 @@ fn build_config_schema_instructions(ui_language: &str) -> String {
         - {{\"action\":\"delete_template\",\"id\":\"...\"}}\n\
         - {{\"action\":\"upsert_project_rule\",\"id\":\"optional_slug\",\"name\":\"Acme\",\"enabled\":true,\"match_keywords\":[\"acme\",\"sprint\"],\"template_ids\":[\"summary\",\"tasks\",\"roadmap\"],\"export_folder\":\"/path/to/dir\",\"auto_export\":true}}\n\
         - {{\"action\":\"delete_project_rule\",\"id\":\"...\"}}\n\
-        - {{\"action\":\"set_general\",\"show_graph\":bool,\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}\n\
+        - {{\"action\":\"set_general\",\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}\n\
         - {{\"action\":\"set_speech\",\"remove_filler_words\":bool,\"model_unload_timeout_secs\":number,\"language\":\"auto\"|\"ru\"|\"en\",\"add_vocabulary\":[\"...\"],\"remove_vocabulary\":[\"...\"]}}\n\
         - {{\"action\":\"set_screen\",\"mode\":\"off\"|\"manual\"|\"auto\",\"scope\":\"active_window\"|\"display\",\"max_dimension\":1920|2560|3840,\"ocr_enabled\":bool,\"auto_link_ai\":bool,\"add_excluded_apps\":[\"...\"],\"remove_excluded_apps\":[\"...\"]}}\n\
         - {{\"action\":\"set_ai\",\"auto_analyze\":bool,\"auto_title\":bool,\"export_folder\":\"/path\",\"auto_export_notes\":bool}}\n\
@@ -3589,7 +3702,7 @@ printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"
 - `{{\"action\":\"delete_template\",\"id\":\"...\"}}`\n\
 - `{{\"action\":\"upsert_project_rule\",\"id\":\"optional_slug\",\"name\":\"Acme\",\"enabled\":true,\"match_keywords\":[\"acme\",\"sprint\"],\"template_ids\":[\"summary\",\"tasks\",\"roadmap\"],\"export_folder\":\"/path/to/meetings\",\"auto_export\":true}}`\n\
 - `{{\"action\":\"delete_project_rule\",\"id\":\"...\"}}`\n\
-- `{{\"action\":\"set_general\",\"show_graph\":bool,\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}`\n\
+- `{{\"action\":\"set_general\",\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}`\n\
 - `{{\"action\":\"set_speech\",\"remove_filler_words\":bool,\"model_unload_timeout_secs\":number,\"language\":\"auto\"|\"ru\"|\"en\",\"add_vocabulary\":[\"...\"],\"remove_vocabulary\":[\"...\"]}}`\n\
 - `{{\"action\":\"set_screen\",\"mode\":\"off\"|\"manual\"|\"auto\",\"scope\":\"active_window\"|\"display\",\"max_dimension\":1920|2560|3840,\"ocr_enabled\":bool,\"auto_link_ai\":bool,\"add_excluded_apps\":[\"...\"],\"remove_excluded_apps\":[\"...\"]}}`\n\
 - `{{\"action\":\"set_ai\",\"auto_analyze\":bool,\"auto_title\":bool,\"export_folder\":\"/path\",\"auto_export_notes\":bool}}`\n\n\
@@ -3618,7 +3731,7 @@ printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"
 - `{{\"action\":\"delete_template\",\"id\":\"...\"}}`\n\
 - `{{\"action\":\"upsert_project_rule\",\"id\":\"optional_slug\",\"name\":\"Acme\",\"enabled\":true,\"match_keywords\":[\"acme\",\"спринт\"],\"template_ids\":[\"summary\",\"tasks\",\"roadmap\"],\"export_folder\":\"/path/to/meetings\",\"auto_export\":true}}`\n\
 - `{{\"action\":\"delete_project_rule\",\"id\":\"...\"}}`\n\
-- `{{\"action\":\"set_general\",\"show_graph\":bool,\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}`\n\
+- `{{\"action\":\"set_general\",\"audio_feedback_enabled\":bool,\"autostart_enabled\":bool,\"start_hidden\":bool,\"retention_days\":number,\"clear_retention\":bool,\"ui_language\":\"ru\"|\"en\"}}`\n\
 - `{{\"action\":\"set_speech\",\"remove_filler_words\":bool,\"model_unload_timeout_secs\":number,\"language\":\"auto\"|\"ru\"|\"en\",\"add_vocabulary\":[\"...\"],\"remove_vocabulary\":[\"...\"]}}`\n\
 - `{{\"action\":\"set_screen\",\"mode\":\"off\"|\"manual\"|\"auto\",\"scope\":\"active_window\"|\"display\",\"max_dimension\":1920|2560|3840,\"ocr_enabled\":bool,\"auto_link_ai\":bool,\"add_excluded_apps\":[\"...\"],\"remove_excluded_apps\":[\"...\"]}}`\n\
 - `{{\"action\":\"set_ai\",\"auto_analyze\":bool,\"auto_title\":bool,\"export_folder\":\"/path\",\"auto_export_notes\":bool}}`\n\n\
@@ -3698,7 +3811,7 @@ pub fn propose_settings_patch(
     let api_key = runtime.api_key;
 
     let is_local = base_url == APPLE_INTELLIGENCE_SENTINEL || is_local_url(&base_url);
-    let client = build_client(Duration::from_secs(if is_local { 180 } else { 90 }))?;
+    let client = build_async_client(Duration::from_secs(if is_local { 180 } else { 90 }))?;
 
     let state_summary = build_config_state_summary(current);
     let system_prompt = build_config_schema_instructions(ui_language);
@@ -4033,21 +4146,56 @@ mod tests {
     }
 
     #[test]
-    fn parses_batched_template_markdown_sections() {
-        let raw = r#"<think>organizing docs</think>
-<<<VOXI_DOC:summary>>>
-## Overview
-Discussed release milestones [01:15].
-<<<END_VOXI_DOC>>>
+    fn continuation_appends_cleanly_without_losing_spaces_or_duplicating_overlap() {
+        let mut acc = "## Сигналы\n- **Что осталось неяс".to_owned();
+        append_continuation(&mut acc, "ным:** зарплата и команда.\n- Второй пункт.");
+        assert_eq!(
+            acc,
+            "## Сигналы\n- **Что осталось неясным:** зарплата и команда.\n- Второй пункт."
+        );
 
-<<<VOXI_DOC:tasks>>>
-- [ ] Ship v0.5.0 [02:30]
-<<<END_VOXI_DOC>>>"#;
-        let parsed = parse_batch_template_sections(raw, &["summary", "tasks", "roadmap"]);
-        assert_eq!(parsed.len(), 2);
-        assert!(parsed["summary"].contains("Discussed release milestones"));
-        assert!(parsed["tasks"].contains("Ship v0.5.0"));
-        assert!(!parsed.contains_key("roadmap"));
+        let mut acc2 = "Обработка платежей: listener, Kafka, подтверждения".to_owned();
+        append_continuation(&mut acc2, " и откат блоков.");
+        assert_eq!(
+            acc2,
+            "Обработка платежей: listener, Kafka, подтверждения и откат блоков."
+        );
+
+        let mut acc3 = "Текст обрезался прямо вот тут".to_owned();
+        append_continuation(
+            &mut acc3,
+            "<think>думаю</think>\nпрямо вот тут и пошёл дальше.",
+        );
+        assert_eq!(acc3, "Текст обрезался прямо вот тут и пошёл дальше.");
+    }
+
+    #[test]
+    fn template_prompt_keeps_transcript_prefix_stable_across_templates() {
+        let a =
+            build_template_user_message("Interview", "", "[00:01] You: Hi", "Summary", "Prompt A");
+        let b =
+            build_template_user_message("Interview", "", "[00:01] You: Hi", "Debrief", "Prompt B");
+        let shared = "Call title: Interview\n\nTranscript:\n[00:01] You: Hi\n\n---\n";
+        assert!(a.starts_with(shared));
+        assert!(b.starts_with(shared));
+    }
+
+    #[test]
+    fn cancel_signal_aborts_pending_async_work_immediately() {
+        let signal = std::sync::Arc::new(CancelSignal::new());
+        let trigger = std::sync::Arc::clone(&signal);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let res: Result<(), String> = run_async_with_cancel(Some(&signal), async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        });
+        handle.join().unwrap();
+        assert_eq!(res.unwrap_err(), "AI_ANALYSIS_CANCELED");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

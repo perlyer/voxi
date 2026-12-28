@@ -3,7 +3,6 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import {
   buildDemoAskAnswer,
-  buildDemoGraph,
   buildDemoState,
   getDemoPreset,
 } from "./demo";
@@ -19,8 +18,6 @@ import {
   type AskHistoryTurn,
   type AudioInputDevice,
   type DesktopViewState,
-  type EntityKind,
-  type KnowledgeGraphView,
   type LocalAiProbe,
   type ModelId,
   type ObsidianExportResult,
@@ -100,6 +97,21 @@ export function deleteAiNote(
   return invoke<DesktopViewState>("delete_ai_note", {
     conversationId,
     noteId,
+  });
+}
+
+export function updateAiNote(
+  conversationId: string,
+  noteId: string,
+  markdown: string,
+): Promise<DesktopViewState> {
+  if (getDemoPreset() !== null) {
+    return getState();
+  }
+  return invoke<DesktopViewState>("update_ai_note", {
+    conversationId,
+    noteId,
+    markdown,
   });
 }
 
@@ -446,11 +458,13 @@ export function copyAnalysis(): Promise<void> {
   return invoke<void>("copy_analysis");
 }
 
-export function copyFullNote(): Promise<void> {
+export function copyFullNote(noteId?: string): Promise<void> {
   if (getDemoPreset() !== null) {
     return Promise.resolve();
   }
-  return invoke<void>("copy_full_note");
+  return invoke<void>("copy_full_note", {
+    noteId: typeof noteId === "string" && noteId.trim() ? noteId : null,
+  });
 }
 
 export function copyResultPath(kind: ResultPathKind): Promise<void> {
@@ -608,19 +622,6 @@ export function openExternalUrl(url: string): Promise<void> {
     return Promise.resolve();
   }
   return invoke<void>("open_external_url", { url });
-}
-
-export function getKnowledgeGraph(
-  query?: string,
-  entityKind?: EntityKind | null,
-): Promise<KnowledgeGraphView> {
-  if (getDemoPreset() !== null) {
-    return Promise.resolve(buildDemoGraph(query, entityKind));
-  }
-  return invoke<KnowledgeGraphView>("get_knowledge_graph", {
-    query: query?.trim() ? query.trim() : null,
-    entityKind: entityKind ?? null,
-  });
 }
 
 export function askVoxi(

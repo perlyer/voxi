@@ -53,10 +53,6 @@ fn opens_zero_config_and_persists_settings_and_redacted_diagnostics() {
     assert_eq!(view.settings.ai.model, "gpt-4o-mini");
     assert!(view.settings.ai.auto_analyze);
 
-    let g = reopened.knowledge_graph(None, None);
-    assert!(g.conversations.is_empty());
-    assert!(g.entities.is_empty());
-
     // Storage listing & selective deletion.
     let model_file = dir
         .path()

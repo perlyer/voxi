@@ -55,7 +55,6 @@ function sampleState(overrides: Partial<DesktopViewState> = {}): DesktopViewStat
     analysis: null,
     audio_base_url: null,
     audio_tracks: { microphone: false, system: false },
-    related_recordings: [],
     analyzing_conversation_id: null,
     error_message: null,
     ...overrides,

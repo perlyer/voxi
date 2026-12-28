@@ -27,8 +27,6 @@ import {
   IconChevronRight,
   IconClose,
   IconCpu,
-  IconGraph,
-  IconList,
   IconOpenAi,
   IconRecordDot,
   IconSber,
@@ -45,7 +43,6 @@ export interface LibrarySidebarProps {
   newRecordingPending: boolean;
   selectionLocked: boolean;
   searchInputRef?: RefObject<HTMLInputElement>;
-  onChangeView: (view: SidebarView) => void;
   onToggleAsk: () => void;
   onSelectRecording: (conversationId: string) => void;
   onRenameRecording: (conversationId: string, title: string | null) => void;
@@ -70,7 +67,6 @@ export function LibrarySidebar({
   newRecordingPending,
   selectionLocked,
   searchInputRef,
-  onChangeView,
   onToggleAsk,
   onSelectRecording,
   onRenameRecording,
@@ -112,7 +108,6 @@ export function LibrarySidebar({
   );
   asrItemRefs.current.length = installedAsrModels.length + 1;
   const activeEngine = view.settings.asr_engine ?? "universal";
-  const showGraph = view.settings.show_graph !== false;
 
   const totalBytes = view.recordings.reduce(
     (sum, r) => sum + r.storage_bytes,
@@ -396,32 +391,6 @@ export function LibrarySidebar({
             </div>,
             document.body,
           )}
-        {showGraph && (
-          <div className="library-mode-switch" role="tablist" aria-label={s.sidebarLabel}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === "library"}
-              className={`library-mode-btn${activeView === "library" ? " is-active" : ""}`}
-              disabled={selectionLocked}
-              onClick={() => onChangeView("library")}
-            >
-              <IconList />
-              <span>{s.viewRecordings}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === "graph"}
-              className={`library-mode-btn${activeView === "graph" ? " is-active" : ""}`}
-              disabled={selectionLocked}
-              onClick={() => onChangeView("graph")}
-            >
-              <IconGraph />
-              <span>{s.viewGraph}</span>
-            </button>
-          </div>
-        )}
       </header>
 
       {view.recordings.length > 0 && (

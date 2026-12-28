@@ -1,7 +1,6 @@
 import type {
   AiProvider,
   AsrEngine,
-  EntityKind,
   ModelId,
   ResultPathKind,
 } from "./model";
@@ -80,7 +79,6 @@ export interface UiStrings {
     sidebarLabel: string;
     recordingsLabel: string;
     viewRecordings: string;
-    viewGraph: string;
     askVoxi: string;
     asrMenuLabel: string;
     asrMenuEmpty: string;
@@ -306,6 +304,20 @@ export interface UiStrings {
     templatesDeleteNoteConfirm: string;
     templatesRegenerateNote: string;
     templatesEmptyHint: string;
+    templatesQuickHint: string;
+    templatesEditNote: string;
+    templatesSaveNote: string;
+    templatesCancelEdit: string;
+    templatesEditHint: string;
+    templatesNoteSaved: string;
+    templatesTasksProgress: (done: number, total: number) => string;
+    templatesOutlineLabel: string;
+    templatesMultiSelect: string;
+    templatesSingleClickMode: string;
+    templatesRunDefaultsBtn: (count: number) => string;
+    templatesCustomQuickPlaceholder: string;
+    templatesCustomRunBtn: string;
+    templatesCopyMarkdown: string;
     renameSpeakerHint: string;
     renameSpeakerInlineHint: string;
     renameSpeakerSave: string;
@@ -331,8 +343,6 @@ export interface UiStrings {
     analysisActionsHeading: string;
     analysisNoActions: string;
     analysisEntitiesHeading: string;
-    relatedCallsHeading: string;
-    openRelatedCall: string;
     jumpPlayTurn: string;
     playerLabel: string;
     play: string;
@@ -418,8 +428,6 @@ export interface UiStrings {
     shortcutRecordPrompt: string;
     shortcutResetBtn: string;
     duplicateShortcutWarning: (combo: string) => string;
-    showGraphLabel: string;
-    showGraphHint: string;
     autostartLabel: string;
     startHiddenLabel: string;
     audioFeedbackLabel: string;
@@ -628,39 +636,6 @@ export interface UiStrings {
     diagnosticsHeading: string;
     diagnosticsDesc: string;
   };
-  graph: {
-    screenLabel: string;
-    title: string;
-    subtitle: string;
-    searchPlaceholder: string;
-    clearSearch: string;
-    allKinds: string;
-    entityKindLabels: Record<EntityKind, string>;
-    statsSummary: (calls: number, entities: number, links: number) => string;
-    emptyTitle: string;
-    emptyCopy: string;
-    noMatchesTitle: string;
-    noMatchesCopy: string;
-    zoomIn: string;
-    zoomOut: string;
-    resetView: string;
-    closeInspector: string;
-    entityChronicleHeading: string;
-    mentionsCount: (n: number) => string;
-    conversationHeading: string;
-    openRecording: string;
-    relatedCallsHeading: string;
-    entitiesInCallHeading: string;
-    noSummaryYet: string;
-    reasonSharedEntities: string;
-    reasonSemantic: string;
-    hideUnanalyzed: string;
-    analyzeFromGraph: string;
-    analyzingFromGraph: string;
-    batchAnalyzeBtn: (count: number) => string;
-    batchProgressText: (completed: number, total: number, title?: string | null) => string;
-    batchCancelBtn: string;
-  };
   ask: {
     screenLabel: string;
     title: string;
@@ -708,7 +683,6 @@ const RU: UiStrings = {
     sidebarLabel: "Библиотека записей",
     recordingsLabel: "Записи",
     viewRecordings: "Записи",
-    viewGraph: "Граф",
     askVoxi: "Спроси Voxi",
     asrMenuLabel: "Выбор модели распознавания",
     asrMenuEmpty: "Нет загруженных моделей",
@@ -971,6 +945,22 @@ const RU: UiStrings = {
     templatesRegenerateNote: "Обновить документ",
     templatesEmptyHint:
       "Выберите один или несколько шаблонов (например, Саммари + Таск-лист + Roadmap) или напишите свой запрос.",
+    templatesQuickHint:
+      "Нажмите на шаблон, чтобы сразу получить Markdown-разбор, или введите свой запрос ниже.",
+    templatesEditNote: "Редактировать",
+    templatesSaveNote: "Сохранить",
+    templatesCancelEdit: "Отмена",
+    templatesEditHint: "⌘Enter — сохранить · Esc — отмена",
+    templatesNoteSaved: "Заметка сохранена",
+    templatesTasksProgress: (done, total) => `${done}/${total} задач`,
+    templatesOutlineLabel: "Разделы заметки",
+    templatesMultiSelect: "Выбрать несколько",
+    templatesSingleClickMode: "Запуск в 1 клик",
+    templatesRunDefaultsBtn: (count) => `Запустить базовые (${count})`,
+    templatesCustomQuickPlaceholder:
+      "Свой запрос по звонку (например: «Составь follow-up письмо» или «Выпиши риски»)…",
+    templatesCustomRunBtn: "Запустить",
+    templatesCopyMarkdown: "Копировать .md",
     renameSpeakerHint: "Нажмите на имя спикера, чтобы переименовать во всей записи",
     renameSpeakerInlineHint: "Enter — сохранить · Esc — отмена",
     renameSpeakerSave: "Сохранить имя",
@@ -998,8 +988,6 @@ const RU: UiStrings = {
     analysisActionsHeading: "Договорённости и задачи",
     analysisNoActions: "Явных поручений не выделено.",
     analysisEntitiesHeading: "Проекты, люди и темы",
-    relatedCallsHeading: "Связанные звонки",
-    openRelatedCall: "Открыть",
     jumpPlayTurn: "Слушать с этого момента",
     playerLabel: "Аудиоплеер записи",
     play: "Воспроизвести",
@@ -1130,8 +1118,6 @@ const RU: UiStrings = {
     shortcutRecordPrompt: "Нажмите клавиши…",
     shortcutResetBtn: "Сбросить стандартные",
     duplicateShortcutWarning: (combo) => `Комбинация ${combo} уже используется для другого действия`,
-    showGraphLabel: "Показывать граф знаний",
-    showGraphHint: "Скрывает вкладку «Граф» в сайдбаре и блок связанных звонков.",
     autostartLabel: "Запускать при входе в систему",
     startHiddenLabel: "Запускать свёрнутым в трей",
     audioFeedbackLabel: "Звуковой сигнал старта и стопа записи",
@@ -1370,47 +1356,6 @@ const RU: UiStrings = {
     diagnosticsHeading: "Диагностический отчёт",
     diagnosticsDesc: "Копирует обезличенную сводку о системе и ошибках в буфер обмена.",
   },
-  graph: {
-    screenLabel: "Граф разговоров",
-    title: "Граф знаний и памяти",
-    subtitle: "Связи между созвонами, проектами, людьми и темами",
-    searchPlaceholder: "Поиск по графу…",
-    clearSearch: "Сбросить поиск",
-    allKinds: "Все",
-    entityKindLabels: {
-      project: "Проекты",
-      person: "Люди",
-      company: "Компании",
-      topic: "Темы",
-    },
-    statsSummary: (calls, entities, links) =>
-      `${calls} созвонов · ${entities} сущностей · ${links} связей`,
-    emptyTitle: "Граф пока пуст",
-    emptyCopy:
-      "Запишите или проанализируйте несколько созвонов, чтобы Voxi собрал карту проектов, людей и тем.",
-    noMatchesTitle: "Ничего не найдено",
-    noMatchesCopy: "Попробуйте другой запрос или снимите фильтр по категории.",
-    zoomIn: "Приблизить",
-    zoomOut: "Отдалить",
-    resetView: "Сбросить масштаб",
-    closeInspector: "Закрыть карточку",
-    entityChronicleHeading: "Хроника по созвонам",
-    mentionsCount: (n) => `${n} упом.`,
-    conversationHeading: "Созвон в графе",
-    openRecording: "Открыть запись",
-    relatedCallsHeading: "Связанные звонки",
-    entitiesInCallHeading: "Упомянутые сущности",
-    noSummaryYet: "ИИ-разбор для этой записи ещё не запускался.",
-    reasonSharedEntities: "Общие темы и сущности",
-    reasonSemantic: "Смысловая связь (ИИ)",
-    hideUnanalyzed: "Скрыть неразобранные",
-    analyzeFromGraph: "Разобрать с ИИ",
-    analyzingFromGraph: "Анализ…",
-    batchAnalyzeBtn: (count) => `Разобрать все (${count})`,
-    batchProgressText: (completed, total, title) =>
-      title ? `ИИ-разбор: ${completed} из ${total} · ${title}` : `ИИ-разбор: ${completed} из ${total}`,
-    batchCancelBtn: "Остановить",
-  },
   ask: {
     screenLabel: "Спроси Voxi",
     title: "Спроси Voxi",
@@ -1462,7 +1407,6 @@ const EN: UiStrings = {
     sidebarLabel: "Recordings library",
     recordingsLabel: "Recordings",
     viewRecordings: "Calls",
-    viewGraph: "Graph",
     askVoxi: "Ask Voxi",
     asrMenuLabel: "Select speech model",
     asrMenuEmpty: "No models installed yet",
@@ -1726,6 +1670,22 @@ const EN: UiStrings = {
     templatesRegenerateNote: "Regenerate document",
     templatesEmptyHint:
       "Pick one or more templates (e.g. Summary + Tasks + Roadmap) or write a custom prompt.",
+    templatesQuickHint:
+      "Click any template for an instant Markdown note, or type a custom recipe below.",
+    templatesEditNote: "Edit",
+    templatesSaveNote: "Save",
+    templatesCancelEdit: "Cancel",
+    templatesEditHint: "⌘Enter to save · Esc to cancel",
+    templatesNoteSaved: "Note saved",
+    templatesTasksProgress: (done, total) => `${done}/${total} tasks`,
+    templatesOutlineLabel: "Note sections",
+    templatesMultiSelect: "Select multiple",
+    templatesSingleClickMode: "1-click mode",
+    templatesRunDefaultsBtn: (count) => `Run defaults (${count})`,
+    templatesCustomQuickPlaceholder:
+      "Ask a custom recipe for this call (e.g. “Draft a follow-up email” or “List open risks”)…",
+    templatesCustomRunBtn: "Run",
+    templatesCopyMarkdown: "Copy .md",
     renameSpeakerHint: "Click a speaker name to rename across this recording",
     renameSpeakerInlineHint: "Enter to save · Esc to cancel",
     renameSpeakerSave: "Save name",
@@ -1753,8 +1713,6 @@ const EN: UiStrings = {
     analysisActionsHeading: "Action Items",
     analysisNoActions: "No explicit action items detected.",
     analysisEntitiesHeading: "Projects, People & Topics",
-    relatedCallsHeading: "Related Calls",
-    openRelatedCall: "Open",
     jumpPlayTurn: "Play from this moment",
     playerLabel: "Recording audio player",
     play: "Play",
@@ -1885,8 +1843,6 @@ const EN: UiStrings = {
     shortcutRecordPrompt: "Press keys…",
     shortcutResetBtn: "Reset defaults",
     duplicateShortcutWarning: (combo) => `Shortcut ${combo} is already assigned to another action`,
-    showGraphLabel: "Show Knowledge Graph",
-    showGraphHint: "Hides the Graph tab in the sidebar and Related Calls in transcripts.",
     autostartLabel: "Launch at login",
     startHiddenLabel: "Start minimized to tray",
     audioFeedbackLabel: "Play sound on recording start/stop",
@@ -2124,47 +2080,6 @@ const EN: UiStrings = {
     envAllGood: "Everything looks good — no issues detected.",
     diagnosticsHeading: "Diagnostics Report",
     diagnosticsDesc: "Copy a redacted system & error summary to your clipboard.",
-  },
-  graph: {
-    screenLabel: "Knowledge graph",
-    title: "Conversation Knowledge Graph",
-    subtitle: "Connections across calls, projects, people, and topics",
-    searchPlaceholder: "Search graph…",
-    clearSearch: "Clear search",
-    allKinds: "All",
-    entityKindLabels: {
-      project: "Projects",
-      person: "People",
-      company: "Companies",
-      topic: "Topics",
-    },
-    statsSummary: (calls, entities, links) =>
-      `${calls} calls · ${entities} entities · ${links} links`,
-    emptyTitle: "Knowledge graph is empty",
-    emptyCopy:
-      "Record or analyze a few calls so Voxi can map projects, people, and recurring topics.",
-    noMatchesTitle: "No matching nodes",
-    noMatchesCopy: "Try a different query or clear the category filter.",
-    zoomIn: "Zoom in",
-    zoomOut: "Zoom out",
-    resetView: "Reset view",
-    closeInspector: "Close panel",
-    entityChronicleHeading: "Chronicle Across Calls",
-    mentionsCount: (n) => `${n} mentions`,
-    conversationHeading: "Call in Graph",
-    openRecording: "Open Recording",
-    relatedCallsHeading: "Connected Calls",
-    entitiesInCallHeading: "Entities in Call",
-    noSummaryYet: "AI summary has not been generated for this recording yet.",
-    reasonSharedEntities: "Shared topics & entities",
-    reasonSemantic: "Semantic link (AI)",
-    hideUnanalyzed: "Hide unanalyzed",
-    analyzeFromGraph: "Analyze with AI",
-    analyzingFromGraph: "Analyzing…",
-    batchAnalyzeBtn: (count) => `Analyze all (${count})`,
-    batchProgressText: (completed, total, title) =>
-      title ? `AI batch: ${completed} of ${total} · ${title}` : `AI batch: ${completed} of ${total}`,
-    batchCancelBtn: "Stop",
   },
   ask: {
     screenLabel: "Ask Voxi",

@@ -20,6 +20,7 @@ export type PendingAction =
   | "re_transcribe"
   | "analyze"
   | "delete_ai_note"
+  | "update_ai_note"
   | "batch"
   | "rename_speaker"
   | "llama"
@@ -58,6 +59,11 @@ export interface UseDesktopStateResult {
     customTitle?: string | null,
   ) => void;
   deleteAiNote: (conversationId: string, noteId: string) => Promise<boolean>;
+  updateAiNote: (
+    conversationId: string,
+    noteId: string,
+    markdown: string,
+  ) => Promise<boolean>;
   cancelAnalysis: () => void;
   batchAnalyzeUnanalyzed: (preset?: AnalysisPreset | null) => void;
   cancelBatch: () => void;
@@ -70,7 +76,7 @@ export interface UseDesktopStateResult {
   deleteRecording: (conversationId: string) => void;
   copyTranscript: (conversationId?: string) => void;
   copyAnalysis: () => void;
-  copyFullNote: () => void;
+  copyFullNote: (noteId?: string) => void;
   copyResultPath: (kind: ResultPathKind) => void;
   openResultFolder: (conversationId?: string) => void;
   updateSettings: (settings: AppSettings, options?: { silent?: boolean }) => Promise<boolean>;
@@ -359,6 +365,12 @@ export function useDesktopState(): UseDesktopStateResult {
       ),
     deleteAiNote: (id, noteId) =>
       runAction("delete_ai_note", () => api.deleteAiNote(id, noteId), applyRaw),
+    updateAiNote: (id, noteId, markdown) =>
+      runAction(
+        "update_ai_note",
+        () => api.updateAiNote(id, noteId, markdown),
+        applyRaw,
+      ),
     cancelAnalysis: () => {
       void api.cancelAnalysis().then(applyRaw).catch(reportAsyncError);
     },
@@ -401,10 +413,14 @@ export function useDesktopState(): UseDesktopStateResult {
       void runAction("copy_analysis", api.copyAnalysis, () => {
         showNotice(getStrings(langRef.current).notices.analysisCopied);
       }),
-    copyFullNote: () =>
-      void runAction("copy_analysis", api.copyFullNote, () => {
-        showNotice(getStrings(langRef.current).notices.fullNoteCopied);
-      }),
+    copyFullNote: (noteId) =>
+      void runAction(
+        "copy_analysis",
+        () => api.copyFullNote(noteId),
+        () => {
+          showNotice(getStrings(langRef.current).notices.fullNoteCopied);
+        },
+      ),
     copyResultPath: (kind) =>
       void runAction("copy_path", () => api.copyResultPath(kind), () => {
         setPathCopyFlashKey((k) => k + 1);

@@ -36,10 +36,10 @@ use voxi_whisper::{
 };
 
 use crate::{
-    ai::{self, AiProvider, AiSettings, AnalysisPreset, AskAnswer, AskHistoryTurn},
+    ai::{self, AiProvider, AiSettings, AnalysisPreset, AskAnswer, AskHistoryTurn, CancelSignal},
     audio_stream::AudioStreamServer,
     capture::PlatformCaptureAdapter,
-    graph::{self, KnowledgeGraphView, ObsidianExportResult, RelatedRecordingSummary},
+    graph::{self, ObsidianExportResult},
     llama::{self, LlamaServerManager, LlamaStatusView},
     platform,
 };
@@ -147,8 +147,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub retention_days: Option<u32>,
     #[serde(default = "default_true")]
-    pub show_graph: bool,
-    #[serde(default = "default_true")]
     pub show_whats_new_on_update: bool,
     #[serde(default)]
     pub last_seen_version: Option<String>,
@@ -191,7 +189,6 @@ impl Default for AppSettings {
             start_hidden: false,
             audio_feedback_enabled: true,
             retention_days: None,
-            show_graph: true,
             show_whats_new_on_update: true,
             last_seen_version: None,
             post_transcription_hook_enabled: false,
@@ -308,7 +305,6 @@ pub struct DesktopViewState {
     pub screenshots: Vec<ScreenshotEntry>,
     pub audio_base_url: Option<String>,
     pub audio_tracks: AudioTracksAvailability,
-    pub related_recordings: Vec<RelatedRecordingSummary>,
     pub analyzing_conversation_id: Option<String>,
     pub analysis_stage: Option<String>,
     pub batch_progress: Option<BatchProgressView>,
@@ -519,7 +515,7 @@ pub struct AppBackend {
     emitter: Arc<dyn StateEmitter>,
     db: Mutex<Connection>,
     settings: Mutex<AppSettings>,
-    settings_mtime: Mutex<Option<SystemTime>>,
+    settings_fingerprint: Mutex<Option<(SystemTime, u64)>>,
     settings_write_lock: Mutex<()>,
     snapshot_emit_lock: Mutex<()>,
     analysis_claim_lock: Mutex<()>,
@@ -534,12 +530,14 @@ pub struct AppBackend {
     start_instant: Instant,
     download_cancel: Arc<AtomicBool>,
     download_progress: Mutex<Option<DownloadProgress>>,
-    batch_cancel: Arc<AtomicBool>,
+    batch_cancel: Arc<CancelSignal>,
+    batch_run_id: AtomicU64,
     batch_progress: Mutex<Option<BatchProgressView>>,
     processing: Mutex<Option<ProcessingStatusView>>,
     analyzing_id: Mutex<Option<String>>,
     analysis_stage: Mutex<Option<String>>,
-    analysis_cancel: Arc<AtomicBool>,
+    analysis_cancel: Arc<CancelSignal>,
+    analysis_run_id: AtomicU64,
     selected_id: Mutex<Option<String>>,
     pending_vad_markers: Mutex<HashMap<String, Vec<VadSpeechMarker>>>,
     last_error: Mutex<Option<String>>,
@@ -609,7 +607,7 @@ impl AppBackend {
             &data_root.join(RECORDINGS_DIR),
             &settings.ui_language,
         )?;
-        let settings_mtime = fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
+        let settings_fingerprint = read_file_fingerprint(&settings_path);
         let universal_manager = UniversalAsrManager::new(settings.model_unload_timeout_secs);
         let cached_preflight = assets.run_preflight(
             settings.asr_engine,
@@ -634,7 +632,7 @@ impl AppBackend {
             emitter,
             db: Mutex::new(conn),
             settings: Mutex::new(settings),
-            settings_mtime: Mutex::new(settings_mtime),
+            settings_fingerprint: Mutex::new(settings_fingerprint),
             settings_write_lock: Mutex::new(()),
             snapshot_emit_lock: Mutex::new(()),
             analysis_claim_lock: Mutex::new(()),
@@ -649,12 +647,14 @@ impl AppBackend {
             start_instant,
             download_cancel: Arc::new(AtomicBool::new(false)),
             download_progress: Mutex::new(None),
-            batch_cancel: Arc::new(AtomicBool::new(false)),
+            batch_cancel: Arc::new(CancelSignal::new()),
+            batch_run_id: AtomicU64::new(0),
             batch_progress: Mutex::new(None),
             processing: Mutex::new(None),
             analyzing_id: Mutex::new(None),
             analysis_stage: Mutex::new(None),
-            analysis_cancel: Arc::new(AtomicBool::new(false)),
+            analysis_cancel: Arc::new(CancelSignal::new()),
+            analysis_run_id: AtomicU64::new(0),
             selected_id: Mutex::new(None),
             pending_vad_markers: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
@@ -700,17 +700,53 @@ impl AppBackend {
         });
     }
 
-    fn sync_external_settings_if_changed(&self) {
+    /// Watches `settings.json` for external updates (for example via `Voxi --mcp`)
+    /// so new templates, project rules, and flags appear in the open UI immediately
+    /// without restarting the application.
+    pub fn start_settings_watcher(backend: &Arc<Self>) {
+        let weak = Arc::downgrade(backend);
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(1500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(backend) = weak.upgrade() else {
+                    break;
+                };
+                if lock_or_recover(&backend.active_recording).is_some() {
+                    continue;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    backend.sync_external_settings_and_emit();
+                })
+                .await;
+            }
+        });
+    }
+
+    pub fn sync_external_settings_and_emit(&self) -> bool {
+        if lock_or_recover(&self.active_recording).is_some() {
+            return false;
+        }
+        if self.sync_external_settings_if_changed() {
+            self.emit_current();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_external_settings_if_changed(&self) -> bool {
         let path = self.data_root.join(SETTINGS_FILE);
-        let disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let disk_fp = read_file_fingerprint(&path);
         let reloaded_opt = {
-            let mut tracked = lock_or_recover(&self.settings_mtime);
-            if disk_mtime.is_some() && *tracked != disk_mtime {
+            let mut tracked = lock_or_recover(&self.settings_fingerprint);
+            if disk_fp.is_some() && *tracked != disk_fp {
                 let reloaded = load_settings(&path);
                 self.universal_manager
                     .set_unload_timeout_secs(reloaded.model_unload_timeout_secs);
                 *lock_or_recover(&self.settings) = reloaded.clone();
-                *tracked = disk_mtime;
+                *tracked = disk_fp;
                 Some(reloaded)
             } else {
                 None
@@ -726,7 +762,18 @@ impl AppBackend {
             *lock_or_recover(&self.cached_preflight) = preflight;
             *lock_or_recover(&self.cached_llama_bin) =
                 llama::find_llama_server_binary(&self.data_root);
+            true
+        } else {
+            false
         }
+    }
+
+    fn is_active_analysis_run(&self, run_id: u64) -> bool {
+        self.analysis_run_id.load(Ordering::Acquire) == run_id
+    }
+
+    fn is_active_batch_run(&self, run_id: u64) -> bool {
+        self.batch_run_id.load(Ordering::Acquire) == run_id
     }
 
     fn invalidate_recordings_cache(&self) {
@@ -843,63 +890,45 @@ impl AppBackend {
             )
         };
 
-        let (
-            turns,
-            recording_title,
-            analysis,
-            notes,
-            screenshots,
-            audio_tracks,
-            related_recordings,
-        ) = if recording.is_some() || processing.is_some() {
-            (
-                Vec::new(),
-                selected_record.map(|rec| rec.title.clone()),
-                None,
-                Vec::new(),
-                Vec::new(),
-                AudioTracksAvailability::default(),
-                Vec::new(),
-            )
-        } else {
-            match selected_record {
-                Some(rec) => {
-                    let rec_dir = self.recording_dir(&rec.conversation_id);
-                    let tracks = AudioTracksAvailability {
-                        microphone: fs::metadata(rec_dir.join("microphone.flac"))
-                            .is_ok_and(|m| m.is_file() && m.len() > 0),
-                        system: fs::metadata(rec_dir.join("system.flac"))
-                            .is_ok_and(|m| m.is_file() && m.len() > 0),
-                    };
-                    let related = {
-                        let conn = lock_or_recover(&self.db);
-                        graph::list_related_conversations_for_lang(
-                            &conn,
-                            &rec.conversation_id,
-                            &settings.ui_language,
-                        )
-                    };
-                    (
-                        self.load_turns(&rec.conversation_id),
-                        Some(rec.title.clone()),
-                        self.load_analysis(&rec.conversation_id),
-                        self.load_notes(&rec.conversation_id),
-                        self.load_screenshots(&rec.conversation_id),
-                        tracks,
-                        related,
-                    )
-                }
-                None => (
+        let (turns, recording_title, analysis, notes, screenshots, audio_tracks) =
+            if recording.is_some() || processing.is_some() {
+                (
                     Vec::new(),
-                    None,
+                    selected_record.map(|rec| rec.title.clone()),
                     None,
                     Vec::new(),
                     Vec::new(),
                     AudioTracksAvailability::default(),
-                    Vec::new(),
-                ),
-            }
-        };
+                )
+            } else {
+                match selected_record {
+                    Some(rec) => {
+                        let rec_dir = self.recording_dir(&rec.conversation_id);
+                        let tracks = AudioTracksAvailability {
+                            microphone: fs::metadata(rec_dir.join("microphone.flac"))
+                                .is_ok_and(|m| m.is_file() && m.len() > 0),
+                            system: fs::metadata(rec_dir.join("system.flac"))
+                                .is_ok_and(|m| m.is_file() && m.len() > 0),
+                        };
+                        (
+                            self.load_turns(&rec.conversation_id),
+                            Some(rec.title.clone()),
+                            self.load_analysis(&rec.conversation_id),
+                            self.load_notes(&rec.conversation_id),
+                            self.load_screenshots(&rec.conversation_id),
+                            tracks,
+                        )
+                    }
+                    None => (
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        AudioTracksAvailability::default(),
+                    ),
+                }
+            };
 
         let stage = if recording.is_some() {
             DesktopStage::Recording
@@ -932,7 +961,6 @@ impl AppBackend {
                 .as_ref()
                 .map(|server| server.base_url().to_owned()),
             audio_tracks,
-            related_recordings,
             analyzing_conversation_id,
             analysis_stage,
             batch_progress,
@@ -1883,7 +1911,7 @@ impl AppBackend {
             return Err("No AI templates configured in Settings".to_owned());
         }
 
-        {
+        let run_id = {
             let _claim = lock_or_recover(&self.analysis_claim_lock);
             if lock_or_recover(&self.batch_progress).is_some() {
                 return Err("Batch analysis is already running".to_owned());
@@ -1892,30 +1920,31 @@ impl AppBackend {
             if slot.is_some() {
                 return Err("AI analysis is already running".to_owned());
             }
+            let next_run = self.analysis_run_id.fetch_add(1, Ordering::AcqRel) + 1;
+            self.analysis_cancel.reset();
             *slot = Some(conversation_id.clone());
-        }
-        self.analysis_cancel.store(false, Ordering::Release);
-        *lock_or_recover(&self.analysis_stage) = None;
+            *lock_or_recover(&self.analysis_stage) = None;
+            next_run
+        };
 
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
+            let finish_if_active = |backend: &Arc<AppBackend>| {
+                let _claim = lock_or_recover(&backend.analysis_claim_lock);
+                if backend.is_active_analysis_run(run_id) {
+                    *lock_or_recover(&backend.analyzing_id) = None;
+                    *lock_or_recover(&backend.analysis_stage) = None;
+                    drop(_claim);
+                    backend.emit_current();
+                }
+            };
+
             if let Err(err) = this.ensure_managed_llama_running(&mut settings.ai, settings.backend)
             {
-                if report_error_as_last_error {
-                    *this
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(err);
+                if report_error_as_last_error && this.is_active_analysis_run(run_id) {
+                    *lock_or_recover(&this.last_error) = Some(err);
                 }
-                *this
-                    .analyzing_id
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                *this
-                    .analysis_stage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                this.emit_current();
+                finish_if_active(&this);
                 return;
             }
 
@@ -1930,118 +1959,13 @@ impl AppBackend {
             let ai_log_path = this.data_root.join("ai.log");
             let total = jobs.len();
             let mut generated_any = false;
-            let mut completed_ids = std::collections::HashSet::new();
 
-            // When 2+ templates are selected, send a single combined prompt so the
-            // transcript input tokens are billed only once.
-            if total > 1 && !this.analysis_cancel.load(Ordering::Acquire) {
-                let batch_label = if settings.ui_language == "en" {
-                    format!("Generating {total} docs in one pass…")
-                } else {
-                    format!("Генерация {total} док. в один запрос…")
-                };
-                *this
-                    .analysis_stage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(batch_label);
-                this.emit_current();
-
-                let batch_jobs: Vec<ai::TemplateBatchJob> = jobs
-                    .iter()
-                    .map(|(note_id, _, title, _, prompt)| ai::TemplateBatchJob {
-                        id: note_id.clone(),
-                        name: title.clone(),
-                        prompt: prompt.clone(),
-                    })
-                    .collect();
-
-                match ai::generate_templates_batch_markdown(
-                    &settings.ai,
-                    &batch_jobs,
-                    &existing_title,
-                    &turns,
-                    &visual_context,
-                    Some(&this.analysis_cancel),
-                    Some(&ai_log_path),
-                ) {
-                    Ok((mut map, model_used)) => {
-                        if !map.is_empty() {
-                            let mut existing_notes = this.load_notes(&conversation_id);
-                            for (note_id, template_id, title, filename, prompt) in &jobs {
-                                if let Some(markdown) = map.remove(note_id) {
-                                    let new_note = AnalysisNoteV1 {
-                                        id: note_id.clone(),
-                                        template_id: template_id.clone(),
-                                        title: title.clone(),
-                                        filename: filename.clone(),
-                                        model: model_used.clone(),
-                                        generated_at_ms: now_unix_ms(),
-                                        prompt_used: prompt.clone(),
-                                        markdown,
-                                    };
-                                    if let Some(pos) =
-                                        existing_notes.iter().position(|n| n.id == *note_id)
-                                    {
-                                        existing_notes[pos] = new_note;
-                                    } else {
-                                        existing_notes.push(new_note);
-                                    }
-                                    completed_ids.insert(note_id.clone());
-                                }
-                            }
-                            if !completed_ids.is_empty() {
-                                let doc = AnalysisNotesV1::new(conv_id, existing_notes);
-                                if let Err(err) = this.save_notes_doc(&conversation_id, &doc) {
-                                    if report_error_as_last_error {
-                                        *this
-                                            .last_error
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner) = Some(err);
-                                    }
-                                    *this
-                                        .analyzing_id
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner) = None;
-                                    *this
-                                        .analysis_stage
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner) = None;
-                                    this.emit_current();
-                                    return;
-                                }
-                                this.refresh_recording_storage_bytes(&conversation_id);
-                                generated_any = true;
-                                this.emit_current();
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if err == "AI_ANALYSIS_CANCELED" {
-                            *this
-                                .analyzing_id
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = None;
-                            *this
-                                .analysis_stage
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = None;
-                            this.emit_current();
-                            return;
-                        }
-                        ai::append_ai_log(
-                            Some(&ai_log_path),
-                            &format!("batch_template_fallback err={err}"),
-                        );
-                    }
-                }
-            }
-
-            // Single template, or fallback only for any templates omitted by the model in batch mode.
+            // Run each selected template with its own full output budget and automatic
+            // continuation so long prompts (and reasoning models) never truncate.
+            // Because the transcript sits at the start of the prompt, providers with
+            // prefix caching (DeepSeek, OpenAI, Anthropic, llama-server) reuse it automatically.
             for (idx, (note_id, template_id, title, filename, prompt)) in jobs.iter().enumerate() {
-                if completed_ids.contains(note_id) {
-                    continue;
-                }
-                if this.analysis_cancel.load(Ordering::Acquire) {
+                if !this.is_active_analysis_run(run_id) || this.analysis_cancel.is_canceled() {
                     break;
                 }
                 let stage_label = if total > 1 {
@@ -2049,11 +1973,10 @@ impl AppBackend {
                 } else {
                     format!("{title}…")
                 };
-                *this
-                    .analysis_stage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(stage_label);
-                this.emit_current();
+                if this.is_active_analysis_run(run_id) {
+                    *lock_or_recover(&this.analysis_stage) = Some(stage_label);
+                    this.emit_current();
+                }
 
                 match ai::generate_template_markdown(
                     &settings.ai,
@@ -2066,6 +1989,11 @@ impl AppBackend {
                     Some(&ai_log_path),
                 ) {
                     Ok((markdown, model_used)) => {
+                        if !this.is_active_analysis_run(run_id)
+                            || this.analysis_cancel.is_canceled()
+                        {
+                            break;
+                        }
                         let mut existing_notes = this.load_notes(&conversation_id);
                         let new_note = AnalysisNoteV1 {
                             id: note_id.clone(),
@@ -2084,11 +2012,8 @@ impl AppBackend {
                         }
                         let doc = AnalysisNotesV1::new(conv_id, existing_notes);
                         if let Err(err) = this.save_notes_doc(&conversation_id, &doc) {
-                            if report_error_as_last_error {
-                                *this
-                                    .last_error
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner) = Some(err);
+                            if report_error_as_last_error && this.is_active_analysis_run(run_id) {
+                                *lock_or_recover(&this.last_error) = Some(err);
                             }
                             break;
                         }
@@ -2097,11 +2022,11 @@ impl AppBackend {
                         this.emit_current();
                     }
                     Err(err) => {
-                        if err != "AI_ANALYSIS_CANCELED" && report_error_as_last_error {
-                            *this
-                                .last_error
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = Some(err);
+                        if err != "AI_ANALYSIS_CANCELED"
+                            && report_error_as_last_error
+                            && this.is_active_analysis_run(run_id)
+                        {
+                            *lock_or_recover(&this.last_error) = Some(err);
                         }
                         break;
                     }
@@ -2109,57 +2034,29 @@ impl AppBackend {
             }
 
             if generated_any
-                && !this.analysis_cancel.load(Ordering::Acquire)
-                && (settings.show_graph || settings.ai.auto_title)
-                && this.load_analysis(&conversation_id).is_none()
+                && this.is_active_analysis_run(run_id)
+                && !this.analysis_cancel.is_canceled()
+                && settings.ai.auto_title
+                && is_default_title(Some(&existing_title))
             {
-                let graph_stage = if settings.ui_language == "en" {
-                    "Updating title & graph…".to_owned()
+                let title_stage = if settings.ui_language == "en" {
+                    "Generating title…".to_owned()
                 } else {
-                    "Обновление заголовка и графа…".to_owned()
+                    "Подбор заголовка…".to_owned()
                 };
-                *this
-                    .analysis_stage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(graph_stage);
+                *lock_or_recover(&this.analysis_stage) = Some(title_stage);
                 this.emit_current();
-
-                let hint_title = Some(existing_title.trim())
-                    .filter(|t| !t.is_empty() && !is_default_title(Some(t)))
-                    .map(str::to_owned);
-                let mut memory = {
-                    let conn = this.db.lock().unwrap_or_else(PoisonError::into_inner);
-                    graph::build_memory_context(
-                        &conn,
-                        &conversation_id,
-                        hint_title.as_deref(),
-                        &turns,
-                    )
-                };
-                if settings.screen_capture.auto_link_ai {
-                    memory.visual_context = visual_context;
-                }
-                if let Ok(output) = ai::analyze_transcript_with_controls(
-                    conv_id,
-                    now_unix_ms(),
-                    &turns,
-                    &settings.ai,
-                    &settings.ui_language,
-                    hint_title.as_deref(),
-                    &memory,
-                    Some(&this.analysis_cancel),
-                    None,
-                    Some(&ai_log_path),
-                ) {
-                    let _ = this.apply_completed_analysis(&conversation_id, &turns, output);
-                }
+                this.run_auto_title_sync(&conversation_id);
             }
 
             let current_title = this
                 .get_recording_title(&conversation_id)
                 .unwrap_or(existing_title);
 
-            if generated_any && !this.analysis_cancel.load(Ordering::Acquire) {
+            if generated_any
+                && this.is_active_analysis_run(run_id)
+                && !this.analysis_cancel.is_canceled()
+            {
                 let matched_rule =
                     ai::match_project_rule(&settings.ai.project_rules, &current_title, &turns);
                 let rule_export = matched_rule.filter(|r| r.auto_export).and_then(|r| {
@@ -2183,7 +2080,10 @@ impl AppBackend {
                 }
             }
 
-            if generated_any && !this.analysis_cancel.load(Ordering::Acquire) {
+            if generated_any
+                && this.is_active_analysis_run(run_id)
+                && !this.analysis_cancel.is_canceled()
+            {
                 let (title, body) = if settings.ui_language == "en" {
                     ("AI notes ready", current_title)
                 } else {
@@ -2192,15 +2092,7 @@ impl AppBackend {
                 this.emitter.notify_if_unfocused(title, &body);
             }
 
-            *this
-                .analyzing_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            *this
-                .analysis_stage
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            this.emit_current();
+            finish_if_active(&this);
         });
 
         Ok(())
@@ -2230,6 +2122,24 @@ impl AppBackend {
                 let _ = fs::remove_file(&note_file);
             }
         }
+        let doc = AnalysisNotesV1::new(conv_id, notes);
+        self.save_notes_doc(&conversation_id, &doc)?;
+        self.refresh_recording_storage_bytes(&conversation_id);
+        Ok(self.emit_current())
+    }
+
+    pub fn update_ai_note(
+        &self,
+        conversation_id: String,
+        note_id: String,
+        markdown: String,
+    ) -> Result<DesktopViewState, String> {
+        let conv_id = ConversationId::parse(&conversation_id).map_err(|e| e.to_string())?;
+        let mut notes = self.load_notes(&conversation_id);
+        let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+            return Err("AI note not found".to_owned());
+        };
+        note.markdown = markdown;
         let doc = AnalysisNotesV1::new(conv_id, notes);
         self.save_notes_doc(&conversation_id, &doc)?;
         self.refresh_recording_storage_bytes(&conversation_id);
@@ -2437,7 +2347,7 @@ impl AppBackend {
             return Err("No transcript turns available to analyze".to_owned());
         }
 
-        {
+        let run_id = {
             let _claim = lock_or_recover(&self.analysis_claim_lock);
             if lock_or_recover(&self.batch_progress).is_some() {
                 return Err("Batch analysis is already running".to_owned());
@@ -2446,33 +2356,34 @@ impl AppBackend {
             if slot.is_some() {
                 return Err("AI analysis is already running".to_owned());
             }
+            let next_run = self.analysis_run_id.fetch_add(1, Ordering::AcqRel) + 1;
+            self.analysis_cancel.reset();
             *slot = Some(conversation_id.clone());
-        }
-        self.analysis_cancel.store(false, Ordering::Release);
-        *lock_or_recover(&self.analysis_stage) = None;
+            *lock_or_recover(&self.analysis_stage) = None;
+            next_run
+        };
 
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
+            let finish_if_active = |backend: &Arc<AppBackend>| {
+                let _claim = lock_or_recover(&backend.analysis_claim_lock);
+                if backend.is_active_analysis_run(run_id) {
+                    *lock_or_recover(&backend.analyzing_id) = None;
+                    *lock_or_recover(&backend.analysis_stage) = None;
+                    drop(_claim);
+                    backend.emit_current();
+                }
+            };
+
             if let Some(p) = preset {
                 settings.ai.analysis_preset = p;
             }
             if let Err(err) = this.ensure_managed_llama_running(&mut settings.ai, settings.backend)
             {
-                if report_error_as_last_error {
-                    *this
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(err);
+                if report_error_as_last_error && this.is_active_analysis_run(run_id) {
+                    *lock_or_recover(&this.last_error) = Some(err);
                 }
-                *this
-                    .analyzing_id
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                *this
-                    .analysis_stage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                this.emit_current();
+                finish_if_active(&this);
                 return;
             }
             let existing_title = this.get_recording_title(&conversation_id);
@@ -2490,11 +2401,10 @@ impl AppBackend {
             }
             let stage_this = Arc::clone(&this);
             let on_stage = move |stage: String| {
-                *stage_this
-                    .analysis_stage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(stage);
-                stage_this.emit_current();
+                if stage_this.is_active_analysis_run(run_id) {
+                    *lock_or_recover(&stage_this.analysis_stage) = Some(stage);
+                    stage_this.emit_current();
+                }
             };
             let ai_log_path = this.data_root.join("ai.log");
             let result = ai::analyze_transcript_with_controls(
@@ -2510,54 +2420,48 @@ impl AppBackend {
                 Some(&ai_log_path),
             );
 
-            match result {
-                Ok(output) => {
-                    let final_title = output.analysis.title.clone();
-                    match this.apply_completed_analysis(&conversation_id, &turns, output) {
-                        Ok(()) => {
-                            let (title, body) = if settings.ui_language == "en" {
-                                ("AI analysis ready", final_title)
-                            } else {
-                                ("Разбор ИИ готов", final_title)
-                            };
-                            this.emitter.notify_if_unfocused(title, &body);
-                        }
-                        Err(err) => {
-                            if report_error_as_last_error {
-                                *this
-                                    .last_error
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner) = Some(err);
+            if this.is_active_analysis_run(run_id) && !this.analysis_cancel.is_canceled() {
+                match result {
+                    Ok(output) => {
+                        let final_title = output.analysis.title.clone();
+                        match this.apply_completed_analysis(&conversation_id, &turns, output) {
+                            Ok(()) => {
+                                let (title, body) = if settings.ui_language == "en" {
+                                    ("AI analysis ready", final_title)
+                                } else {
+                                    ("Разбор ИИ готов", final_title)
+                                };
+                                this.emitter.notify_if_unfocused(title, &body);
+                            }
+                            Err(err) => {
+                                if report_error_as_last_error {
+                                    *lock_or_recover(&this.last_error) = Some(err);
+                                }
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    if err != "AI_ANALYSIS_CANCELED" && report_error_as_last_error {
-                        *this
-                            .last_error
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = Some(err);
+                    Err(err) => {
+                        if err != "AI_ANALYSIS_CANCELED" && report_error_as_last_error {
+                            *lock_or_recover(&this.last_error) = Some(err);
+                        }
                     }
                 }
             }
 
-            *this
-                .analyzing_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            *this
-                .analysis_stage
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            this.emit_current();
+            finish_if_active(&this);
         });
 
         Ok(())
     }
 
     pub fn cancel_analysis(&self) -> DesktopViewState {
-        self.analysis_cancel.store(true, Ordering::Release);
+        {
+            let _claim = lock_or_recover(&self.analysis_claim_lock);
+            self.analysis_run_id.fetch_add(1, Ordering::AcqRel);
+            self.analysis_cancel.cancel();
+            *lock_or_recover(&self.analyzing_id) = None;
+            *lock_or_recover(&self.analysis_stage) = None;
+        }
         self.emit_current()
     }
 
@@ -2605,14 +2509,19 @@ impl AppBackend {
             return Ok(self.emit_current());
         }
 
-        self.batch_cancel.store(false, Ordering::Release);
-        *lock_or_recover(&self.last_error) = None;
-        *lock_or_recover(&self.batch_progress) = Some(BatchProgressView {
-            total: targets.len(),
-            completed: 0,
-            failed: 0,
-            current_title: targets[0].1.clone(),
-        });
+        let batch_run_id = {
+            let _claim = lock_or_recover(&self.analysis_claim_lock);
+            let next_run = self.batch_run_id.fetch_add(1, Ordering::AcqRel) + 1;
+            self.batch_cancel.reset();
+            *lock_or_recover(&self.last_error) = None;
+            *lock_or_recover(&self.batch_progress) = Some(BatchProgressView {
+                total: targets.len(),
+                completed: 0,
+                failed: 0,
+                current_title: targets[0].1.clone(),
+            });
+            next_run
+        };
         let initial = self.emit_current();
 
         let this = Arc::clone(self);
@@ -2622,15 +2531,13 @@ impl AppBackend {
             }
             if let Err(err) = this.ensure_managed_llama_running(&mut settings.ai, settings.backend)
             {
-                *this
-                    .last_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(err);
-                *this
-                    .batch_progress
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                this.emit_current();
+                let _claim = lock_or_recover(&this.analysis_claim_lock);
+                if this.is_active_batch_run(batch_run_id) {
+                    *lock_or_recover(&this.last_error) = Some(err);
+                    *lock_or_recover(&this.batch_progress) = None;
+                    drop(_claim);
+                    this.emit_current();
+                }
                 return;
             }
             let total = targets.len();
@@ -2639,13 +2546,10 @@ impl AppBackend {
             let mut first_err: Option<String> = None;
 
             for (conv_str, title) in targets {
-                if this.batch_cancel.load(Ordering::Acquire) {
+                if !this.is_active_batch_run(batch_run_id) || this.batch_cancel.is_canceled() {
                     break;
                 }
-                *this
-                    .batch_progress
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(BatchProgressView {
+                *lock_or_recover(&this.batch_progress) = Some(BatchProgressView {
                     total,
                     completed,
                     failed,
@@ -2685,6 +2589,11 @@ impl AppBackend {
                     Some(&ai_log_path),
                 ) {
                     Ok(output) => {
+                        if !this.is_active_batch_run(batch_run_id)
+                            || this.batch_cancel.is_canceled()
+                        {
+                            break;
+                        }
                         if let Err(err) = this.apply_completed_analysis(&conv_str, &turns, output) {
                             failed += 1;
                             if first_err.is_none() {
@@ -2705,40 +2614,49 @@ impl AppBackend {
                 completed += 1;
             }
 
-            if failed > 0 {
-                if let Some(err) = first_err {
-                    *this
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(err);
-                }
-            }
-            *this
-                .batch_progress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            if completed > 0 {
-                let (title, body) = if settings.ui_language == "en" {
-                    (
-                        "Batch analysis finished",
-                        format!("{completed}/{total} processed"),
-                    )
+            let was_active = {
+                let _claim = lock_or_recover(&this.analysis_claim_lock);
+                if this.is_active_batch_run(batch_run_id) {
+                    if failed > 0 {
+                        if let Some(err) = first_err {
+                            *lock_or_recover(&this.last_error) = Some(err);
+                        }
+                    }
+                    *lock_or_recover(&this.batch_progress) = None;
+                    true
                 } else {
-                    (
-                        "Пакетный разбор завершён",
-                        format!("Обработано: {completed}/{total}"),
-                    )
-                };
-                this.emitter.notify_if_unfocused(title, &body);
+                    false
+                }
+            };
+            if was_active {
+                if completed > 0 && !this.batch_cancel.is_canceled() {
+                    let (title, body) = if settings.ui_language == "en" {
+                        (
+                            "Batch analysis finished",
+                            format!("{completed}/{total} processed"),
+                        )
+                    } else {
+                        (
+                            "Пакетный разбор завершён",
+                            format!("Обработано: {completed}/{total}"),
+                        )
+                    };
+                    this.emitter.notify_if_unfocused(title, &body);
+                }
+                this.emit_current();
             }
-            this.emit_current();
         });
 
         Ok(initial)
     }
 
     pub fn cancel_batch(&self) -> DesktopViewState {
-        self.batch_cancel.store(true, Ordering::Release);
+        {
+            let _claim = lock_or_recover(&self.analysis_claim_lock);
+            self.batch_run_id.fetch_add(1, Ordering::AcqRel);
+            self.batch_cancel.cancel();
+            *lock_or_recover(&self.batch_progress) = None;
+        }
         self.emit_current()
     }
 
@@ -3155,8 +3073,7 @@ impl AppBackend {
 
         let path = self.data_root.join(SETTINGS_FILE);
         save_settings_atomic(&self.data_root, &new_settings)?;
-        *lock_or_recover(&self.settings_mtime) =
-            fs::metadata(&path).and_then(|m| m.modified()).ok();
+        *lock_or_recover(&self.settings_fingerprint) = read_file_fingerprint(&path);
         let preflight = self.assets.run_preflight(
             new_settings.asr_engine,
             new_settings.backend,
@@ -3473,7 +3390,7 @@ impl AppBackend {
             // Run post-transcription AI sequentially so files #2..N aren't dropped by `analyzing_id`,
             // respecting user cancellation across the whole batch and reloading fresh settings.
             for (conv_id, turns) in imported_for_ai {
-                if this.analysis_cancel.load(Ordering::Acquire) {
+                if this.analysis_cancel.is_canceled() {
                     break;
                 }
                 let fresh_settings = lock_or_recover(&this.settings).clone();
@@ -3489,12 +3406,12 @@ impl AppBackend {
                 if fresh_settings.ai.auto_analyze || matched_rule.is_some() {
                     this.maybe_trigger_post_transcription_ai(conv_id, &turns, &fresh_settings);
                     while lock_or_recover(&this.analyzing_id).is_some() {
-                        if this.analysis_cancel.load(Ordering::Acquire) {
+                        if this.analysis_cancel.is_canceled() {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(120));
                     }
-                    if this.analysis_cancel.load(Ordering::Acquire) {
+                    if this.analysis_cancel.is_canceled() {
                         break;
                     }
                 } else if fresh_settings.ai.auto_title {
@@ -4024,6 +3941,10 @@ impl AppBackend {
     }
 
     pub fn selected_full_note_markdown(&self) -> Result<String, String> {
+        self.selected_full_note_markdown_for(None)
+    }
+
+    pub fn selected_full_note_markdown_for(&self, note_id: Option<&str>) -> Result<String, String> {
         let id = self.resolve_target_id(None)?;
         let ui_lang = self
             .settings
@@ -4037,14 +3958,35 @@ impl AppBackend {
             .unwrap_or_else(|| "Voxi".to_owned());
         let turns = self.load_turns(&id);
 
-        let analysis_md = self
-            .load_analysis(&id)
-            .map(|a| ai::render_analysis_markdown(&a, &ui_lang))
+        let notes = self.load_notes(&id);
+        let from_notes = if let Some(target_id) = note_id.filter(|s| !s.trim().is_empty()) {
+            notes
+                .iter()
+                .find(|n| n.id == target_id)
+                .map(|n| n.markdown.clone())
+        } else if notes.len() == 1 {
+            Some(notes[0].markdown.clone())
+        } else if notes.len() > 1 {
+            Some(
+                notes
+                    .iter()
+                    .map(|n| format!("## {}\n\n{}", n.title.trim(), n.markdown.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n\n---\n\n"),
+            )
+        } else {
+            None
+        };
+
+        let analysis_md = from_notes
+            .or_else(|| {
+                self.load_analysis(&id)
+                    .map(|a| ai::render_analysis_markdown(&a, &ui_lang))
+            })
             .or_else(|| {
                 let md_path = self.recording_dir(&id).join("analysis.md");
                 fs::read_to_string(md_path).ok()
-            })
-            .or_else(|| self.load_notes(&id).into_iter().next().map(|n| n.markdown));
+            });
 
         let Some(analysis_body) = analysis_md.filter(|s| !s.trim().is_empty()) else {
             return self.transcript_markdown_for(Some(&id));
@@ -4105,21 +4047,6 @@ impl AppBackend {
             return Err("Recording folder does not exist".to_owned());
         }
         Ok(dir)
-    }
-
-    pub fn knowledge_graph(
-        &self,
-        query: Option<String>,
-        entity_kind: Option<String>,
-    ) -> KnowledgeGraphView {
-        let ui_lang = lock_or_recover(&self.settings).ui_language.clone();
-        let conn = lock_or_recover(&self.db);
-        graph::build_knowledge_graph_for_lang(
-            &conn,
-            query.as_deref(),
-            entity_kind.as_deref(),
-            &ui_lang,
-        )
     }
 
     pub fn ask_voxi(
@@ -4227,8 +4154,8 @@ impl AppBackend {
 
     pub fn shutdown(&self) {
         self.download_cancel.store(true, Ordering::Release);
-        self.batch_cancel.store(true, Ordering::Release);
-        self.analysis_cancel.store(true, Ordering::Release);
+        self.batch_cancel.cancel();
+        self.analysis_cancel.cancel();
         if let Some(ctx) = self
             .active_recording
             .lock()
@@ -5393,6 +5320,12 @@ fn spool_frame_to_entry(frame: &SpoolVisualFrame, relative_path: String) -> Scre
     }
 }
 
+fn read_file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
 pub(crate) fn load_settings(path: &Path) -> AppSettings {
     let mut settings = fs::read(path)
         .ok()
@@ -5902,8 +5835,136 @@ mod tests {
 
     #[test]
     fn legacy_settings_default_update_flags() {
-        let parsed: super::AppSettings = serde_json::from_str(r#"{"ui_language":"en"}"#).unwrap();
+        let parsed: super::AppSettings =
+            serde_json::from_str(r#"{"ui_language":"en","show_graph":true}"#).unwrap();
         assert!(parsed.auto_check_updates);
         assert!(!parsed.auto_install_updates);
+    }
+
+    #[test]
+    fn external_settings_update_emits_new_templates_without_restart() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct CountingEmitter(AtomicUsize);
+        impl super::StateEmitter for CountingEmitter {
+            fn emit_state(&self, _view: &super::DesktopViewState) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let emitter = Arc::new(CountingEmitter(AtomicUsize::new(0)));
+        let backend = super::AppBackend::open(tmp.path().to_path_buf(), emitter.clone()).unwrap();
+
+        let mut external = backend.snapshot().settings;
+        external.ai.templates.push(crate::ai::AiTemplate {
+            id: "interview_debrief".to_owned(),
+            name: "Собеседование: разбор".to_owned(),
+            filename: "interview_debrief.md".to_owned(),
+            prompt: "Разбери собеседование".to_owned(),
+            run_by_default: false,
+        });
+        super::save_settings_atomic(tmp.path(), &external).unwrap();
+
+        assert!(backend.sync_external_settings_and_emit());
+        let snap = backend.snapshot();
+        assert!(snap
+            .settings
+            .ai
+            .templates
+            .iter()
+            .any(|t| t.id == "interview_debrief"));
+        assert!(emitter.0.load(Ordering::Acquire) >= 1);
+        // Calling again with no file change is a no-op.
+        assert!(!backend.sync_external_settings_and_emit());
+    }
+
+    #[test]
+    fn cancel_analysis_clears_active_state_and_signals_immediately() {
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend =
+            super::AppBackend::open(tmp.path().to_path_buf(), Arc::new(super::NullEmitter))
+                .unwrap();
+
+        *super::lock_or_recover(&backend.analyzing_id) = Some("conv-123".to_owned());
+        *super::lock_or_recover(&backend.analysis_stage) = Some("1/3 · Саммари…".to_owned());
+        backend.analysis_cancel.reset();
+
+        let view = backend.cancel_analysis();
+        assert!(backend.analysis_cancel.is_canceled());
+        assert_eq!(view.analyzing_conversation_id, None);
+        assert_eq!(view.analysis_stage, None);
+    }
+
+    #[test]
+    fn update_ai_note_persists_markdown_edits_and_checkbox_toggles() {
+        use std::sync::Arc;
+        use voxi_domain::{AnalysisNoteV1, AnalysisNotesV1, ConversationId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend =
+            super::AppBackend::open(tmp.path().to_path_buf(), Arc::new(super::NullEmitter))
+                .unwrap();
+        let conv_id = ConversationId::new();
+        let id = conv_id.to_string();
+        backend
+            .upsert_recording_row(
+                &id,
+                "Interview",
+                1_700_000_000_000,
+                60_000,
+                "ready",
+                0,
+                None,
+            )
+            .unwrap();
+        backend.select_recording(id.clone()).unwrap();
+
+        let doc = AnalysisNotesV1::new(
+            conv_id,
+            vec![AnalysisNoteV1 {
+                id: "tasks".to_owned(),
+                template_id: Some("tasks".to_owned()),
+                title: "Таск-лист".to_owned(),
+                filename: "tasks.md".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                generated_at_ms: 1_700_000_001_000,
+                prompt_used: "Extract tasks".to_owned(),
+                markdown: "## Задачи\n- [ ] Отправить follow-up [01:20]".to_owned(),
+            }],
+        );
+        backend.save_notes_doc(&id, &doc).unwrap();
+
+        let updated = backend
+            .update_ai_note(
+                id.clone(),
+                "tasks".to_owned(),
+                "## Задачи\n- [x] Отправить follow-up [01:20]".to_owned(),
+            )
+            .unwrap();
+        assert_eq!(
+            updated.notes[0].markdown,
+            "## Задачи\n- [x] Отправить follow-up [01:20]"
+        );
+
+        let on_disk = std::fs::read_to_string(
+            tmp.path()
+                .join("recordings")
+                .join(&id)
+                .join("notes")
+                .join("tasks.md"),
+        )
+        .unwrap();
+        assert!(on_disk.contains("- [x] Отправить follow-up"));
+
+        let full = backend
+            .selected_full_note_markdown_for(Some("tasks"))
+            .unwrap();
+        assert!(full.contains("- [x] Отправить follow-up"));
     }
 }

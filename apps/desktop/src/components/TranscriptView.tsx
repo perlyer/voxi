@@ -18,7 +18,6 @@ import { getStrings } from "../i18n";
 import {
   defaultAiTemplatesForLang,
   formatMmSs,
-  formatRecordingDateTime,
   matchProjectRule,
   screenshotImageUrl,
   type AiProjectRule,
@@ -29,7 +28,6 @@ import {
   type AnalysisV1,
   type AnnotationsV1,
   type AudioTracksAvailability,
-  type RelatedRecordingSummary,
   type ResultPathKind,
   type ScreenshotEntry,
   type ScreenshotStatus,
@@ -38,7 +36,12 @@ import {
 import { AiModelPicker } from "./AiModelPicker";
 import { AudioPlayer, type SeekRequest } from "./AudioPlayer";
 import { CopyPathMenu } from "./CopyPathMenu";
-import { MarkdownView } from "./MarkdownView";
+import {
+  MarkdownView,
+  countMarkdownTasks,
+  extractMarkdownHeadings,
+  toggleMarkdownTaskLine,
+} from "./MarkdownView";
 import { ScreenshotAnnotator } from "./ScreenshotAnnotator";
 import {
   IconCamera,
@@ -65,8 +68,6 @@ export interface TranscriptViewProps {
   screenshots?: readonly ScreenshotEntry[];
   audioTracks: AudioTracksAvailability;
   durationMs: number;
-  relatedRecordings: readonly RelatedRecordingSummary[];
-  showGraph?: boolean;
   recordingTitle: string | null;
   recordingStatus: string | null;
   canTranscribe: boolean;
@@ -94,14 +95,14 @@ export interface TranscriptViewProps {
     customTitle?: string | null,
   ) => void;
   onDeleteAiNote?: (noteId: string) => void;
+  onUpdateAiNote?: (noteId: string, markdown: string) => Promise<boolean> | void;
   onSelectAi?: (nextAi: AiSettings) => void;
   onCancelAnalyze?: () => void;
   onSeekConsumed?: () => void;
   onCopyAnalysis: () => void;
-  onCopyFullNote?: () => void;
+  onCopyFullNote?: (noteId?: string) => void;
   onNotify?: (message: string, isError?: boolean) => void;
   onOpenSettings: (category?: "speech" | "screen" | "ai" | "templates") => void;
-  onOpenRecording: (conversationId: string) => void;
   onCopy: () => void;
   onCopyPath: (kind: ResultPathKind) => void;
   onOpenFolder: () => void;
@@ -225,8 +226,6 @@ export function TranscriptView({
   screenshots = [],
   audioTracks,
   durationMs,
-  relatedRecordings,
-  showGraph = true,
   recordingTitle,
   recordingStatus,
   canTranscribe,
@@ -250,6 +249,7 @@ export function TranscriptView({
   onAnalyze,
   onRunTemplates,
   onDeleteAiNote,
+  onUpdateAiNote,
   onSelectAi,
   onCancelAnalyze,
   onSeekConsumed,
@@ -257,7 +257,6 @@ export function TranscriptView({
   onCopyFullNote,
   onNotify,
   onOpenSettings,
-  onOpenRecording,
   onCopy,
   onCopyPath,
   onOpenFolder,
@@ -269,7 +268,6 @@ export function TranscriptView({
   onDescribeScreenshotAi,
 }: TranscriptViewProps) {
   const s = getStrings(uiLanguage).transcript;
-  const gStrings = getStrings(uiLanguage).graph;
   const resolvedTemplates = useMemo(
     () =>
       aiTemplates && aiTemplates.length > 0
@@ -303,7 +301,7 @@ export function TranscriptView({
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [followPlayback, setFollowPlayback] = useState(true);
   const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
-  const [actionsCopied, setActionsCopied] = useState(false);
+  const [copiedNote, setCopiedNote] = useState(false);
   const [exportingObsidian, setExportingObsidian] = useState(false);
   const [exportingNotes, setExportingNotes] = useState(false);
   const [activeDocId, setActiveDocId] = useState<string>(() =>
@@ -332,7 +330,8 @@ export function TranscriptView({
   const [expandedPromptId, setExpandedPromptId] = useState<string | null>(null);
   const [customPrompt, setCustomPrompt] = useState("");
   const [customTitle, setCustomTitle] = useState("");
-  const [showRawMarkdown, setShowRawMarkdown] = useState(false);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
   const [showUsedPrompt, setShowUsedPrompt] = useState(false);
   const [armedDeleteNoteId, setArmedDeleteNoteId] = useState<string | null>(null);
   const [analysisPreset, setAnalysisPreset] = useState<AnalysisPreset>(
@@ -481,7 +480,7 @@ export function TranscriptView({
   const lastAutoScrolledTurnRef = useRef<number | null>(null);
   const programmaticScrollAtRef = useRef(0);
   const turnCopiedTimerRef = useRef<number | null>(null);
-  const actionsCopiedTimerRef = useRef<number | null>(null);
+  const noteCopiedTimerRef = useRef<number | null>(null);
   const initialFlashRef = useRef(copyFlashKey);
   const titleEscapeRef = useRef(false);
 
@@ -490,8 +489,8 @@ export function TranscriptView({
       if (turnCopiedTimerRef.current !== null) {
         window.clearTimeout(turnCopiedTimerRef.current);
       }
-      if (actionsCopiedTimerRef.current !== null) {
-        window.clearTimeout(actionsCopiedTimerRef.current);
+      if (noteCopiedTimerRef.current !== null) {
+        window.clearTimeout(noteCopiedTimerRef.current);
       }
     };
   }, []);
@@ -516,6 +515,8 @@ export function TranscriptView({
     );
     setPlaybackMs(0);
     setIsAudioPlaying(false);
+    setEditingNoteId(null);
+    setEditDraft("");
     lastAutoScrolledTurnRef.current = null;
     if (initialSeek) {
       lastAppliedSeekSeqRef.current = initialSeek.seq;
@@ -746,6 +747,84 @@ export function TranscriptView({
       return s.entityKinds[kind];
     }
     return s.entityKinds.topic;
+  };
+
+  const legacyAnalysisMarkdown = useMemo(() => {
+    if (!analysis) return "";
+    const parts: string[] = [];
+    if (analysis.summary.trim() !== "") {
+      parts.push(`## ${s.analysisSummaryHeading}\n\n${analysis.summary.trim()}`);
+    }
+    if (analysis.key_points.length > 0) {
+      const kpLines = analysis.key_points.map((kp) => {
+        const ts = `[${formatMmSs(kp.timestamp_ms)}]`;
+        return kp.detail.trim()
+          ? `- ${ts} **${kp.label}** — ${kp.detail.trim()}`
+          : `- ${ts} **${kp.label}**`;
+      });
+      parts.push(`## ${s.analysisKeyPointsHeading}\n\n${kpLines.join("\n")}`);
+    }
+    if (analysis.action_items.length > 0) {
+      const taskLines = analysis.action_items.map((item) =>
+        item.owner?.trim()
+          ? `- [ ] **${item.owner.trim()}:** ${item.task}`
+          : `- [ ] ${item.task}`,
+      );
+      parts.push(`## ${s.analysisActionsHeading}\n\n${taskLines.join("\n")}`);
+    }
+    if (analysis.entities.length > 0) {
+      const tags = analysis.entities
+        .map((e) => `\`${entityKindLabel(e.kind)}: ${e.name}\``)
+        .join(" ");
+      parts.push(`## ${s.analysisEntitiesHeading}\n\n${tags}`);
+    }
+    return parts.join("\n\n");
+  }, [analysis, s]);
+
+  const getTimestampPreview = useCallback(
+    (ms: number): string | undefined => {
+      const idx = findTurnIndexForTimestamp(turns, ms);
+      if (idx < 0) return undefined;
+      const turn = turns[idx];
+      const text = turn.text.trim();
+      const snippet = text.length > 140 ? `${text.slice(0, 140)}…` : text;
+      return `[${formatMmSs(turn.start_ms)}] ${turn.speaker}: ${snippet}`;
+    },
+    [turns],
+  );
+
+  const handleNoteTimestampClick = (ms: number) => {
+    if (hasAudio) {
+      triggerAudioSeek(ms, true);
+    } else {
+      jumpToTimestamp(ms);
+    }
+  };
+
+  const handleRunSingleTemplate = (templateId: string) => {
+    if (!aiConfigured) {
+      onOpenSettings("ai");
+      return;
+    }
+    if (analyzing || turns.length === 0) return;
+    if (onRunTemplates) {
+      onRunTemplates([templateId], null, null);
+    } else {
+      onAnalyze(analysisPreset);
+    }
+    setRunnerOpen(false);
+  };
+
+  const handleSaveNoteEdit = async (noteId: string) => {
+    const trimmed = editDraft.trim();
+    if (!trimmed) return;
+    setEditingNoteId(null);
+    if (onUpdateAiNote) {
+      const ok = await Promise.resolve(onUpdateAiNote(noteId, editDraft));
+      if (ok !== false) {
+        onNotify?.(s.templatesNoteSaved, false);
+      }
+    }
   };
 
   return (
@@ -1201,112 +1280,189 @@ export function TranscriptView({
               );
             }
 
-            const renderRunnerPanel = (standalone = false) => (
-              <div
-                className={`analysis-runner${
-                  standalone ? " analysis-runner--standalone" : ""
-                }`}
-              >
-                <p className="analysis-runner__hint">{s.templatesEmptyHint}</p>
-                <div className="analysis-runner__list">
-                  {resolvedTemplates.map((tpl) => {
-                    const checked = selectedTemplateIds.includes(tpl.id);
-                    const expanded = expandedPromptId === tpl.id;
-                    return (
-                      <div
-                        key={tpl.id}
-                        className={`analysis-runner__item${checked ? " is-checked" : ""}`}
-                      >
-                        <div className="analysis-runner__row">
-                          <label className="analysis-runner__check">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleTemplateSelection(tpl.id)}
-                            />
-                            <span className="analysis-runner__name">{tpl.name}</span>
-                            <code className="analysis-runner__file">{tpl.filename}</code>
-                          </label>
-                          <button
-                            type="button"
-                            className="btn-link analysis-runner__peek"
-                            onClick={() =>
-                              setExpandedPromptId(expanded ? null : tpl.id)
-                            }
-                          >
-                            {expanded
-                              ? s.templatesHidePrompt
-                              : s.templatesShowPrompt}
-                          </button>
+            const renderRunnerPanel = (standalone = false) => {
+              const generatedTemplateIds = new Set(
+                notes
+                  .map((n) => n.template_id)
+                  .filter((id): id is string => Boolean(id)),
+              );
+              return (
+                <div
+                  className={`analysis-runner${
+                    standalone ? " analysis-runner--standalone" : ""
+                  }`}
+                >
+                  <p className="analysis-runner__hint">{s.templatesQuickHint}</p>
+                  <div className="analysis-runner__list">
+                    {resolvedTemplates.map((tpl) => {
+                      const checked = selectedTemplateIds.includes(tpl.id);
+                      const expanded = expandedPromptId === tpl.id;
+                      const alreadyDone = generatedTemplateIds.has(tpl.id);
+                      return (
+                        <div
+                          key={tpl.id}
+                          className={`analysis-runner__item${checked ? " is-checked" : ""}`}
+                        >
+                          <div className="analysis-runner__row">
+                            <label className="analysis-runner__check">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleTemplateSelection(tpl.id)}
+                              />
+                              <span className="analysis-runner__name">{tpl.name}</span>
+                              <code className="analysis-runner__file">{tpl.filename}</code>
+                              {alreadyDone && (
+                                <span
+                                  className="analysis-runner__done"
+                                  aria-hidden="true"
+                                >
+                                  ✓
+                                </span>
+                              )}
+                            </label>
+                            <div className="analysis-runner__row-actions">
+                              <button
+                                type="button"
+                                className="btn-link analysis-runner__peek"
+                                onClick={() =>
+                                  setExpandedPromptId(expanded ? null : tpl.id)
+                                }
+                              >
+                                {expanded
+                                  ? s.templatesHidePrompt
+                                  : s.templatesShowPrompt}
+                              </button>
+                              <button
+                                type="button"
+                                className="analysis-runner__quick-play"
+                                aria-label={tpl.name}
+                                title={tpl.name}
+                                disabled={analyzing || turns.length === 0}
+                                onClick={() => handleRunSingleTemplate(tpl.id)}
+                              >
+                                <IconPlay />
+                              </button>
+                            </div>
+                          </div>
+                          {expanded && (
+                            <pre className="analysis-runner__prompt-preview">
+                              {tpl.prompt}
+                            </pre>
+                          )}
                         </div>
-                        {expanded && (
-                          <pre className="analysis-runner__prompt-preview">
-                            {tpl.prompt}
-                          </pre>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
 
-                <div className="analysis-runner__custom">
-                  <input
-                    type="text"
-                    className="analysis-runner__custom-title"
-                    aria-label={s.templatesCustomTitlePlaceholder}
-                    placeholder={s.templatesCustomTitlePlaceholder}
-                    value={customTitle}
-                    onChange={(e) => setCustomTitle(e.target.value)}
-                  />
-                  <textarea
-                    className="analysis-runner__custom-prompt"
-                    rows={2}
-                    aria-label={s.templatesCustomPlaceholder}
-                    placeholder={s.templatesCustomPlaceholder}
-                    value={customPrompt}
-                    onChange={(e) => setCustomPrompt(e.target.value)}
-                  />
-                </div>
+                  <div className="analysis-runner__custom">
+                    <input
+                      type="text"
+                      className="analysis-runner__custom-title"
+                      aria-label={s.templatesCustomTitlePlaceholder}
+                      placeholder={s.templatesCustomTitlePlaceholder}
+                      value={customTitle}
+                      onChange={(e) => setCustomTitle(e.target.value)}
+                    />
+                    <textarea
+                      className="analysis-runner__custom-prompt"
+                      rows={2}
+                      aria-label={s.templatesCustomPlaceholder}
+                      placeholder={s.templatesCustomQuickPlaceholder}
+                      value={customPrompt}
+                      onChange={(e) => setCustomPrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (
+                          e.key === "Enter" &&
+                          (e.metaKey || e.ctrlKey) &&
+                          customPrompt.trim()
+                        ) {
+                          e.preventDefault();
+                          handleRunSelectedTemplates();
+                        }
+                      }}
+                    />
+                  </div>
 
-                <div className="analysis-runner__foot">
-                  <div className="analysis-runner__left">
-                    {aiSettings && onSelectAi && !hasAnyDocs && (
-                      <AiModelPicker
-                        ai={aiSettings}
-                        appleIntelligenceAvailable={appleIntelligenceAvailable}
-                        uiLanguage={uiLanguage}
-                        onSelectAi={onSelectAi}
-                        onManageProviders={() => onOpenSettings("ai")}
-                      />
-                    )}
+                  <div className="analysis-runner__foot">
+                    <div className="analysis-runner__left">
+                      {aiSettings && onSelectAi && !hasAnyDocs && (
+                        <AiModelPicker
+                          ai={aiSettings}
+                          appleIntelligenceAvailable={appleIntelligenceAvailable}
+                          uiLanguage={uiLanguage}
+                          onSelectAi={onSelectAi}
+                          onManageProviders={() => onOpenSettings("ai")}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={() => onOpenSettings("templates")}
+                      >
+                        {s.templatesManageBtn}
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      className="btn-link"
-                      onClick={() => onOpenSettings("templates")}
+                      className="btn btn--primary btn--compact"
+                      disabled={
+                        analyzing ||
+                        turns.length === 0 ||
+                        totalSelectedCount === 0
+                      }
+                      onClick={handleRunSelectedTemplates}
                     >
-                      {s.templatesManageBtn}
+                      <IconSparkles />
+                      <span>{s.templatesRunBtn(totalSelectedCount)}</span>
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn--primary btn--compact"
-                    disabled={
-                      analyzing ||
-                      turns.length === 0 ||
-                      totalSelectedCount === 0
-                    }
-                    onClick={handleRunSelectedTemplates}
-                  >
-                    <IconSparkles />
-                    <span>{s.templatesRunBtn(totalSelectedCount)}</span>
-                  </button>
                 </div>
-              </div>
-            );
+              );
+            };
 
             if (!hasAnyDocs) {
               return <div className="analysis-view">{renderRunnerPanel(true)}</div>;
             }
+
+            const displayMarkdown = activeNote
+              ? activeNote.markdown
+              : legacyAnalysisMarkdown;
+            const isEditingActive =
+              activeNote !== null && editingNoteId === activeNote.id;
+            const sectionPrefix = `md-sec-${activeNote?.id ?? "legacy"}`;
+            const docHeadings = extractMarkdownHeadings(
+              displayMarkdown,
+              sectionPrefix,
+            ).filter((h) => h.level <= 2);
+            const taskStats = countMarkdownTasks(displayMarkdown);
+
+            const copyActiveNoteMarkdown = () => {
+              if (activeNote) {
+                if (!navigator.clipboard?.writeText) {
+                  onNotify?.(s.copyFailed, true);
+                  return;
+                }
+                void navigator.clipboard
+                  .writeText(activeNote.markdown)
+                  .then(() => {
+                    setCopiedNote(true);
+                    if (noteCopiedTimerRef.current !== null) {
+                      window.clearTimeout(noteCopiedTimerRef.current);
+                    }
+                    noteCopiedTimerRef.current = window.setTimeout(
+                      () => setCopiedNote(false),
+                      1_600,
+                    );
+                    onNotify?.(s.templatesCopiedNote, false);
+                  })
+                  .catch(() => {
+                    onNotify?.(s.copyFailed, true);
+                  });
+              } else {
+                onCopyAnalysis();
+              }
+            };
 
             return (
               <div className="analysis-view">
@@ -1323,6 +1479,7 @@ export function TranscriptView({
                         }`}
                         onClick={() => {
                           setActiveDocId(note.id);
+                          setEditingNoteId(null);
                           setShowUsedPrompt(false);
                         }}
                       >
@@ -1339,6 +1496,7 @@ export function TranscriptView({
                         }`}
                         onClick={() => {
                           setActiveDocId("legacy");
+                          setEditingNoteId(null);
                           setShowUsedPrompt(false);
                         }}
                       >
@@ -1378,6 +1536,7 @@ export function TranscriptView({
                         title={s.templatesRegenerateNote}
                         disabled={analyzing || turns.length === 0}
                         onClick={() => {
+                          setEditingNoteId(null);
                           if (activeNote) {
                             if (activeNote.template_id && onRunTemplates) {
                               onRunTemplates([activeNote.template_id], null, null);
@@ -1390,49 +1549,6 @@ export function TranscriptView({
                         }}
                       >
                         <IconRefresh />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn--ghost annotator-icon-btn"
-                      aria-label={s.analysisCopyBtn}
-                      title={s.analysisCopyBtn}
-                      disabled={pending === "copy_analysis"}
-                      onClick={() => {
-                        if (activeNote) {
-                          if (!navigator.clipboard?.writeText) {
-                            onNotify?.(s.copyFailed, true);
-                            return;
-                          }
-                          void navigator.clipboard
-                            .writeText(activeNote.markdown)
-                            .then(() => {
-                              onNotify?.(s.templatesCopiedNote, false);
-                            })
-                            .catch(() => {
-                              onNotify?.(s.copyFailed, true);
-                            });
-                        } else {
-                          onCopyAnalysis();
-                        }
-                      }}
-                    >
-                      <IconCopy />
-                    </button>
-                    {conversationId && (
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--compact"
-                        disabled={exportingNotes}
-                        title={
-                          effectiveExportFolder
-                            ? `${s.templatesExportBtn} → ${effectiveExportFolder}`
-                            : s.templatesExportChooseBtn
-                        }
-                        onClick={() => void handleExportNotes()}
-                      >
-                        <IconExport />
-                        <span>{s.templatesExportBtn}</span>
                       </button>
                     )}
                   </div>
@@ -1495,285 +1611,269 @@ export function TranscriptView({
                     </div>
                   )}
 
-                {activeNote ? (
-                  <article className="analysis-doc">
-                    <header className="analysis-doc__head">
-                      <span className="analysis-doc__meta">
-                        <code>{activeNote.filename}</code> · {activeNote.model}
-                      </span>
-                      <div className="analysis-doc__tools">
-                        <button
-                          type="button"
-                          className="btn-link"
-                          onClick={() => setShowRawMarkdown((v) => !v)}
-                        >
-                          {showRawMarkdown
-                            ? s.templatesRenderedToggle
-                            : s.templatesRawToggle}
-                        </button>
-                        {activeNote.prompt_used && (
-                          <button
-                            type="button"
-                            className="btn-link"
-                            onClick={() => setShowUsedPrompt((v) => !v)}
-                          >
-                            {showUsedPrompt
-                              ? s.templatesHidePrompt
-                              : s.templatesShowPrompt}
-                          </button>
-                        )}
-                        {onDeleteAiNote && (
-                          <button
-                            type="button"
-                            className={`btn btn--compact ${
-                              armedDeleteNoteId === activeNote.id
-                                ? "btn--danger-inline"
-                                : "btn--ghost btn--danger-subtle"
-                            }`}
-                            aria-label={
-                              armedDeleteNoteId === activeNote.id
-                                ? s.templatesDeleteNoteConfirm
-                                : s.templatesDeleteNote
-                            }
-                            title={s.templatesDeleteNote}
-                            onClick={() => {
-                              if (armedDeleteNoteId !== activeNote.id) {
-                                setArmedDeleteNoteId(activeNote.id);
-                                return;
-                              }
-                              setArmedDeleteNoteId(null);
-                              onDeleteAiNote(activeNote.id);
-                            }}
-                          >
-                            <IconTrash />
-                            {armedDeleteNoteId === activeNote.id && (
-                              <span>{s.templatesDeleteNoteConfirm}</span>
-                            )}
-                          </button>
-                        )}
-                      </div>
-                    </header>
-
-                    {showUsedPrompt && activeNote.prompt_used && (
-                      <pre className="analysis-runner__prompt-preview">
-                        {activeNote.prompt_used}
-                      </pre>
-                    )}
-
-                    {showRawMarkdown ? (
-                      <pre className="analysis-raw-md">{activeNote.markdown}</pre>
-                    ) : (
-                      <MarkdownView
-                        markdown={activeNote.markdown}
-                        onJumpTimestamp={(ms) => triggerAudioSeek(ms, true)}
-                      />
-                    )}
-                  </article>
-                ) : (
-                  analysis !== null && (
-                    <>
-                      {analysis.summary.trim() !== "" && (
-                        <section className="analysis-card">
-                          <h3 className="analysis-card__heading">
-                            {s.analysisSummaryHeading}
-                          </h3>
-                          <p className="analysis-summary">{analysis.summary}</p>
-                        </section>
-                      )}
-
-                      {analysis.key_points.length > 0 && (
-                        <section className="analysis-card">
-                          <div className="analysis-card__head">
-                            <h3 className="analysis-card__heading">
-                              {s.analysisKeyPointsHeading}
-                            </h3>
-                            <span className="analysis-card__hint">
-                              {s.analysisJumpHint}
-                            </span>
-                          </div>
-                          <div className="analysis-keypoints">
-                            {analysis.key_points.map((kp, idx) => (
-                              <button
-                                key={`${kp.timestamp_ms}-${idx}`}
-                                type="button"
-                                className="analysis-keypoint"
-                                onClick={() => jumpToTimestamp(kp.timestamp_ms)}
-                              >
-                                <span className="analysis-keypoint__ts">
-                                  [{formatMmSs(kp.timestamp_ms)}]
-                                </span>
-                                <span className="analysis-keypoint__body">
-                                  <strong>{kp.label}</strong>
-                                  {kp.detail && <span>{kp.detail}</span>}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        </section>
-                      )}
-
-                      <section className="analysis-card">
-                        <div className="analysis-card__head">
-                          <h3 className="analysis-card__heading">
-                            {s.analysisActionsHeading}
-                          </h3>
-                          {analysis.action_items.length > 0 && (
-                            <button
-                              type="button"
-                              className={`btn btn--ghost btn--compact${
-                                actionsCopied ? " is-copied" : ""
-                              }`}
-                              onClick={() => {
-                                const md = analysis.action_items
-                                  .map((item) =>
-                                    item.owner
-                                      ? `- [ ] ${item.owner}: ${item.task}`
-                                      : `- [ ] ${item.task}`,
-                                  )
-                                  .join("\n");
-                                if (!navigator.clipboard?.writeText) {
-                                  onNotify?.(s.copyFailed, true);
-                                  return;
-                                }
-                                void navigator.clipboard
-                                  .writeText(md)
-                                  .then(() => {
-                                    setActionsCopied(true);
-                                    if (actionsCopiedTimerRef.current !== null) {
-                                      window.clearTimeout(actionsCopiedTimerRef.current);
-                                    }
-                                    actionsCopiedTimerRef.current = window.setTimeout(
-                                      () => setActionsCopied(false),
-                                      1_600,
-                                    );
-                                    onNotify?.(s.actionsCopied);
-                                  })
-                                  .catch(() => {
-                                    onNotify?.(s.copyFailed, true);
-                                  });
-                              }}
-                            >
-                              <span>{actionsCopied ? s.copied : s.copyActionsBtn}</span>
-                            </button>
-                          )}
-                        </div>
-                        {analysis.action_items.length === 0 ? (
-                          <p className="analysis-muted">{s.analysisNoActions}</p>
+                <article className="analysis-sheet">
+                  <header className="analysis-sheet__bar">
+                    <div className="analysis-sheet__meta-group">
+                      <span className="analysis-sheet__meta">
+                        {activeNote ? (
+                          <>
+                            <code>{activeNote.filename}</code> · {activeNote.model}
+                          </>
                         ) : (
-                          <ul className="analysis-actions-list">
-                            {analysis.action_items.map((item, idx) => (
-                              <li key={idx} className="analysis-action">
-                                {item.owner && (
-                                  <span className="analysis-action__owner">
-                                    {item.owner}
-                                  </span>
-                                )}
-                                <span>{item.task}</span>
-                              </li>
-                            ))}
-                          </ul>
+                          <>
+                            <code>analysis.md</code>
+                            {analysis?.model ? ` · ${analysis.model}` : ""}
+                          </>
                         )}
-                      </section>
-
-                      {analysis.entities.length > 0 && (
-                        <section className="analysis-card">
-                          <h3 className="analysis-card__heading">
-                            {s.analysisEntitiesHeading}
-                          </h3>
-                          <div className="analysis-entities">
-                            {analysis.entities.map((entity, idx) => (
-                              <span
-                                key={`${entity.kind}-${entity.name}-${idx}`}
-                                className={`analysis-entity analysis-entity--${entity.kind}`}
-                              >
-                                <span className="analysis-entity__kind">
-                                  {entityKindLabel(entity.kind)}
-                                </span>
-                                <span>{entity.name}</span>
-                              </span>
-                            ))}
-                          </div>
-                        </section>
+                      </span>
+                      {taskStats.total > 0 && (
+                        <span
+                          className={`analysis-sheet__tasks-pill${
+                            taskStats.done === taskStats.total ? " is-complete" : ""
+                          }`}
+                        >
+                          {s.templatesTasksProgress(taskStats.done, taskStats.total)}
+                        </span>
                       )}
+                    </div>
 
-                      {showGraph && relatedRecordings.length > 0 && (
-                        <section className="analysis-card">
-                          <h3 className="analysis-card__heading">
-                            {s.relatedCallsHeading}
-                          </h3>
-                          <div className="related-calls-list">
-                            {relatedRecordings.map((rel) => (
-                              <button
-                                key={rel.conversation_id}
-                                type="button"
-                                className="related-call-item"
-                                onClick={() => onOpenRecording(rel.conversation_id)}
-                              >
-                                <div className="related-call-item__main">
-                                  <strong>{rel.title}</strong>
-                                  <span>
-                                    {rel.reason ||
-                                      (rel.relation === "ai_related"
-                                        ? gStrings.reasonSemantic
-                                        : gStrings.reasonSharedEntities)}
-                                  </span>
-                                </div>
-                                <div className="related-call-item__meta">
-                                  <span>
-                                    {formatRecordingDateTime(
-                                      rel.created_at_ms,
-                                      uiLanguage ?? "ru",
-                                    )}
-                                  </span>
-                                  <span className="related-call-item__action">
-                                    {s.openRelatedCall} →
-                                  </span>
-                                </div>
-                              </button>
-                            ))}
-                          </div>
-                        </section>
-                      )}
-
-                      {conversationId && (
-                        <div className="analysis-legacy-export">
-                          {onCopyFullNote && turns.length > 0 && (
+                    <div className="analysis-sheet__tools">
+                      {activeNote && onUpdateAiNote && (
+                        isEditingActive ? (
+                          <>
+                            <span className="analysis-editor__hint">
+                              {s.templatesEditHint}
+                            </span>
                             <button
                               type="button"
                               className="btn btn--ghost btn--compact"
-                              disabled={pending === "copy_analysis"}
-                              onClick={onCopyFullNote}
+                              onClick={() => {
+                                setEditingNoteId(null);
+                                setEditDraft("");
+                              }}
                             >
-                              {s.copyAllBtn}
+                              {s.templatesCancelEdit}
                             </button>
-                          )}
+                            <button
+                              type="button"
+                              className="btn btn--primary btn--compact"
+                              disabled={pending === "update_ai_note" || !editDraft.trim()}
+                              onClick={() => void handleSaveNoteEdit(activeNote.id)}
+                            >
+                              {s.templatesSaveNote}
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
-                            className="btn btn--ghost btn--compact"
-                            disabled={exportingObsidian}
-                            onClick={async () => {
-                              setExportingObsidian(true);
-                              try {
-                                const res = await exportObsidian(null, conversationId);
-                                onNotify?.(s.obsidianExported(res.output_dir), false);
-                              } catch (err) {
-                                onNotify?.(
-                                  err instanceof Error ? err.message : String(err),
-                                  true,
-                                );
-                              } finally {
-                                setExportingObsidian(false);
-                              }
+                            className="btn-link"
+                            onClick={() => {
+                              setEditDraft(activeNote.markdown);
+                              setEditingNoteId(activeNote.id);
                             }}
                           >
-                            <IconExport />
-                            <span>{s.exportObsidian}</span>
+                            {s.templatesEditNote}
                           </button>
-                        </div>
+                        )
                       )}
-                    </>
-                  )
-                )}
+                      {activeNote?.prompt_used && !isEditingActive && (
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => setShowUsedPrompt((v) => !v)}
+                        >
+                          {showUsedPrompt
+                            ? s.templatesHidePrompt
+                            : s.templatesShowPrompt}
+                        </button>
+                      )}
+                      {activeNote && onDeleteAiNote && !isEditingActive && (
+                        <button
+                          type="button"
+                          className={`btn btn--compact ${
+                            armedDeleteNoteId === activeNote.id
+                              ? "btn--danger-inline"
+                              : "btn--ghost btn--danger-subtle"
+                          }`}
+                          aria-label={
+                            armedDeleteNoteId === activeNote.id
+                              ? s.templatesDeleteNoteConfirm
+                              : s.templatesDeleteNote
+                          }
+                          title={s.templatesDeleteNote}
+                          onClick={() => {
+                            if (armedDeleteNoteId !== activeNote.id) {
+                              setArmedDeleteNoteId(activeNote.id);
+                              return;
+                            }
+                            setArmedDeleteNoteId(null);
+                            onDeleteAiNote(activeNote.id);
+                          }}
+                        >
+                          <IconTrash />
+                          {armedDeleteNoteId === activeNote.id && (
+                            <span>{s.templatesDeleteNoteConfirm}</span>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </header>
+
+                  {showUsedPrompt && activeNote?.prompt_used && !isEditingActive && (
+                    <pre className="analysis-runner__prompt-preview">
+                      {activeNote.prompt_used}
+                    </pre>
+                  )}
+
+                  {docHeadings.length >= 3 && !isEditingActive && (
+                    <nav
+                      className="analysis-outline"
+                      aria-label={s.templatesOutlineLabel}
+                    >
+                      {docHeadings.map((h) => (
+                        <button
+                          key={h.id}
+                          type="button"
+                          className="analysis-outline__pill"
+                          onClick={() => {
+                            document
+                              .getElementById(h.id)
+                              ?.scrollIntoView?.({
+                                behavior: "smooth",
+                                block: "start",
+                              });
+                          }}
+                        >
+                          {h.text}
+                        </button>
+                      ))}
+                    </nav>
+                  )}
+
+                  <div className="analysis-sheet__body">
+                    {isEditingActive && activeNote ? (
+                      <textarea
+                        className="analysis-editor"
+                        aria-label={s.templatesEditNote}
+                        autoFocus
+                        rows={Math.min(
+                          28,
+                          Math.max(10, editDraft.split("\n").length + 2),
+                        )}
+                        value={editDraft}
+                        onChange={(e) => setEditDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setEditingNoteId(null);
+                            setEditDraft("");
+                          } else if (
+                            e.key === "Enter" &&
+                            (e.metaKey || e.ctrlKey)
+                          ) {
+                            e.preventDefault();
+                            void handleSaveNoteEdit(activeNote.id);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <MarkdownView
+                        markdown={displayMarkdown}
+                        sectionIdPrefix={sectionPrefix}
+                        onJumpTimestamp={handleNoteTimestampClick}
+                        getTimestampPreview={getTimestampPreview}
+                        onToggleTask={
+                          activeNote && onUpdateAiNote
+                            ? (lineIndex, nextChecked) => {
+                                const nextMd = toggleMarkdownTaskLine(
+                                  activeNote.markdown,
+                                  lineIndex,
+                                  nextChecked,
+                                );
+                                if (nextMd !== activeNote.markdown) {
+                                  void onUpdateAiNote(activeNote.id, nextMd);
+                                }
+                              }
+                            : undefined
+                        }
+                      />
+                    )}
+                  </div>
+
+                  <footer className="analysis-sheet__footer">
+                    <button
+                      type="button"
+                      className={`btn btn--ghost btn--compact${
+                        copiedNote ? " is-copied" : ""
+                      }`}
+                      disabled={pending === "copy_analysis"}
+                      onClick={copyActiveNoteMarkdown}
+                    >
+                      {copiedNote ? <IconCheck /> : <IconCopy />}
+                      <span>
+                        {copiedNote ? s.copied : s.templatesCopyMarkdown}
+                      </span>
+                    </button>
+                    {onCopyFullNote && turns.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--compact"
+                        disabled={pending === "copy_analysis"}
+                        onClick={() => onCopyFullNote(activeNote?.id)}
+                      >
+                        <span>{s.copyAllBtn}</span>
+                      </button>
+                    )}
+                    {conversationId && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--compact"
+                          disabled={exportingNotes}
+                          title={
+                            effectiveExportFolder
+                              ? `${s.templatesExportBtn} → ${effectiveExportFolder}`
+                              : s.templatesExportChooseBtn
+                          }
+                          onClick={() => void handleExportNotes()}
+                        >
+                          <IconExport />
+                          <span>{s.templatesExportBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--compact"
+                          disabled={exportingObsidian}
+                          onClick={async () => {
+                            setExportingObsidian(true);
+                            try {
+                              const res = await exportObsidian(
+                                null,
+                                conversationId,
+                              );
+                              onNotify?.(
+                                s.obsidianExported(res.output_dir),
+                                false,
+                              );
+                            } catch (err) {
+                              onNotify?.(
+                                err instanceof Error
+                                  ? err.message
+                                  : String(err),
+                                true,
+                              );
+                            } finally {
+                              setExportingObsidian(false);
+                            }
+                          }}
+                        >
+                          <IconExport />
+                          <span>{s.exportObsidian}</span>
+                        </button>
+                      </>
+                    )}
+                  </footer>
+                </article>
               </div>
             );
           })()
@@ -2202,45 +2302,6 @@ export function TranscriptView({
                 );
               })}
             </ol>
-
-            {showGraph && relatedRecordings.length > 0 && analysis === null && (
-              <section className="analysis-card transcript-related-card">
-                <h3 className="analysis-card__heading">
-                  {s.relatedCallsHeading}
-                </h3>
-                <div className="related-calls-list">
-                  {relatedRecordings.map((rel) => (
-                    <button
-                      key={rel.conversation_id}
-                      type="button"
-                      className="related-call-item"
-                      onClick={() => onOpenRecording(rel.conversation_id)}
-                    >
-                      <div className="related-call-item__main">
-                        <strong>{rel.title}</strong>
-                        <span>
-                          {rel.reason ||
-                            (rel.relation === "ai_related"
-                              ? gStrings.reasonSemantic
-                              : gStrings.reasonSharedEntities)}
-                        </span>
-                      </div>
-                      <div className="related-call-item__meta">
-                        <span>
-                          {formatRecordingDateTime(
-                            rel.created_at_ms,
-                            uiLanguage ?? "ru",
-                          )}
-                        </span>
-                        <span className="related-call-item__action">
-                          {s.openRelatedCall} →
-                        </span>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </section>
-            )}
           </>
         )}
       </div>
