@@ -119,7 +119,7 @@ function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
       },
       global_shortcut_enabled: true,
       show_graph: true,
-      last_seen_version: "0.5.2",
+      last_seen_version: "0.5.3",
       show_whats_new_on_update: true,
     },
     recording: null,
@@ -3230,14 +3230,14 @@ describe("App", () => {
     mocks.updateSettings.mockResolvedValue(base);
 
     render(<App />);
-    const modal = await screen.findByRole("dialog", { name: /Что нового в Voxi v0\.5\.2/ });
+    const modal = await screen.findByRole("dialog", { name: /Что нового в Voxi v0\.5\.3/ });
     expect(modal).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Понятно" }));
     await waitFor(() => {
       expect(mocks.updateSettings).toHaveBeenCalledWith(
         expect.objectContaining({
-          last_seen_version: "0.5.2",
+          last_seen_version: "0.5.3",
         }),
       );
     });
