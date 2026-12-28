@@ -1,6 +1,6 @@
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -335,11 +335,6 @@ pub fn write_report_atomically(
     let parent = path
         .parent()
         .ok_or_else(|| "output path has no parent".to_owned())?;
-    let sync_dir = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
     let json = serde_json::to_vec_pretty(report).map_err(|error| error.to_string())?;
 
     let pid = std::process::id();
@@ -381,9 +376,16 @@ pub fn write_report_atomically(
         return Err(error.to_string());
     }
     #[cfg(unix)]
-    File::open(sync_dir)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| error.to_string())?;
+    {
+        let sync_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::File::open(sync_dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 

@@ -1656,8 +1656,8 @@ fn run_command_output_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    drop(stdout_reader);
+                    drop(stderr_reader);
                     return Err(format!("timed out after {}s", timeout.as_secs()));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1665,8 +1665,8 @@ fn run_command_output_with_timeout(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return Err(err.to_string());
             }
         }

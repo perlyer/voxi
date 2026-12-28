@@ -42,7 +42,8 @@ fn wait_child_stdout_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
+                    // Detach reader: a grandchild process may still hold stdout open.
+                    drop(reader);
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -50,7 +51,7 @@ fn wait_child_stdout_with_timeout(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                drop(reader);
                 return None;
             }
         }
@@ -117,7 +118,7 @@ mod tests {
         assert_eq!(out, b"hello");
 
         let slow = Command::new("sh")
-            .args(["-c", "sleep 10"])
+            .args(["-c", "exec sleep 10"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

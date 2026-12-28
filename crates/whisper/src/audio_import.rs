@@ -204,8 +204,8 @@ fn run_command_stdout_bounded(
         if overflowed.load(std::sync::atomic::Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            drop(stdout_reader);
+            drop(stderr_reader);
             return Err(Ok(format!(
                 "Decoded audio exceeds maximum allowed size ({} bytes)",
                 max_stdout_bytes
@@ -217,8 +217,8 @@ fn run_command_stdout_bounded(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    drop(stdout_reader);
+                    drop(stderr_reader);
                     return Err(Ok(format!(
                         "ffmpeg decode timed out after {}s",
                         timeout.as_secs()
@@ -229,8 +229,8 @@ fn run_command_stdout_bounded(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return Err(Ok(format!("ffmpeg wait failed: {e}")));
             }
         }
@@ -444,7 +444,7 @@ mod tests {
         assert!(matches!(err, Ok(msg) if msg.contains("maximum allowed size")));
 
         let mut slow = Command::new("sh");
-        slow.args(["-c", "sleep 10"]);
+        slow.args(["-c", "exec sleep 10"]);
         let err = run_command_stdout_bounded(slow, 1024, Duration::from_millis(120)).unwrap_err();
         assert!(matches!(err, Ok(msg) if msg.contains("timed out")));
     }
