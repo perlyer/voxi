@@ -858,7 +858,7 @@ export function TranscriptView({
             className={`transcript-icon-btn${copied ? " is-copied" : ""}`}
             aria-label={copied ? s.copied : s.copyLabel}
             data-tooltip={copied ? s.copied : s.copyTitle}
-            onClick={onCopy}
+            onClick={() => onCopy()}
             disabled={pending === "copy" || turns.length === 0}
           >
             <span className="transcript-icon-swap" aria-hidden="true">
@@ -882,7 +882,7 @@ export function TranscriptView({
             className="transcript-icon-btn"
             aria-label={s.openFolder}
             data-tooltip={s.openFolder}
-            onClick={onOpenFolder}
+            onClick={() => onOpenFolder()}
             disabled={pending === "open_folder"}
           >
             <IconFinder />
@@ -1001,6 +1001,7 @@ export function TranscriptView({
                   ref={searchInputRef}
                   type="search"
                   className="transcript-search__input"
+                  aria-label={s.searchPlaceholder}
                   placeholder={s.searchPlaceholder}
                   value={query}
                   onChange={(e) => setQuery(e.currentTarget.value)}
@@ -1252,6 +1253,7 @@ export function TranscriptView({
                   <input
                     type="text"
                     className="analysis-runner__custom-title"
+                    aria-label={s.templatesCustomTitlePlaceholder}
                     placeholder={s.templatesCustomTitlePlaceholder}
                     value={customTitle}
                     onChange={(e) => setCustomTitle(e.target.value)}
@@ -1259,6 +1261,7 @@ export function TranscriptView({
                   <textarea
                     className="analysis-runner__custom-prompt"
                     rows={2}
+                    aria-label={s.templatesCustomPlaceholder}
                     placeholder={s.templatesCustomPlaceholder}
                     value={customPrompt}
                     onChange={(e) => setCustomPrompt(e.target.value)}
@@ -2252,7 +2255,8 @@ export function TranscriptView({
           uiLanguage={uiLanguage}
           aiEnabled={aiConfigured}
           onSave={async (annotations, caption) => {
-            await onSaveScreenshotAnnotations?.(
+            if (!onSaveScreenshotAnnotations) return false;
+            return onSaveScreenshotAnnotations(
               activeScreenshot.id,
               annotations,
               caption,

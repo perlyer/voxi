@@ -1,10 +1,13 @@
 use std::{
     env,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     thread,
     time::{Duration, Instant},
@@ -325,23 +328,60 @@ pub fn write_report_atomically(
     path: &Path,
     report: &ProductionCaptureReport,
 ) -> Result<(), String> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let file_name = path
         .file_name()
         .ok_or_else(|| "output path has no filename".to_owned())?;
     let parent = path
         .parent()
         .ok_or_else(|| "output path has no parent".to_owned())?;
-    let part = parent.join(format!(".{}.part", file_name.to_string_lossy()));
+    let sync_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let json = serde_json::to_vec_pretty(report).map_err(|error| error.to_string())?;
-    let mut file = File::create(&part).map_err(|error| error.to_string())?;
-    use std::io::Write;
-    file.write_all(&json).map_err(|error| error.to_string())?;
-    file.write_all(b"\n").map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
-    drop(file);
-    fs::rename(&part, path).map_err(|error| error.to_string())?;
+
+    let pid = std::process::id();
+    let mut part = None;
+    let mut file = None;
+    for _ in 0..64 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{}.{pid}.{seq}.part", file_name.to_string_lossy()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(opened) => {
+                part = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let (part, mut file) = match (part, file) {
+        (Some(part), Some(file)) => (part, file),
+        _ => return Err("failed to allocate unique temporary report file".to_owned()),
+    };
+
+    let write_and_rename = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(&json)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&part, path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_and_rename {
+        let _ = fs::remove_file(&part);
+        return Err(error.to_string());
+    }
     #[cfg(unix)]
-    File::open(parent)
+    File::open(sync_dir)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -657,4 +697,43 @@ fn main() {
         std::process::exit(1);
     }
     std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> ProductionCaptureReport {
+        ProbeSink::default().finish(CaptureMetrics::default(), 1)
+    }
+
+    #[test]
+    fn write_report_atomically_ignores_predictable_part_file_and_cleans_up_on_rename_error() {
+        let dir = env::temp_dir().join(format!("voxi-probe-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let output = dir.join("report.json");
+        let decoy = dir.join(".report.json.part");
+        fs::write(&decoy, b"untouched-decoy").unwrap();
+
+        write_report_atomically(&output, &sample_report()).unwrap();
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched-decoy");
+        assert_eq!(read_report(&output).unwrap().requested_duration_seconds, 1);
+
+        // Trigger a rename error by targeting an existing directory; temp .part must be unlinked.
+        let dir_target = dir.join("existing-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_report_atomically(&dir_target, &sample_report()).is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".existing-dir.") && name.ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

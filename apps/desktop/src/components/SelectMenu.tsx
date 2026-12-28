@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 
+import { getStrings } from "../i18n";
 import { IconCheck, IconChevronRight } from "./icons";
 
 export interface SelectOption {
@@ -15,7 +16,47 @@ export interface SelectMenuProps {
   options: readonly SelectOption[];
   searchable?: boolean;
   searchPlaceholder?: string;
+  emptyLabel?: string;
+  uiLanguage?: string;
   onChange: (value: string) => void;
+}
+
+function isTriggerOutOfView(el: HTMLElement): boolean {
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return true;
+  if (
+    rect.bottom <= 0 ||
+    rect.top >= window.innerHeight ||
+    rect.right <= 0 ||
+    rect.left >= window.innerWidth
+  ) {
+    return true;
+  }
+  let parent = el.parentElement;
+  while (parent && parent !== document.body && parent !== document.documentElement) {
+    const cs = window.getComputedStyle(parent);
+    const clipsY =
+      cs.overflowY === "auto" ||
+      cs.overflowY === "scroll" ||
+      cs.overflowY === "hidden" ||
+      cs.overflowY === "clip";
+    const clipsX =
+      cs.overflowX === "auto" ||
+      cs.overflowX === "scroll" ||
+      cs.overflowX === "hidden" ||
+      cs.overflowX === "clip";
+    if (clipsY || clipsX) {
+      const pr = parent.getBoundingClientRect();
+      if (clipsY && (rect.top < pr.top - 2 || rect.bottom > pr.bottom + 2)) {
+        return true;
+      }
+      if (clipsX && (rect.left < pr.left - 2 || rect.right > pr.right + 2)) {
+        return true;
+      }
+    }
+    parent = parent.parentElement;
+  }
+  return false;
 }
 
 interface PopoverCoords {
@@ -34,6 +75,8 @@ export function SelectMenu({
   options,
   searchable = false,
   searchPlaceholder = "Search…",
+  emptyLabel,
+  uiLanguage,
   onChange,
 }: SelectMenuProps) {
   const [open, setOpen] = useState(false);
@@ -58,12 +101,23 @@ export function SelectMenu({
     );
   }, [options, query, searchable]);
 
-  const updatePosition = () => {
+  const resolvedEmptyLabel =
+    emptyLabel ??
+    getStrings(
+      uiLanguage ??
+        (typeof document !== "undefined" ? document.documentElement.lang : "en"),
+    ).noSearchResultsShort;
+
+  const updatePosition = (closeIfDetached = false) => {
     const el = triggerRef.current;
     if (!el) return;
+    if (closeIfDetached && isTriggerOutOfView(el)) {
+      setOpen(false);
+      return;
+    }
     const rect = el.getBoundingClientRect();
-    const spaceBelow = window.innerHeight - rect.bottom - 12;
-    const spaceAbove = rect.top - 12;
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
+    const spaceAbove = Math.max(0, rect.top - 12);
     const viewportMax = Math.max(160, window.innerWidth - 16);
     const width = Math.min(viewportMax, Math.max(rect.width, 220));
     const left = Math.max(
@@ -82,7 +136,7 @@ export function SelectMenu({
         width,
         maxWidth,
         bottom: window.innerHeight - rect.top + 6,
-        maxHeight: Math.min(280, Math.max(140, spaceAbove)),
+        maxHeight: Math.min(280, Math.max(48, spaceAbove)),
       });
     } else {
       setCoords({
@@ -90,7 +144,7 @@ export function SelectMenu({
         width,
         maxWidth,
         top: rect.bottom + 6,
-        maxHeight: Math.min(280, Math.max(140, spaceBelow)),
+        maxHeight: Math.min(280, Math.max(48, spaceBelow)),
       });
     }
   };
@@ -100,7 +154,7 @@ export function SelectMenu({
       setQuery("");
       return;
     }
-    updatePosition();
+    updatePosition(false);
     let focusTimer = 0;
     if (searchable) {
       focusTimer = window.setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -121,16 +175,18 @@ export function SelectMenu({
       if (listRef.current && event.target instanceof Node && listRef.current.contains(event.target)) {
         return;
       }
-      updatePosition();
+      updatePosition(true);
     };
 
+    const handleResize = () => updatePosition(true);
+
     window.addEventListener("mousedown", handleMouseDown);
-    window.addEventListener("resize", updatePosition);
+    window.addEventListener("resize", handleResize);
     window.addEventListener("scroll", handleScroll, true);
     return () => {
       if (focusTimer) window.clearTimeout(focusTimer);
       window.removeEventListener("mousedown", handleMouseDown);
-      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("resize", handleResize);
       window.removeEventListener("scroll", handleScroll, true);
     };
   }, [open, searchable]);
@@ -145,6 +201,12 @@ export function SelectMenu({
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      } else if (event.key === "Tab") {
+        event.preventDefault();
         event.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
@@ -219,6 +281,7 @@ export function SelectMenu({
                   ref={searchInputRef}
                   type="text"
                   className="select-menu__search"
+                  aria-label={searchPlaceholder}
                   placeholder={searchPlaceholder}
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
@@ -227,9 +290,7 @@ export function SelectMenu({
             )}
             {filteredOptions.length === 0 && (
               <div className="select-menu__empty" role="status">
-                {searchPlaceholder.toLowerCase().includes("поиск")
-                  ? "Ничего не найдено"
-                  : "No results"}
+                {resolvedEmptyLabel}
               </div>
             )}
             {filteredOptions.map((option, idx) => {

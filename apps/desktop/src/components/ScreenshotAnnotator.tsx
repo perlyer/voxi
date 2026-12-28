@@ -22,6 +22,7 @@ import {
   IconTrash,
   IconUndo,
 } from "./icons";
+import { useDialogFocusTrap } from "./settingsShared";
 
 export type AnnotatorTool =
   | "select"
@@ -46,7 +47,7 @@ export interface ScreenshotAnnotatorProps {
   uiLanguage?: string;
   quickMode?: boolean;
   aiEnabled?: boolean;
-  onSave: (annotations: AnnotationsV1, caption: string | null) => Promise<boolean> | Promise<void> | void;
+  onSave: (annotations: AnnotationsV1, caption: string | null) => Promise<boolean | void> | void;
   onClose: () => void;
   onSelectScreenshot?: (screenshotId: string) => void;
   onJumpToAudio?: (ms: number) => void;
@@ -138,8 +139,11 @@ export function ScreenshotAnnotator({
     height: 0,
   });
 
+  const dialogRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+
+  useDialogFocusTrap(dialogRef, !quickMode);
   const imgRef = useRef<HTMLImageElement>(null);
   const pixelCanvasRef = useRef<HTMLCanvasElement>(null);
   const activeThumbRef = useRef<HTMLButtonElement>(null);
@@ -399,17 +403,24 @@ export function ScreenshotAnnotator({
     [caption, onClose, onSave],
   );
 
-  const ensureSavedBeforeAction = useCallback(async () => {
-    if (!isDirtyRef.current) return;
+  const ensureSavedBeforeAction = useCallback(async (): Promise<boolean> => {
+    if (!isDirtyRef.current) return true;
     setSaving(true);
+    setSaveError(false);
     try {
       const res = await onSave(
         { schema_version: 1, items: itemsRef.current },
         caption.trim() || null,
       );
-      if (res !== false) {
-        isDirtyRef.current = false;
+      if (res === false) {
+        setSaveError(true);
+        return false;
       }
+      isDirtyRef.current = false;
+      return true;
+    } catch {
+      setSaveError(true);
+      return false;
     } finally {
       setSaving(false);
     }
@@ -422,7 +433,8 @@ export function ScreenshotAnnotator({
       }
       switchingRef.current = true;
       try {
-        await ensureSavedBeforeAction();
+        const saved = await ensureSavedBeforeAction();
+        if (!saved) return;
         onSelectScreenshot(targetId);
       } finally {
         switchingRef.current = false;
@@ -550,6 +562,7 @@ export function ScreenshotAnnotator({
       if (textDraft !== null) {
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           setTextDraft(null);
         }
         return;
@@ -560,6 +573,7 @@ export function ScreenshotAnnotator({
 
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         handleRequestClose();
         return;
       }
@@ -863,7 +877,7 @@ export function ScreenshotAnnotator({
         }
       }}
     >
-      <div className="annotator-dialog">
+      <div className="annotator-dialog" ref={dialogRef}>
         <header className="annotator-head">
           <div className="annotator-head__meta">
             {navList && currentIndex >= 0 && (
@@ -930,8 +944,8 @@ export function ScreenshotAnnotator({
                 title={s.annotatorCopyImage}
                 onClick={() => {
                   void (async () => {
-                    await ensureSavedBeforeAction();
-                    onCopyImage(screenshot.id);
+                    const saved = await ensureSavedBeforeAction();
+                    if (saved) onCopyImage(screenshot.id);
                   })();
                 }}
               >
@@ -949,10 +963,15 @@ export function ScreenshotAnnotator({
                   setDescribing(true);
                   awaitingAiCaptionRef.current = true;
                   try {
-                    await ensureSavedBeforeAction();
+                    const saved = await ensureSavedBeforeAction();
+                    if (!saved) {
+                      awaitingAiCaptionRef.current = false;
+                      return;
+                    }
                     await onDescribeAi(screenshot.id);
-                  } finally {
+                  } catch {
                     awaitingAiCaptionRef.current = false;
+                  } finally {
                     setDescribing(false);
                   }
                 }}
@@ -1029,14 +1048,14 @@ export function ScreenshotAnnotator({
 
         {confirmDiscard && (
           <div className="annotator-confirm-bar" role="alert">
-            <span>{uiLanguage === "en" ? "Discard unsaved changes?" : "Закрыть без сохранения правок?"}</span>
+            <span>{s.annotatorDiscardPrompt}</span>
             <div className="annotator-confirm-bar__btns">
               <button
                 type="button"
                 className="btn btn--ghost btn--compact"
                 onClick={() => setConfirmDiscard(false)}
               >
-                <span>{uiLanguage === "en" ? "Cancel" : "Отмена"}</span>
+                <span>{s.annotatorDiscardCancel}</span>
               </button>
               <button
                 type="button"
@@ -1047,7 +1066,7 @@ export function ScreenshotAnnotator({
                   onClose();
                 }}
               >
-                <span>{uiLanguage === "en" ? "Discard" : "Закрыть"}</span>
+                <span>{s.annotatorDiscardConfirm}</span>
               </button>
               <button
                 type="button"
@@ -1063,11 +1082,7 @@ export function ScreenshotAnnotator({
 
         {saveError && (
           <div className="annotator-error-bar" role="alert">
-            <span>
-              {uiLanguage === "en"
-                ? "Failed to save annotations. Please try again."
-                : "Не удалось сохранить пометки. Попробуйте ещё раз."}
-            </span>
+            <span>{s.annotatorSaveError}</span>
           </div>
         )}
 
@@ -1324,6 +1339,7 @@ export function ScreenshotAnnotator({
                 <input
                   type="text"
                   autoFocus
+                  aria-label={s.annotatorTextInputLabel}
                   value={textDraft.value}
                   placeholder={s.annotatorTextPrompt}
                   onChange={(e) =>
@@ -1471,6 +1487,7 @@ export function ScreenshotAnnotator({
           <input
             type="text"
             className="annotator-caption"
+            aria-label={s.annotatorCaptionLabel}
             value={caption}
             placeholder={s.annotatorCaptionPlaceholder}
             onChange={(e) => {

@@ -159,9 +159,19 @@ export const DEFAULT_SCREEN_CAPTURE_SETTINGS: ScreenCaptureSettings = {
   excluded_apps: [...DEFAULT_EXCLUDED_APPS],
   disk_budget_mb: 500,
   filmstrip_retention_days: 14,
-  ocr_enabled: true,
+  ocr_enabled: false,
   auto_link_ai: true,
 };
+
+export function defaultScreenCaptureSettings(
+  platform?: string,
+): ScreenCaptureSettings {
+  return {
+    ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+    excluded_apps: [...DEFAULT_EXCLUDED_APPS],
+    ocr_enabled: platform === "macos",
+  };
+}
 
 export interface RecordingScreenStatus {
   mode: ScreenCaptureMode;
@@ -281,18 +291,19 @@ export function matchProjectRule(
   if (!rules || rules.length === 0) return null;
   const titleLower = (title ?? "").toLowerCase();
   const transcriptLower = turns
-    .slice(0, 120)
     .map((t) => t.text)
-    .join("\n")
+    .join(" ")
     .toLowerCase();
 
   let best: { score: number; rule: AiProjectRule } | null = null;
   for (const rule of rules) {
     if (!rule.enabled) continue;
+    const keywords = rule.match_keywords
+      .map((rawKw) => rawKw.trim().toLowerCase())
+      .filter((kw) => kw.length > 0);
+    if (keywords.length === 0) continue;
     let score = 0;
-    for (const rawKw of rule.match_keywords) {
-      const kw = rawKw.trim().toLowerCase();
-      if (!kw) continue;
+    for (const kw of keywords) {
       if (titleLower.includes(kw)) score += 3;
       if (transcriptLower.includes(kw)) score += 1;
     }
@@ -1147,11 +1158,11 @@ export function parseDesktopViewState(raw: unknown): DesktopViewState | null {
         auto_export_notes: candidate.settings.ai?.auto_export_notes ?? false,
       },
       screen_capture: {
-        ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+        ...defaultScreenCaptureSettings(candidate.engine.platform),
         ...(candidate.settings.screen_capture ?? {}),
         excluded_apps:
           candidate.settings.screen_capture?.excluded_apps ??
-          DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
+          [...DEFAULT_EXCLUDED_APPS],
       },
     },
     recording: candidate.recording

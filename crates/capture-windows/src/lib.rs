@@ -6,6 +6,8 @@ use std::sync::{
 use std::thread::JoinHandle;
 
 use async_trait::async_trait;
+#[cfg(windows)]
+use voxi_capture_api::{join_threads_bounded, DEFAULT_THREAD_JOIN_TIMEOUT};
 use voxi_capture_api::{
     load_level, CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics,
     CaptureSink, PreparedCapture, LEVEL_NONE_BITS,
@@ -18,37 +20,6 @@ pub fn bytes_le_to_f32(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
-}
-
-pub fn remap_channels(samples: &[f32], src_channels: usize, dst_channels: usize) -> Vec<f32> {
-    if src_channels == 0 || dst_channels == 0 || samples.is_empty() {
-        return Vec::new();
-    }
-    if src_channels == dst_channels {
-        return samples.to_vec();
-    }
-    let frames = samples.len() / src_channels;
-    let mut out = Vec::with_capacity(frames * dst_channels);
-    for frame in samples.chunks_exact(src_channels) {
-        match (src_channels, dst_channels) {
-            (_, 1) => {
-                let sum: f32 = frame.iter().copied().sum();
-                out.push(sum / src_channels as f32);
-            }
-            (1, _) => {
-                let v = frame[0];
-                for _ in 0..dst_channels {
-                    out.push(v);
-                }
-            }
-            _ => {
-                for ch in 0..dst_channels {
-                    out.push(frame[ch % src_channels]);
-                }
-            }
-        }
-    }
-    out
 }
 
 pub struct WindowsCaptureAdapter {
@@ -77,6 +48,19 @@ impl Default for WindowsCaptureAdapter {
     }
 }
 
+impl WindowsCaptureAdapter {
+    #[cfg(any(windows, test))]
+    fn rotate_session_handles(&mut self) -> (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>) {
+        let running = Arc::new(AtomicBool::new(true));
+        let system_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
+        let microphone_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
+        self.running = Arc::clone(&running);
+        self.system_level = Arc::clone(&system_level);
+        self.microphone_level = Arc::clone(&microphone_level);
+        (running, system_level, microphone_level)
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::{
@@ -89,17 +73,35 @@ mod platform {
         time::{Duration, Instant},
     };
 
-    use voxi_capture_api::{monotonic_ns, CaptureError, CaptureEvent, CaptureSink, PcmFrame};
+    use voxi_capture_api::{
+        join_threads_bounded, monotonic_ns, CaptureError, CaptureEvent, CaptureSink, PcmFrame,
+        DEFAULT_THREAD_JOIN_TIMEOUT,
+    };
     use voxi_domain::TrackRole;
     use wasapi::{
-        get_default_device, get_default_device_for_role, initialize_mta, DeviceCollection,
-        Direction, Role, SampleType, ShareMode, WasapiError, WaveFormat,
+        deinitialize, get_default_device, get_default_device_for_role, initialize_mta,
+        DeviceCollection, Direction, Role, SampleType, ShareMode, WasapiError, WaveFormat,
     };
 
     use super::{bytes_le_to_f32, rms_f32, store_level};
 
     const TARGET_SAMPLE_RATE: usize = 48_000;
     const SILENCE_STEP_MS: u64 = 40;
+
+    struct ComMtaGuard;
+
+    impl ComMtaGuard {
+        fn initialize() -> Result<Self, WasapiError> {
+            initialize_mta().ok()?;
+            Ok(Self)
+        }
+    }
+
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            deinitialize();
+        }
+    }
 
     pub fn spawn_capture_threads(
         sink: Arc<dyn CaptureSink>,
@@ -112,6 +114,7 @@ mod platform {
         let mic_thread = {
             let sink = Arc::clone(&sink);
             let running = Arc::clone(&running);
+            let running_for_err = Arc::clone(&running);
             thread::Builder::new()
                 .name("voxi-wasapi-mic".to_owned())
                 .spawn(move || {
@@ -126,7 +129,9 @@ mod platform {
                         start,
                     ) {
                         let _ = err;
-                        sink.push_event(CaptureEvent::Fatal { code: 101 });
+                        if running_for_err.load(Ordering::Acquire) {
+                            sink.push_event(CaptureEvent::Fatal { code: 101 });
+                        }
                     }
                 })
                 .map_err(|_| CaptureError::NativeFailure(101))?
@@ -135,6 +140,7 @@ mod platform {
         let sys_thread = {
             let sink = Arc::clone(&sink);
             let running_sys = Arc::clone(&running);
+            let running_for_err = Arc::clone(&running_sys);
             match thread::Builder::new()
                 .name("voxi-wasapi-loopback".to_owned())
                 .spawn(move || {
@@ -149,13 +155,15 @@ mod platform {
                         start,
                     ) {
                         let _ = err;
-                        sink.push_event(CaptureEvent::Fatal { code: 102 });
+                        if running_for_err.load(Ordering::Acquire) {
+                            sink.push_event(CaptureEvent::Fatal { code: 102 });
+                        }
                     }
                 }) {
                 Ok(handle) => handle,
                 Err(_) => {
                     running.store(false, Ordering::Release);
-                    let _ = mic_thread.join();
+                    join_threads_bounded(vec![mic_thread], DEFAULT_THREAD_JOIN_TIMEOUT);
                     return Err(CaptureError::NativeFailure(102));
                 }
             }
@@ -198,7 +206,8 @@ mod platform {
         level_slot: Arc<AtomicU32>,
         start: Instant,
     ) -> Result<(), WasapiError> {
-        let _ = initialize_mta();
+        // Declared first so Drop calls wasapi::deinitialize() only after all COM objects drop.
+        let _com_guard = ComMtaGuard::initialize()?;
         let device = open_device(loopback, device_id)?;
         let mut audio_client = device.get_iaudioclient()?;
         let desired_format = WaveFormat::new(
@@ -228,11 +237,17 @@ mod platform {
         while running.load(Ordering::Acquire) {
             match h_event.wait_for_event(SILENCE_STEP_MS as u32) {
                 Ok(()) => {
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
                     while let Some(frames) = capture_client.get_next_nbr_frames()? {
-                        if frames == 0 {
+                        if frames == 0 || !running.load(Ordering::Acquire) {
                             break;
                         }
                         let flags = capture_client.read_from_device_to_deque(&mut queue)?;
+                        if !running.load(Ordering::Acquire) {
+                            break;
+                        }
                         let bytes: Vec<u8> = queue.drain(..).collect();
                         let samples = if flags.silent {
                             vec![0.0_f32; bytes.len() / 4]
@@ -251,6 +266,9 @@ mod platform {
                     }
                 }
                 Err(WasapiError::EventTimeout) => {
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
                     // WASAPI loopback only signals buffer events while audio is playing.
                     // Emit wall-clock-accurate silence chunks so system & mic tracks stay aligned.
                     let elapsed = last_audio_at.elapsed();
@@ -271,6 +289,9 @@ mod platform {
                 }
                 Err(err) => {
                     let _ = audio_client.stop_stream();
+                    if !running.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     return Err(err);
                 }
             }
@@ -305,15 +326,12 @@ impl CaptureAdapter for WindowsCaptureAdapter {
         }
         #[cfg(windows)]
         {
-            self.system_level.store(LEVEL_NONE_BITS, Ordering::Release);
-            self.microphone_level
-                .store(LEVEL_NONE_BITS, Ordering::Release);
-            self.running.store(true, Ordering::Release);
+            let (running, system_level, microphone_level) = self.rotate_session_handles();
             match platform::spawn_capture_threads(
                 sink,
-                Arc::clone(&self.running),
-                Arc::clone(&self.microphone_level),
-                Arc::clone(&self.system_level),
+                Arc::clone(&running),
+                microphone_level,
+                system_level,
                 self.microphone_device_id.clone(),
             ) {
                 Ok(threads) => {
@@ -322,7 +340,7 @@ impl CaptureAdapter for WindowsCaptureAdapter {
                     Ok(())
                 }
                 Err(err) => {
-                    self.running.store(false, Ordering::Release);
+                    running.store(false, Ordering::Release);
                     Err(err)
                 }
             }
@@ -338,9 +356,8 @@ impl CaptureAdapter for WindowsCaptureAdapter {
         self.running.store(false, Ordering::Release);
         #[cfg(windows)]
         {
-            for handle in self.threads.drain(..) {
-                let _ = handle.join();
-            }
+            let threads = std::mem::take(&mut self.threads);
+            join_threads_bounded(threads, DEFAULT_THREAD_JOIN_TIMEOUT);
         }
         self.started = false;
         Ok(())
@@ -363,9 +380,8 @@ impl Drop for WindowsCaptureAdapter {
         self.running.store(false, Ordering::Release);
         #[cfg(windows)]
         {
-            for handle in self.threads.drain(..) {
-                let _ = handle.join();
-            }
+            let threads = std::mem::take(&mut self.threads);
+            join_threads_bounded(threads, DEFAULT_THREAD_JOIN_TIMEOUT);
         }
     }
 }
@@ -384,12 +400,25 @@ mod tests {
     }
 
     #[test]
-    fn remaps_stereo_to_mono_and_mono_to_stereo() {
-        assert_eq!(remap_channels(&[0.5, -0.5, 0.2, 0.4], 2, 1), vec![0.0, 0.3]);
-        assert_eq!(
-            remap_channels(&[0.25, -0.5], 1, 2),
-            vec![0.25, 0.25, -0.5, -0.5]
-        );
+    fn session_handles_are_isolated_across_sessions() {
+        let mut adapter = WindowsCaptureAdapter::default();
+        let (run1, sys1, mic1) = adapter.rotate_session_handles();
+        store_level(&sys1, Some(0.5));
+        store_level(&mic1, Some(0.25));
+        assert_eq!(adapter.levels().system_rms, Some(0.5));
+        assert_eq!(adapter.levels().microphone_rms, Some(0.25));
+
+        adapter.running.store(false, Ordering::Release);
+        let (run2, sys2, mic2) = adapter.rotate_session_handles();
+        assert!(run2.load(Ordering::Acquire));
+        assert!(!run1.load(Ordering::Acquire));
+        assert!(!Arc::ptr_eq(&run1, &run2));
+        assert!(!Arc::ptr_eq(&sys1, &sys2));
+        assert!(!Arc::ptr_eq(&mic1, &mic2));
+
+        store_level(&sys1, Some(0.9));
+        store_level(&mic1, Some(0.8));
+        assert_eq!(adapter.levels(), CaptureLevels::default());
     }
 
     #[test]

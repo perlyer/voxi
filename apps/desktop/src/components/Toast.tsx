@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import { IconClose } from "./icons";
 
@@ -38,5 +39,9 @@ export function Toast({
 }
 
 export function ToastHost({ children }: { children: ReactNode }) {
-  return <div className="toast-host">{children}</div>;
+  const host = <div className="toast-host">{children}</div>;
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(host, document.body);
+  }
+  return host;
 }

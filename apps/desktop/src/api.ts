@@ -69,7 +69,7 @@ export function analyzeRecording(
   }
   return invoke<DesktopViewState>("analyze_recording", {
     conversationId,
-    preset: preset ?? null,
+    preset: typeof preset === "string" ? preset : null,
   });
 }
 
@@ -201,7 +201,7 @@ export function batchAnalyzeUnanalyzed(
     return getState();
   }
   return invoke<DesktopViewState>("batch_analyze_unanalyzed", {
-    preset: preset ?? null,
+    preset: typeof preset === "string" ? preset : null,
   });
 }
 
@@ -435,7 +435,7 @@ export function copyTranscript(conversationId?: string): Promise<void> {
     return Promise.resolve();
   }
   return invoke<void>("copy_transcript", {
-    conversationId: conversationId ?? null,
+    conversationId: typeof conversationId === "string" ? conversationId : null,
   });
 }
 
@@ -465,7 +465,7 @@ export function openResultFolder(conversationId?: string): Promise<void> {
     return Promise.resolve();
   }
   return invoke<void>("open_result_folder", {
-    conversationId: conversationId ?? null,
+    conversationId: typeof conversationId === "string" ? conversationId : null,
   });
 }
 

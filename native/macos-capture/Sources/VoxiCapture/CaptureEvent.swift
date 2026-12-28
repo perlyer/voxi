@@ -103,9 +103,12 @@ public enum PcmConverter {
     }
 
     public static func convertPlanar(_ input: [[Float]], outputChannels: Int) -> [Float] {
-        guard let frames = input.first?.count, outputChannels > 0, !input.isEmpty else { return [] }
+        guard let frames = input.first?.count, outputChannels > 0, !input.isEmpty,
+              input.allSatisfy({ $0.count >= frames }) else { return [] }
+        let (capacity, overflow) = frames.multipliedReportingOverflow(by: outputChannels)
+        guard !overflow else { return [] }
         var out = [Float]()
-        out.reserveCapacity(frames * outputChannels)
+        out.reserveCapacity(capacity)
         if outputChannels == 1 {
             let inv = 1.0 / Float(input.count)
             for index in 0..<frames {
@@ -135,17 +138,26 @@ public enum PcmConverter {
     }
 
     public static func resample(_ input: [Float], channels: Int, inputRate: Double, outputRate: Double) -> [Float] {
-        guard channels > 0, inputRate > 0, outputRate > 0, inputRate != outputRate else { return input }
+        guard channels > 0,
+              inputRate.isFinite, outputRate.isFinite,
+              inputRate >= 1_000, inputRate <= 768_000,
+              outputRate >= 1_000, outputRate <= 768_000 else { return [] }
+        if inputRate == outputRate { return input }
         let frames = input.count / channels
         guard frames > 0 else { return [] }
-        let outputFrames = Int((Double(frames) * outputRate / inputRate).rounded())
-        guard outputFrames > 0 else { return [] }
+        let scaledFrames = (Double(frames) * outputRate / inputRate).rounded()
+        guard scaledFrames.isFinite, scaledFrames >= 1.0, scaledFrames < Double(Int.max) else { return [] }
+        let outputFrames = Int(scaledFrames)
+        let (capacity, overflow) = outputFrames.multipliedReportingOverflow(by: channels)
+        guard !overflow, outputFrames > 0 else { return [] }
         let ratio = inputRate / outputRate
         var out = [Float]()
-        out.reserveCapacity(outputFrames * channels)
+        out.reserveCapacity(capacity)
+        let maxFrameIndex = Double(frames - 1)
         for outputFrame in 0..<outputFrames {
             let srcPos = Double(outputFrame) * ratio
-            let idx0 = min(frames - 1, Int(srcPos.rounded(.down)))
+            let floored = min(maxFrameIndex, max(0.0, srcPos.rounded(.down)))
+            let idx0 = Int(floored)
             let idx1 = min(frames - 1, idx0 + 1)
             let frac = Float(srcPos - Double(idx0))
             let base0 = idx0 * channels

@@ -35,13 +35,24 @@ fn map_backend(mode: BackendMode) -> Backend {
     }
 }
 
-/// Quick header check verifying a user-selected custom file starts with the `GGUF` magic bytes.
+/// Quick header check verifying a user-selected custom file is a regular file (>= 24 bytes)
+/// starting with the `GGUF` magic bytes and a supported GGUF format version (1..=3).
 pub fn is_valid_gguf_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < 24 {
+        return false;
+    }
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+    let mut header = [0u8; 8];
+    if f.read_exact(&mut header).is_err() || &header[..4] != b"GGUF" {
+        return false;
+    }
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    (1..=3).contains(&version)
 }
 
 struct LoadedUniversalModel {
@@ -227,9 +238,11 @@ impl UniversalAsrManager {
                 if seg_text.is_empty() {
                     continue;
                 }
+                let start_ms = seg.t0_ms.max(0) as u64;
+                let end_ms = (seg.t1_ms.max(0) as u64).max(start_ms);
                 out.push(RawWhisperSegment {
-                    start_ms: seg.t0_ms.max(0) as u64,
-                    end_ms: seg.t1_ms.max(0) as u64,
+                    start_ms,
+                    end_ms,
                     text: seg_text,
                     no_speech_prob: 0.0,
                 });
@@ -258,11 +271,25 @@ mod tests {
     #[test]
     fn validates_gguf_magic_header() {
         let mut valid = NamedTempFile::new().unwrap();
-        valid.write_all(b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hdr = [0u8; 24];
+        hdr[..4].copy_from_slice(b"GGUF");
+        hdr[4..8].copy_from_slice(&3u32.to_le_bytes());
+        valid.write_all(&hdr).unwrap();
         assert!(is_valid_gguf_file(valid.path()));
 
+        let mut truncated = NamedTempFile::new().unwrap();
+        truncated.write_all(b"GGUF\x03\x00\x00\x00").unwrap();
+        assert!(!is_valid_gguf_file(truncated.path()));
+
+        let mut bad_ver = NamedTempFile::new().unwrap();
+        let mut bad_hdr = [0u8; 24];
+        bad_hdr[..4].copy_from_slice(b"GGUF");
+        bad_hdr[4..8].copy_from_slice(&99u32.to_le_bytes());
+        bad_ver.write_all(&bad_hdr).unwrap();
+        assert!(!is_valid_gguf_file(bad_ver.path()));
+
         let mut invalid = NamedTempFile::new().unwrap();
-        invalid.write_all(b"RIFF\x00\x00\x00\x00").unwrap();
+        invalid.write_all(&[0u8; 24]).unwrap();
         assert!(!is_valid_gguf_file(invalid.path()));
     }
 }

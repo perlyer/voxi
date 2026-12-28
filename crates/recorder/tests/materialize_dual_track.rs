@@ -635,3 +635,163 @@ fn materialize_rejects_output_parent_aliasing_source_root() {
         MaterializeError::OutputAliasesSource,
     );
 }
+
+#[test]
+fn materialize_roundtrips_short_final_frames_across_sample_rates() {
+    for sample_rate in [
+        8_000_u32, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let output_root = tempfile::tempdir().unwrap();
+        // 4096 + 17 = 4113 frames forces a 17-frame final verbatim block (< 64 frames).
+        let frames = 4_113_usize;
+        let mic = ramp(7, frames);
+        let sys = ramp(-11, frames * 2);
+        let sealed = seal_via_custom_segments(
+            root.path(),
+            &[
+                CustomSegment {
+                    role: TrackRole::Microphone,
+                    index: 0,
+                    samples: mic.clone(),
+                    sample_rate,
+                    channels: 1,
+                },
+                CustomSegment {
+                    role: TrackRole::System,
+                    index: 0,
+                    samples: sys.clone(),
+                    sample_rate,
+                    channels: 2,
+                },
+            ],
+        );
+
+        let materialized = materialize_dual_track(&sealed, output_root.path())
+            .unwrap_or_else(|err| panic!("sample_rate={sample_rate} failed: {err:?}"));
+        let mic_path = materialized.root.join("microphone.flac");
+        let sys_path = materialized.root.join("system.flac");
+
+        let mic_reader = claxon::FlacReader::open(&mic_path).unwrap();
+        assert_eq!(mic_reader.streaminfo().sample_rate, sample_rate);
+        assert_eq!(mic_reader.streaminfo().samples, Some(frames as u64));
+        let sys_reader = claxon::FlacReader::open(&sys_path).unwrap();
+        assert_eq!(sys_reader.streaminfo().sample_rate, sample_rate);
+        assert_eq!(sys_reader.streaminfo().samples, Some(frames as u64));
+
+        assert_eq!(
+            decode_flac(&mic_path),
+            mic.iter().map(|&s| i32::from(s)).collect::<Vec<_>>(),
+            "sample_rate={sample_rate} mic mismatch"
+        );
+        assert_eq!(
+            decode_flac(&sys_path),
+            sys.iter().map(|&s| i32::from(s)).collect::<Vec<_>>(),
+            "sample_rate={sample_rate} sys mismatch"
+        );
+    }
+}
+
+#[test]
+fn materialize_accepts_short_1_to_63_frame_tracks() {
+    for frames in [1_usize, 17, 32, 63] {
+        let root = tempfile::tempdir().unwrap();
+        let output_root = tempfile::tempdir().unwrap();
+        let mic = ramp(3, frames);
+        let sys = ramp(-5, frames * 2);
+        let sealed = seal_via_spool(
+            root.path(),
+            std::slice::from_ref(&mic),
+            std::slice::from_ref(&sys),
+        );
+
+        let materialized = materialize_dual_track(&sealed, output_root.path())
+            .unwrap_or_else(|err| panic!("frames={frames} failed: {err:?}"));
+        assert_eq!(materialized.microphone.frames, frames as u64);
+        assert_eq!(materialized.system.frames, frames as u64);
+        assert!(materialized.duration_ms >= 1);
+
+        let mic_path = materialized.root.join("microphone.flac");
+        let reader = claxon::FlacReader::open(&mic_path).unwrap();
+        assert_eq!(reader.streaminfo().min_block_size, 64);
+        assert_eq!(reader.streaminfo().max_block_size, 64);
+        assert_eq!(reader.streaminfo().samples, Some(frames as u64));
+        assert_eq!(
+            decode_flac(&mic_path),
+            mic.iter().map(|&s| i32::from(s)).collect::<Vec<_>>()
+        );
+
+        // Idempotent reuse also succeeds for short tracks.
+        let reused = materialize_dual_track(&sealed, output_root.path()).unwrap();
+        assert!(reused == materialized);
+    }
+}
+
+#[test]
+fn materialize_duration_ms_compares_milliseconds_across_distinct_sample_rates() {
+    let root = tempfile::tempdir().unwrap();
+    let output_root = tempfile::tempdir().unwrap();
+    // Mic: 48_000 frames @ 48 kHz = 1000 ms (more frames, shorter duration).
+    // Sys: 32_000 frames @ 16 kHz = 2000 ms (fewer frames, longer duration).
+    let sealed = seal_via_custom_segments(
+        root.path(),
+        &[
+            CustomSegment {
+                role: TrackRole::Microphone,
+                index: 0,
+                samples: ramp(1, 48_000),
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            CustomSegment {
+                role: TrackRole::System,
+                index: 0,
+                samples: ramp(2, 32_000 * 2),
+                sample_rate: 16_000,
+                channels: 2,
+            },
+        ],
+    );
+
+    let materialized = materialize_dual_track(&sealed, output_root.path()).unwrap();
+    assert_eq!(materialized.duration_ms, 2_000);
+}
+
+#[cfg(unix)]
+#[test]
+fn materialize_reuse_existing_rejects_symlinks_and_zero_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let output_root = tempfile::tempdir().unwrap();
+    let sealed = seal_via_spool(root.path(), &[ramp(0, 200)], &[ramp(0, 400)]);
+    let first = materialize_dual_track(&sealed, output_root.path()).unwrap();
+
+    // 1. Symlinked final_dir is rejected.
+    let alt_output = tempfile::tempdir().unwrap();
+    let symlink_dir = alt_output.path().join(sealed.conversation_id.to_string());
+    std::os::unix::fs::symlink(&first.root, &symlink_dir).unwrap();
+    assert_materialize_err(
+        materialize_dual_track(&sealed, alt_output.path()),
+        MaterializeError::OutputCollision,
+    );
+
+    // 2. Symlinked manifest.json inside final_dir is rejected.
+    let manifest_path = first.root.join("manifest.json");
+    let manifest_real = first.root.join("manifest.json.real");
+    fs::rename(&manifest_path, &manifest_real).unwrap();
+    std::os::unix::fs::symlink(&manifest_real, &manifest_path).unwrap();
+    assert_materialize_err(
+        materialize_dual_track(&sealed, output_root.path()),
+        MaterializeError::OutputCollision,
+    );
+
+    // 3. Restore real manifest.json with frames = 0 -> rejected.
+    fs::remove_file(&manifest_path).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_real).unwrap()).unwrap();
+    json["microphone"]["frames"] = serde_json::json!(0);
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    assert_materialize_err(
+        materialize_dual_track(&sealed, output_root.path()),
+        MaterializeError::OutputCollision,
+    );
+}

@@ -12,7 +12,10 @@ pub use mcp::run_mcp_stdio;
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -464,11 +467,20 @@ fn open_quick_annotate_async(handle: AppHandle) {
     });
 }
 
+static EXIT_ALLOWED: AtomicBool = AtomicBool::new(false);
+static EXIT_STOPPING: AtomicBool = AtomicBool::new(false);
+
 fn quit_gracefully(app: &AppHandle) {
     save_window_bounds(app, true);
     if let Some(backend) = app.try_state::<Arc<AppBackend>>() {
         let backend = Arc::clone(backend.inner());
         if backend.is_recording() {
+            if EXIT_STOPPING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = tokio::time::timeout(
@@ -476,11 +488,13 @@ fn quit_gracefully(app: &AppHandle) {
                     backend.stop_recording_for_shutdown(),
                 )
                 .await;
+                EXIT_ALLOWED.store(true, Ordering::Release);
                 handle.exit(0);
             });
             return;
         }
     }
+    EXIT_ALLOWED.store(true, Ordering::Release);
     app.exit(0);
 }
 
@@ -822,6 +836,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build(tauri::generate_context!())?;
 
     app.run(|handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            if !EXIT_ALLOWED.load(Ordering::Acquire) {
+                if let Some(backend) = handle.try_state::<Arc<AppBackend>>() {
+                    if backend.is_recording() {
+                        api.prevent_exit();
+                        quit_gracefully(handle);
+                    }
+                }
+            }
+        }
         RunEvent::Exit => {
             save_window_bounds(handle, true);
             if let Some(backend) = handle.try_state::<Arc<AppBackend>>() {

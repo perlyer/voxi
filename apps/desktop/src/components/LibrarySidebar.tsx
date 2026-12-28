@@ -110,6 +110,7 @@ export function LibrarySidebar({
   const installedAsrModels = ASR_MODELS.filter((m) =>
     view.engine.installed_models.includes(m.id),
   );
+  asrItemRefs.current.length = installedAsrModels.length + 1;
   const activeEngine = view.settings.asr_engine ?? "universal";
   const showGraph = view.settings.show_graph !== false;
 
@@ -150,6 +151,8 @@ export function LibrarySidebar({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setContextMenu(null);
       }
     };
@@ -198,6 +201,8 @@ export function LibrarySidebar({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setAsrMenuOpen(false);
         asrTriggerRef.current?.focus();
         return;

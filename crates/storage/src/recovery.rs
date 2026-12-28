@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -108,6 +108,7 @@ pub fn seal_recovered(
     let records = read_commits(&dir.join("journal.ndjson"))?;
     let mut seen = HashSet::new();
     let mut files = Vec::new();
+    let mut expected_bytes = HashMap::new();
     for record in records {
         let relative = Path::new(&record.file);
         if record.kind != "commit"
@@ -123,6 +124,7 @@ pub fn seal_recovered(
             })
             .unwrap_or(false);
         if valid_file && seen.insert(record.file.clone()) {
+            expected_bytes.insert(record.file.clone(), record.bytes);
             files.push(record.file);
         }
     }
@@ -131,7 +133,13 @@ pub fn seal_recovered(
             "no valid committed segments".into(),
         ));
     }
-    crate::seal::seal(dir.clone(), recovered.conversation_id, files)
+    let sealed = crate::seal::seal(dir.clone(), recovered.conversation_id, files)?;
+    for artifact in &sealed.manifest.artifacts {
+        if expected_bytes.get(&artifact.relative_path).copied() != Some(artifact.bytes) {
+            return Err(StorageError::InvalidSegment(artifact.relative_path.clone()));
+        }
+    }
+    Ok(sealed)
 }
 
 impl From<io::Error> for StorageError {

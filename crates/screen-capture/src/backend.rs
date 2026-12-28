@@ -93,27 +93,31 @@ fn platform_capture(
     ))
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn matches_exclusion_pattern(
     app_name: Option<&str>,
     title: Option<&str>,
     excluded: &[String],
 ) -> bool {
-    if let Some(t) = title {
-        let lower = t.to_lowercase();
-        if lower.contains("inprivate")
-            || lower.contains("incognito")
-            || lower.contains("private browsing")
-            || lower.contains("приватный просмотр")
-            || lower.contains("инкогнито")
-        {
-            return true;
-        }
+    let title_lower = title.map(|s| s.to_lowercase()).unwrap_or_default();
+    if !title_lower.is_empty()
+        && (title_lower.contains("inprivate")
+            || title_lower.contains("incognito")
+            || title_lower.contains("private browsing")
+            || title_lower.contains("приватный просмотр")
+            || title_lower.contains("инкогнито"))
+    {
+        return true;
     }
     let app_lower = app_name.map(|s| s.to_lowercase()).unwrap_or_default();
     for pat in excluded {
         let p = pat.trim().to_lowercase();
-        if !p.is_empty() && !app_lower.is_empty() && app_lower.contains(&p) {
+        if p.is_empty() {
+            continue;
+        }
+        if (!app_lower.is_empty() && app_lower.contains(&p))
+            || (!title_lower.is_empty() && title_lower.contains(&p))
+        {
             return true;
         }
     }
@@ -214,6 +218,9 @@ mod windows_capture {
             .map(|s| s.to_lowercase().contains("voxi"))
             .unwrap_or(false);
         if fg_is_voxi {
+            if matches_exclusion_pattern(Some("Voxi"), window_title.as_deref(), excluded_apps) {
+                return Err(CaptureFrameError::ExcludedApp);
+            }
             app_name = None;
             window_title = None;
         } else if matches_exclusion_pattern(
@@ -253,11 +260,22 @@ mod windows_capture {
                 })
             };
 
-        if width <= 0 || height <= 0 {
+        const MAX_GDI_DIM: i32 = 16_384;
+        const MAX_GDI_BYTES: usize = 256 * 1024 * 1024;
+        if width <= 0 || height <= 0 || width > MAX_GDI_DIM || height > MAX_GDI_DIM {
             return Err(CaptureFrameError::Unavailable(
-                "No active desktop bounds available".to_owned(),
+                "No valid active desktop bounds available".to_owned(),
             ));
         }
+        let Some(buf_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .filter(|&n| n <= MAX_GDI_BYTES)
+        else {
+            return Err(CaptureFrameError::Unavailable(
+                "Desktop capture dimensions exceed buffer limit".to_owned(),
+            ));
+        };
 
         let desktop = unsafe { GetDesktopWindow() };
         let hdc_screen = unsafe { GetDC(desktop) };
@@ -281,7 +299,10 @@ mod windows_capture {
 
         let old = unsafe { SelectObject(hdc_mem, hbmp) };
         let blt_ok = unsafe { BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, x, y, SRCCOPY) };
-        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        // Deselect bitmap from memory DC BEFORE GetDIBits per Microsoft's GDI contract.
+        unsafe { SelectObject(hdc_mem, old) };
+        let mut bgra = vec![0u8; buf_len];
+        let mut dib_ok = 0;
         if blt_ok != 0 {
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -304,7 +325,7 @@ mod windows_capture {
                     rgbReserved: 0,
                 }],
             };
-            let dib_ok = unsafe {
+            dib_ok = unsafe {
                 GetDIBits(
                     hdc_mem,
                     hbmp,
@@ -315,26 +336,19 @@ mod windows_capture {
                     DIB_RGB_COLORS,
                 )
             };
-            if dib_ok == 0 {
-                unsafe {
-                    SelectObject(hdc_mem, old);
-                    DeleteObject(hbmp);
-                    DeleteDC(hdc_mem);
-                    ReleaseDC(desktop, hdc_screen);
-                }
-                return Err(CaptureFrameError::Unavailable(
-                    "Windows GetDIBits failed".to_owned(),
-                ));
-            }
         }
         unsafe {
-            SelectObject(hdc_mem, old);
             DeleteObject(hbmp);
             DeleteDC(hdc_mem);
             ReleaseDC(desktop, hdc_screen);
         }
         if blt_ok == 0 {
             return Err(CaptureFrameError::Unavailable("BitBlt failed".to_owned()));
+        }
+        if dib_ok == 0 {
+            return Err(CaptureFrameError::Unavailable(
+                "Windows GetDIBits failed".to_owned(),
+            ));
         }
 
         for px in bgra.chunks_exact_mut(4) {
@@ -354,30 +368,112 @@ mod windows_capture {
     }
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+struct PrivateTempDir(std::path::PathBuf);
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+impl PrivateTempDir {
+    fn create(prefix: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = base.join(format!("{prefix}-{pid}-{nanos:x}-{seq}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Ok(Self(candidate)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Failed to create private temporary directory",
+        ))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_capture {
-    use std::{
-        process::{Command, Stdio},
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    use std::process::{Command, Stdio};
 
     use super::*;
 
+    fn parse_xprop_wm_class(raw: &str) -> Option<String> {
+        let after_eq = raw.split_once('=')?.1;
+        let quoted: Vec<&str> = after_eq.split('"').skip(1).step_by(2).collect();
+        quoted
+            .last()
+            .or_else(|| quoted.first())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     fn active_window_meta() -> (Option<String>, Option<String>) {
-        if let Ok(out) = Command::new("xdotool")
-            .args(["getactivewindow", "getwindowname"])
+        let win_id = Command::new("xdotool")
+            .arg("getactivewindow")
             .output()
-        {
-            if out.status.success() {
-                let title = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !title.is_empty() {
-                    return (None, Some(title));
-                }
-            }
-        }
-        (None, None)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let Some(win_id) = win_id else {
+            return (None, None);
+        };
+
+        let title = Command::new("xdotool")
+            .args(["getwindowname", &win_id])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let app_from_pid = Command::new("xdotool")
+            .args(["getwindowpid", &win_id])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
+            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let app_name = app_from_pid.or_else(|| {
+            Command::new("xprop")
+                .args(["-id", &win_id, "WM_CLASS"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_xprop_wm_class(&String::from_utf8_lossy(&o.stdout)))
+        });
+
+        (app_name, title)
     }
 
     pub fn capture_cli(
@@ -385,12 +481,19 @@ mod linux_capture {
         excluded_apps: &[String],
     ) -> Result<RawScreenFrame, CaptureFrameError> {
         let (app_name, window_title) = active_window_meta();
+        if !excluded_apps.is_empty() && app_name.is_none() && window_title.is_none() {
+            // Fail closed when privacy exclusions are configured but active window metadata
+            // cannot be inspected (e.g. Wayland without portal metadata or missing xdotool).
+            return Err(CaptureFrameError::ExcludedApp);
+        }
         if matches_exclusion_pattern(app_name.as_deref(), window_title.as_deref(), excluded_apps) {
             return Err(CaptureFrameError::ExcludedApp);
         }
 
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!("voxi-snap-{}-{seq}.png", std::process::id()));
+        let tmp_dir = PrivateTempDir::create("voxi-snap").map_err(|e| {
+            CaptureFrameError::Unavailable(format!("Create private screenshot temp dir: {e}"))
+        })?;
+        let tmp = tmp_dir.path().join("snap.png");
         let path_str = tmp.to_string_lossy().into_owned();
         let candidates: &[(&str, &[&str])] = &[
             ("grim", &[path_str.as_str()]),
@@ -410,23 +513,24 @@ mod linux_capture {
                 .stderr(Stdio::null())
                 .status()
             {
-                if status.success() && tmp.is_file() {
+                if status.success()
+                    && std::fs::symlink_metadata(&tmp)
+                        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                        .unwrap_or(false)
+                {
                     captured = true;
                     break;
                 }
             }
         }
         if !captured {
-            let _ = std::fs::remove_file(&tmp);
             return Err(CaptureFrameError::Unavailable(
                 "No Linux screenshot utility found (install grim, gnome-screenshot, spectacle, or scrot)".to_owned(),
             ));
         }
 
         let bytes = std::fs::read(&tmp)
-            .map_err(|e| CaptureFrameError::Unavailable(format!("Read temp screenshot: {e}")));
-        let _ = std::fs::remove_file(&tmp);
-        let bytes = bytes?;
+            .map_err(|e| CaptureFrameError::Unavailable(format!("Read temp screenshot: {e}")))?;
         let dyn_img = image::load_from_memory(&bytes)
             .map_err(|e| CaptureFrameError::Unavailable(format!("Decode screenshot: {e}")))?;
         let (w, h, rgba) = downscale_rgba_if_needed(dyn_img.to_rgba8(), max_dimension);
@@ -491,5 +595,62 @@ impl ScreenFrameProvider for MockScreenProvider {
         let pos = (*idx).min(frames.len() - 1);
         *idx += 1;
         frames[pos].clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_exclusion_pattern_checks_both_app_and_window_title() {
+        let excluded = vec![
+            "1Password".to_owned(),
+            "KeePassXC".to_owned(),
+            "Voxi".to_owned(),
+        ];
+        // App name absent (e.g. elevated Windows process or Linux fallback): window title still blocks.
+        assert!(matches_exclusion_pattern(
+            None,
+            Some("Vault — 1Password"),
+            &excluded
+        ));
+        assert!(matches_exclusion_pattern(
+            Some("keepassxc"),
+            Some("Database.kdbx"),
+            &excluded
+        ));
+        assert!(matches_exclusion_pattern(Some("Voxi"), None, &excluded));
+        // Private/incognito titles blocked even with empty excluded list.
+        assert!(matches_exclusion_pattern(
+            Some("Firefox"),
+            Some("New Tab — Private Browsing"),
+            &[]
+        ));
+        assert!(matches_exclusion_pattern(
+            Some("Chrome"),
+            Some("Новая вкладка — Инкогнито"),
+            &[]
+        ));
+        assert!(!matches_exclusion_pattern(
+            Some("Figma"),
+            Some("Design System"),
+            &excluded
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_dir_has_0700_permissions_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = {
+            let dir = PrivateTempDir::create("voxi-snap-test").unwrap();
+            let meta = std::fs::symlink_metadata(dir.path()).unwrap();
+            assert!(!meta.file_type().is_symlink());
+            assert!(meta.file_type().is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            dir.path().to_path_buf()
+        };
+        assert!(!path.exists());
     }
 }

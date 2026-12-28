@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use voxi_domain::{
     AnalysisActionItem, AnalysisV1, ScreenshotEntry, ScreenshotStatus, ScreenshotsV1,
-    TranscriptTurn, TranscriptV1,
+    TranscriptTurn,
 };
 use voxi_screen_capture::render::flatten_annotated_jpeg;
 use voxi_whisper::format_timestamp_mm_ss;
@@ -90,6 +90,14 @@ pub struct ObsidianExportResult {
     pub output_dir: String,
     pub exported_calls: usize,
     pub exported_tasks: usize,
+}
+
+fn default_untitled(ui_language: &str) -> &'static str {
+    if ui_language.eq_ignore_ascii_case("en") {
+        "Recording"
+    } else {
+        "Запись"
+    }
 }
 
 pub fn init_graph_schema(conn: &Connection) -> Result<(), String> {
@@ -558,6 +566,15 @@ fn index_conversation_analysis_inner(
 }
 
 pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Result<(), String> {
+    backfill_from_storage_for_lang(conn, recordings_root, "ru")
+}
+
+pub fn backfill_from_storage_for_lang(
+    conn: &Connection,
+    recordings_root: &Path,
+    ui_language: &str,
+) -> Result<(), String> {
+    let untitled = default_untitled(ui_language);
     let load_id_set = |sql: &str| -> HashSet<String> {
         conn.prepare(sql)
             .ok()
@@ -574,7 +591,7 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
 
     let mut stmt = conn
         .prepare(
-            "SELECT r.id, COALESCE(r.title, 'Запись'), a.payload_json
+            "SELECT r.id, COALESCE(r.title, ?1), a.payload_json
              FROM recordings r
              LEFT JOIN analyses a ON a.conversation_id = r.id
              ORDER BY r.created_at_ms ASC",
@@ -582,7 +599,9 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
         .map_err(|e| e.to_string())?;
 
     let records: Vec<(String, String, Option<String>)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map(params![untitled], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .collect();
@@ -597,7 +616,7 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
                 let actions_indexed = actions_ids.contains(&id);
                 let needs_entities = !entities_indexed && !analysis.entities.is_empty();
                 if !fts_exists || needs_entities {
-                    let turns = load_turns_from_disk(recordings_root, &id);
+                    let turns = crate::state::load_turns_from_dir(recordings_root, &id);
                     with_savepoint(conn, "sp_backfill_analysis", || {
                         index_conversation_analysis_inner(
                             conn,
@@ -619,7 +638,7 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
                 }
             }
         } else if !fts_exists {
-            let turns = load_turns_from_disk(recordings_root, &id);
+            let turns = crate::state::load_turns_from_dir(recordings_root, &id);
             if !turns.is_empty() {
                 index_conversation_transcript(conn, &id, &title, &turns)?;
             }
@@ -627,16 +646,6 @@ pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Resul
     }
 
     Ok(())
-}
-
-fn load_turns_from_disk(recordings_root: &Path, id: &str) -> Vec<TranscriptTurn> {
-    let path = recordings_root.join(id).join("transcript.json");
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<TranscriptV1>(&bytes)
-        .map(|doc| doc.turns)
-        .unwrap_or_default()
 }
 
 fn extract_search_tokens(raw: &str, max_tokens: usize) -> Vec<String> {
@@ -769,10 +778,19 @@ pub fn list_related_conversations(
     conn: &Connection,
     conversation_id: &str,
 ) -> Vec<RelatedRecordingSummary> {
+    list_related_conversations_for_lang(conn, conversation_id, "ru")
+}
+
+pub fn list_related_conversations_for_lang(
+    conn: &Connection,
+    conversation_id: &str,
+    ui_language: &str,
+) -> Vec<RelatedRecordingSummary> {
+    let untitled = default_untitled(ui_language);
     let Ok(mut stmt) = conn.prepare(
         "SELECT
             CASE WHEN l.source_id = ?1 THEN l.target_id ELSE l.source_id END AS peer_id,
-            COALESCE(r.title, 'Запись') AS title,
+            COALESCE(r.title, ?2) AS title,
             r.created_at_ms,
             r.duration_ms,
             l.relation,
@@ -786,7 +804,7 @@ pub fn list_related_conversations(
         return Vec::new();
     };
 
-    let Ok(rows) = stmt.query_map(params![conversation_id], |row| {
+    let Ok(rows) = stmt.query_map(params![conversation_id, untitled], |row| {
         Ok((
             RelatedRecordingSummary {
                 conversation_id: row.get(0)?,
@@ -913,6 +931,16 @@ pub fn build_knowledge_graph(
     query: Option<&str>,
     entity_kind: Option<&str>,
 ) -> KnowledgeGraphView {
+    build_knowledge_graph_for_lang(conn, query, entity_kind, "ru")
+}
+
+pub fn build_knowledge_graph_for_lang(
+    conn: &Connection,
+    query: Option<&str>,
+    entity_kind: Option<&str>,
+    ui_language: &str,
+) -> KnowledgeGraphView {
+    let untitled = default_untitled(ui_language);
     let trimmed_query = query.unwrap_or("").trim();
     let lower_query = trimmed_query.to_lowercase();
     let normalized_kind = entity_kind
@@ -988,14 +1016,14 @@ pub fn build_knowledge_graph(
     // Load matching recordings newest first (apply filters BEFORE LIMIT 200 so older matches stay visible).
     let all_conversations: Vec<GraphConversationNode> = conn
         .prepare(
-            "SELECT r.id, COALESCE(r.title, 'Запись'), r.created_at_ms, r.duration_ms, a.summary
+            "SELECT r.id, COALESCE(r.title, ?1), r.created_at_ms, r.duration_ms, a.summary
              FROM recordings r
              LEFT JOIN analyses a ON a.conversation_id = r.id
              ORDER BY r.created_at_ms DESC",
         )
         .ok()
         .and_then(|mut stmt| {
-            stmt.query_map([], |row| {
+            stmt.query_map(params![untitled], |row| {
                 let id: String = row.get(0)?;
                 let summary: Option<String> = row.get(4)?;
                 let has_analysis = summary.is_some();
@@ -1195,8 +1223,13 @@ fn load_projects_by_conversation(conn: &Connection) -> HashMap<String, Vec<Strin
 }
 
 pub fn list_action_items(conn: &Connection) -> Vec<ActionItemRecord> {
+    list_action_items_for_lang(conn, "ru")
+}
+
+pub fn list_action_items_for_lang(conn: &Connection, ui_language: &str) -> Vec<ActionItemRecord> {
+    let untitled = default_untitled(ui_language);
     let Ok(mut stmt) = conn.prepare(
-        "SELECT a.id, a.conversation_id, COALESCE(r.title, 'Запись'), r.created_at_ms, a.owner, a.task, a.done
+        "SELECT a.id, a.conversation_id, COALESCE(r.title, ?1), r.created_at_ms, a.owner, a.task, a.done
          FROM action_items a
          JOIN recordings r ON r.id = a.conversation_id
          ORDER BY a.done ASC, r.created_at_ms DESC, a.item_index ASC",
@@ -1204,7 +1237,7 @@ pub fn list_action_items(conn: &Connection) -> Vec<ActionItemRecord> {
         return Vec::new();
     };
 
-    let Ok(rows) = stmt.query_map([], |row| {
+    let Ok(rows) = stmt.query_map(params![untitled], |row| {
         Ok(ActionItemRecord {
             id: row.get(0)?,
             conversation_id: row.get(1)?,
@@ -1372,14 +1405,16 @@ fn load_ask_context_for_id(
     tokens: &[String],
     max_turns: usize,
     max_chars: usize,
+    ui_language: &str,
 ) -> Option<AskCallContext> {
+    let untitled = default_untitled(ui_language);
     let row: (String, i64, Option<String>) = conn
         .query_row(
-            "SELECT COALESCE(r.title, 'Запись'), r.created_at_ms, a.payload_json
+            "SELECT COALESCE(r.title, ?2), r.created_at_ms, a.payload_json
              FROM recordings r
              LEFT JOIN analyses a ON a.conversation_id = r.id
              WHERE r.id = ?1",
-            params![conversation_id],
+            params![conversation_id, untitled],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
@@ -1407,7 +1442,7 @@ fn load_ask_context_for_id(
         })
         .unwrap_or_default();
 
-    let turns = load_turns_from_disk(recordings_root, conversation_id);
+    let turns = crate::state::load_turns_from_dir(recordings_root, conversation_id);
     let mut excerpts = select_ask_excerpts(&turns, tokens, max_turns, max_chars);
     let screen_excerpts = select_screenshot_excerpts(conn, conversation_id, tokens);
     excerpts.extend(screen_excerpts);
@@ -1503,15 +1538,33 @@ pub fn gather_ask_context(
     question: &str,
     scope_conversation_id: Option<&str>,
 ) -> Vec<AskCallContext> {
+    gather_ask_context_for_lang(conn, recordings_root, question, scope_conversation_id, "ru")
+}
+
+pub fn gather_ask_context_for_lang(
+    conn: &Connection,
+    recordings_root: &Path,
+    question: &str,
+    scope_conversation_id: Option<&str>,
+    ui_language: &str,
+) -> Vec<AskCallContext> {
     let tokens = extract_search_tokens(question, 10);
 
     if let Some(conv_id) = scope_conversation_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return load_ask_context_for_id(conn, recordings_root, conv_id, &tokens, 42, 11_000)
-            .into_iter()
-            .collect();
+        return load_ask_context_for_id(
+            conn,
+            recordings_root,
+            conv_id,
+            &tokens,
+            42,
+            11_000,
+            ui_language,
+        )
+        .into_iter()
+        .collect();
     }
 
     let mut target_ids: Vec<String> = Vec::new();
@@ -1580,7 +1633,9 @@ pub fn gather_ask_context(
 
     target_ids
         .into_iter()
-        .filter_map(|id| load_ask_context_for_id(conn, recordings_root, &id, &tokens, 10, 2_200))
+        .filter_map(|id| {
+            load_ask_context_for_id(conn, recordings_root, &id, &tokens, 10, 2_200, ui_language)
+        })
         .collect()
 }
 
@@ -1661,9 +1716,18 @@ pub fn collect_obsidian_export_data(
     conn: &Connection,
     single_conversation_id: Option<&str>,
 ) -> Result<ObsidianExportData, String> {
+    collect_obsidian_export_data_for_lang(conn, single_conversation_id, "ru")
+}
+
+pub fn collect_obsidian_export_data_for_lang(
+    conn: &Connection,
+    single_conversation_id: Option<&str>,
+    ui_language: &str,
+) -> Result<ObsidianExportData, String> {
+    let untitled = default_untitled(ui_language);
     let mut stmt = conn
         .prepare(
-            "SELECT r.id, COALESCE(r.title, 'Запись'), r.created_at_ms, r.duration_ms, a.payload_json
+            "SELECT r.id, COALESCE(r.title, ?1), r.created_at_ms, r.duration_ms, a.payload_json
              FROM recordings r
              LEFT JOIN analyses a ON a.conversation_id = r.id
              ORDER BY r.created_at_ms DESC",
@@ -1671,7 +1735,7 @@ pub fn collect_obsidian_export_data(
         .map_err(|e| e.to_string())?;
 
     let raw_rows: Vec<(String, String, i64, u64, Option<String>)> = stmt
-        .query_map([], |row| {
+        .query_map(params![untitled], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -1690,7 +1754,7 @@ pub fn collect_obsidian_export_data(
         .collect();
     drop(stmt);
 
-    let all_items = list_action_items(conn);
+    let all_items = list_action_items_for_lang(conn, ui_language);
     let mut items_by_conv: HashMap<String, Vec<ActionItemRecord>> = HashMap::new();
     for item in all_items {
         items_by_conv
@@ -1707,10 +1771,16 @@ pub fn collect_obsidian_export_data(
         let stem = if used_stems.insert(base_stem.to_lowercase()) {
             base_stem
         } else {
-            let short = &conv_id[..8.min(conv_id.len())];
-            let unique = format!("{base_stem} ({short})");
-            used_stems.insert(unique.to_lowercase());
-            unique
+            // Use the random trailing UUIDv7 suffix (first 8 chars are timestamp and collide within 65.5s).
+            let tail_start = conv_id.len().saturating_sub(8);
+            let short = &conv_id[tail_start..];
+            let mut candidate = format!("{base_stem} ({short})");
+            let mut n = 2usize;
+            while !used_stems.insert(candidate.to_lowercase()) {
+                candidate = format!("{base_stem} ({short}-{n})");
+                n += 1;
+            }
+            candidate
         };
         stem_by_id.insert(conv_id.clone(), stem.clone());
         all_stems.push(stem);
@@ -1722,7 +1792,7 @@ pub fn collect_obsidian_export_data(
     {
         let date_str = format_date_iso_local(conn, created_at_ms);
         let entities = load_entity_names_for_conversation(conn, &conv_id);
-        let related = list_related_conversations(conn, &conv_id);
+        let related = list_related_conversations_for_lang(conn, &conv_id, ui_language);
         let conv_tasks = items_by_conv.remove(&conv_id).unwrap_or_default();
         rows.push(ObsidianCallExportRow {
             conv_id,
@@ -1773,7 +1843,7 @@ pub fn write_obsidian_export_data(
         let analysis = payload_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<AnalysisV1>(raw).ok());
-        let turns = load_turns_from_disk(recordings_root, &conv_id);
+        let turns = crate::state::load_turns_from_dir(recordings_root, &conv_id);
 
         let mut md = String::new();
         md.push_str("---\n");
@@ -1908,8 +1978,12 @@ pub fn write_obsidian_export_data(
                         let out_name = format!("{safe_shot_id}.jpg");
                         let dst_img = attach_dir.join(&out_name);
                         let flattened =
-                            flatten_annotated_jpeg(&src_bytes, &shot.annotations, None, 86)
-                                .unwrap_or(src_bytes);
+                            match flatten_annotated_jpeg(&src_bytes, &shot.annotations, None, 86) {
+                                Ok(bytes) => bytes,
+                                // Never leak raw unredacted bytes when redaction flattening fails.
+                                Err(_) if shot.annotations.has_redaction() => continue,
+                                Err(_) => src_bytes,
+                            };
                         if fs::write(&dst_img, flattened).is_ok() {
                             let ts = format_timestamp_mm_ss(shot.timestamp_ms);
                             let label = shot
@@ -1977,7 +2051,7 @@ pub fn export_obsidian_vault(
 
 #[cfg(test)]
 mod tests {
-    use voxi_domain::{AnalysisEntity, ConversationId, TrackRole};
+    use voxi_domain::{AnalysisEntity, ConversationId, TrackRole, TranscriptV1};
 
     use super::*;
 
@@ -2374,5 +2448,108 @@ mod tests {
             .iter()
             .any(|line| line.contains("[SCREEN 00:12 — Billing Dashboard]")
                 && line.contains("Q4 Revenue Growth")));
+    }
+
+    #[test]
+    fn obsidian_export_disambiguates_same_window_uuidv7_and_skips_unflattenable_redacted_images() {
+        use voxi_domain::{
+            AnnotationItem, AnnotationsV1, RedactStyle, ScreenshotInterval, ScreenshotTrigger,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_root = tmp.path().join("recordings");
+        let conn = setup_db();
+
+        // Two UUIDv7 IDs generated in the same millisecond share identical first 8 hex chars.
+        let id1 = ConversationId::new();
+        let id2 = ConversationId::new();
+        let s1 = id1.to_string();
+        let s2 = id2.to_string();
+        assert_eq!(&s1[..8], &s2[..8]);
+
+        insert_recording(&conn, &s1, "Weekly Sync", 1_700_000_000_000);
+        insert_recording(&conn, &s2, "Weekly Sync", 1_700_000_001_000);
+
+        // Attach a redacted screenshot with invalid JPEG bytes so flatten_annotated_jpeg fails.
+        let shot_dir = rec_root.join(&s1).join("screenshots");
+        fs::create_dir_all(&shot_dir).unwrap();
+        fs::write(
+            shot_dir.join("s_secret.jpg"),
+            b"RAW-SECRET-NOT-A-VALID-JPEG",
+        )
+        .unwrap();
+        let shots_doc = ScreenshotsV1::new(
+            id1,
+            vec![ScreenshotEntry {
+                id: "s_secret".to_owned(),
+                timestamp_ms: 1_000,
+                end_timestamp_ms: 2_000,
+                intervals: vec![ScreenshotInterval {
+                    start_ms: 1_000,
+                    end_ms: 2_000,
+                }],
+                relative_path: "screenshots/s_secret.jpg".to_owned(),
+                filmstrip_path: None,
+                width: 100,
+                height: 100,
+                app_name: Some("Browser".to_owned()),
+                window_title: Some("Secrets".to_owned()),
+                trigger: ScreenshotTrigger::Manual,
+                status: ScreenshotStatus::Promoted,
+                score_bps: 10_000,
+                pinned: true,
+                caption: None,
+                ocr_text: None,
+                linked_turn_index: None,
+                annotations: AnnotationsV1 {
+                    schema_version: 1,
+                    items: vec![AnnotationItem::Redact {
+                        id: "r1".to_owned(),
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.5,
+                        h: 0.5,
+                        style: RedactStyle::Solid,
+                    }],
+                },
+            }],
+        );
+        fs::write(
+            rec_root.join(&s1).join("screenshots.json"),
+            serde_json::to_vec(&shots_doc).unwrap(),
+        )
+        .unwrap();
+
+        let vault = tmp.path().join("vault");
+        let res = export_obsidian_vault(&conn, &rec_root, &vault, None).unwrap();
+        assert_eq!(res.exported_calls, 2);
+
+        let md_files: Vec<_> = fs::read_dir(vault.join("Calls"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(md_files.len(), 2);
+        // Raw unredacted image must NOT have been copied into Attachments.
+        assert!(!vault
+            .join("Attachments")
+            .join(&s1)
+            .join("s_secret.jpg")
+            .exists());
+
+        // English graph fallback uses "Recording" rather than Russian "Запись".
+        let id3 = ConversationId::new().to_string();
+        conn.execute(
+            "INSERT INTO recordings (id, title, created_at_ms, duration_ms, status, storage_bytes)
+             VALUES (?1, NULL, 1700000002000, 1000, 'ready', 10)",
+            params![id3],
+        )
+        .unwrap();
+        let en_graph = build_knowledge_graph_for_lang(&conn, None, None, "en");
+        let untitled = en_graph
+            .conversations
+            .iter()
+            .find(|c| c.conversation_id == id3)
+            .unwrap();
+        assert_eq!(untitled.title, "Recording");
     }
 }

@@ -607,3 +607,272 @@ private func planarFloat32Format(channels: UInt32) -> AudioStreamBasicDescriptio
         mReserved: 0
     )
 }
+
+private final class BlockingStreamFactory: CaptureStreamFactory, @unchecked Sendable {
+    enum BlockPhase { case make, start }
+    private let phase: BlockPhase
+    private let entered = DispatchSemaphore(value: 0)
+    private let release = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var _createdStreams = [BlockingStream]()
+    private var _stoppedCount = 0
+
+    init(blockDuring phase: BlockPhase) {
+        self.phase = phase
+    }
+
+    var stoppedCount: Int { lock.withLock { _stoppedCount } }
+
+    func waitUntilEnteredAsync() async -> DispatchTimeoutResult {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { [entered] in
+                continuation.resume(returning: entered.wait(timeout: .now() + 2))
+            }
+        }
+    }
+
+    func unblock() {
+        release.signal()
+    }
+
+    func initialStream(microphoneID: String) -> (any CaptureStream)? {
+        BlockingStream(factory: self, shouldBlockStart: false)
+    }
+
+    func make(microphoneID: String, output: SCStreamOutput, queue: DispatchQueue) async throws -> any CaptureStream {
+        if phase == .make {
+            entered.signal()
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global().async { [release] in
+                    release.wait()
+                    cont.resume()
+                }
+            }
+        }
+        let stream = BlockingStream(factory: self, shouldBlockStart: phase == .start)
+        lock.withLock { _createdStreams.append(stream) }
+        return stream
+    }
+
+    private final class BlockingStream: CaptureStream, @unchecked Sendable {
+        unowned let factory: BlockingStreamFactory
+        let shouldBlockStart: Bool
+
+        init(factory: BlockingStreamFactory, shouldBlockStart: Bool) {
+            self.factory = factory
+            self.shouldBlockStart = shouldBlockStart
+        }
+
+        func startCapture() async throws {
+            if shouldBlockStart {
+                factory.entered.signal()
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().async { [factory] in
+                        factory.release.wait()
+                        cont.resume()
+                    }
+                }
+            }
+        }
+
+        func stopCapture() async throws {
+            factory.lock.withLock { factory._stoppedCount += 1 }
+        }
+    }
+}
+
+private final class AlreadyStoppedErrorStreamFactory: CaptureStreamFactory {
+    private var initial: AlreadyStoppedStream?
+    var stream: (any CaptureStream)? { initial }
+
+    func make(microphoneID: String, output: SCStreamOutput, queue: DispatchQueue) async throws -> any CaptureStream {
+        AlreadyStoppedStream()
+    }
+
+    func initialStream(microphoneID: String) -> (any CaptureStream)? {
+        let s = AlreadyStoppedStream()
+        initial = s
+        return s
+    }
+
+    private final class AlreadyStoppedStream: CaptureStream {
+        func startCapture() async throws {}
+        func stopCapture() async throws {
+            throw NSError(
+                domain: SCStreamErrorDomain,
+                code: SCStreamError.attemptToStopStreamState.rawValue
+            )
+        }
+    }
+}
+
+private final class EventCountingCallbacks: CaptureSessionCallbacks, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _events = [(kind: UInt32, detail: UInt32, generation: UInt64)]()
+    private var _pcmCount = 0
+
+    var context: UnsafeMutableRawPointer? { Unmanaged.passUnretained(self).toOpaque() }
+    var eventCallback: VoxiCaptureEventCallback { Self.event }
+    var pcmCallback: VoxiCapturePcmCallback { Self.pcm }
+    var events: [(kind: UInt32, detail: UInt32, generation: UInt64)] { lock.withLock { _events } }
+    var pcmCount: Int { lock.withLock { _pcmCount } }
+
+    private static let event: VoxiCaptureEventCallback = { context, kind, _, _, detail, _, generation in
+        guard let context else { return }
+        let target = Unmanaged<EventCountingCallbacks>.fromOpaque(context).takeUnretainedValue()
+        target.lock.withLock { target._events.append((kind, detail, generation)) }
+    }
+
+    private static let pcm: VoxiCapturePcmCallback = { context, _, _, _, _, _ in
+        guard let context else { return }
+        let target = Unmanaged<EventCountingCallbacks>.fromOpaque(context).takeUnretainedValue()
+        target.lock.withLock { target._pcmCount += 1 }
+    }
+}
+
+private func runOffCooperativePool<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+            continuation.resume(returning: work())
+        }
+    }
+}
+
+@Test func timedOutStartRefusesZeroStopWhileTaskInFlightAndStopsStreamOnUnblock() async {
+    let factory = BlockingStreamFactory(blockDuring: .start)
+    let callbacks = EventCountingCallbacks()
+    let session = CaptureSession(
+        context: callbacks.context,
+        eventCallback: callbacks.eventCallback,
+        pcmCallback: callbacks.pcmCallback,
+        streamFactory: factory,
+        lifecycleTimeout: .milliseconds(120),
+        microphoneAccessCheck: { true },
+        resolveMicrophoneID: { _ in "test-mic" }
+    )
+
+    let startTask = Task { await runOffCooperativePool { session.start() } }
+    #expect(await factory.waitUntilEnteredAsync() == .success)
+    #expect(await startTask.value == -2)
+    #expect(session.hasInFlightLifecycleTasksForTesting)
+
+    // While the timed-out start Task is still blocked, stop() must NOT return 0.
+    #expect(await runOffCooperativePool { session.stop() } == -20)
+    #expect(session.hasInFlightLifecycleTasksForTesting)
+
+    // Unblock the orphaned start Task; it must detect cancellation, stop the stream,
+    // emit zero callbacks, and allow a subsequent stop() retry to quiesce cleanly.
+    factory.unblock()
+    for _ in 0..<200 where session.hasInFlightLifecycleTasksForTesting {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+
+    #expect(!session.hasInFlightLifecycleTasksForTesting)
+    #expect(factory.stoppedCount == 1)
+    #expect(callbacks.events.isEmpty)
+    #expect(callbacks.pcmCount == 0)
+    #expect(await runOffCooperativePool { session.stop() } == 0)
+    #expect(!session.hasActiveStreamForTesting)
+}
+
+@Test func timedOutRebindRefusesZeroStopWhileTaskInFlightAndSuppressesGenerationTwo() async {
+    let factory = BlockingStreamFactory(blockDuring: .start)
+    let callbacks = EventCountingCallbacks()
+    let session = await CaptureSession.forTesting(
+        factory: factory,
+        initialInputID: "old",
+        callbacks: callbacks,
+        lifecycleTimeout: .milliseconds(120)
+    )
+
+    let rebindTask = Task {
+        try await session.rebindMicrophoneForTesting(to: "new", endpointID: 11)
+    }
+    #expect(await factory.waitUntilEnteredAsync() == .success)
+    await #expect(throws: CancellationError.self) {
+        try await rebindTask.value
+    }
+    #expect(session.hasInFlightLifecycleTasksForTesting)
+    #expect(await runOffCooperativePool { session.stop() } == -20)
+
+    factory.unblock()
+    for _ in 0..<200 where session.hasInFlightLifecycleTasksForTesting {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+
+    #expect(!session.hasInFlightLifecycleTasksForTesting)
+    #expect(factory.stoppedCount == 2)
+    #expect(callbacks.events.isEmpty)
+    #expect(await runOffCooperativePool { session.stop() } == 0)
+    #expect(!session.hasActiveStreamForTesting)
+}
+
+@Test func streamTerminatedViaDidStopWithErrorStopsCleanlyAndRemovesObservers() async throws {
+    let registrar = RecordingAudioPropertyListenerRegistrar()
+    let factory = AlreadyStoppedErrorStreamFactory()
+    let callbacks = EventCountingCallbacks()
+    let session = await CaptureSession.forTesting(
+        factory: factory,
+        initialInputID: "old",
+        callbacks: callbacks,
+        listenerRegistrar: registrar
+    )
+    #expect(session.installDeviceObserverForTesting())
+
+    let stream = try #require(factory.stream)
+    session.simulateStreamDidStopWithErrorForTesting(stream)
+
+    #expect(callbacks.events.contains(where: { $0.kind == CaptureEventKind.fatal.rawValue && $0.detail == 9 }))
+    #expect(session.stop() == 0)
+    #expect(!session.hasActiveStreamForTesting)
+    #expect(registrar.removedQueueLabels.count == 2)
+}
+
+@Test func pcmConverterAndExtractorRejectMalformedRatesAndRaggedPlanes() {
+    #expect(PcmConverter.convertPlanar([[1, 2, 3], [4]], outputChannels: 1).isEmpty)
+    #expect(PcmConverter.convertPlanar([[1, 2, 3], [4]], outputChannels: 2).isEmpty)
+
+    #expect(PcmConverter.resample([0.5, -0.5], channels: 1, inputRate: .nan, outputRate: 48_000).isEmpty)
+    #expect(PcmConverter.resample([0.5, -0.5], channels: 1, inputRate: .infinity, outputRate: 48_000).isEmpty)
+    #expect(PcmConverter.resample([0.5, -0.5], channels: 1, inputRate: 48_000, outputRate: .infinity).isEmpty)
+    #expect(PcmConverter.resample([0.5, -0.5], channels: 1, inputRate: 500, outputRate: 48_000).isEmpty)
+    #expect(PcmConverter.resample([0.5, -0.5], channels: 1, inputRate: 48_000, outputRate: 1_000_000).isEmpty)
+
+    var badRateFormat = planarFloat32Format(channels: 1)
+    badRateFormat.mSampleRate = .nan
+    #expect(!AudioBufferListPcmExtractor.supports(badRateFormat))
+    badRateFormat.mSampleRate = .infinity
+    #expect(!AudioBufferListPcmExtractor.supports(badRateFormat))
+    badRateFormat.mSampleRate = 500
+    #expect(!AudioBufferListPcmExtractor.supports(badRateFormat))
+    badRateFormat.mSampleRate = 1_000_000
+    #expect(!AudioBufferListPcmExtractor.supports(badRateFormat))
+    badRateFormat.mSampleRate = 48_000
+    #expect(AudioBufferListPcmExtractor.supports(badRateFormat))
+}
+
+@Test func bridgeRejectsNullCallbacksAndInvalidScreenOcrOrCapturePointers() {
+    let eventCb: VoxiCaptureEventCallback = { _, _, _, _, _, _, _ in }
+    let pcmCb: VoxiCapturePcmCallback = { _, _, _, _, _, _ in }
+
+    #expect(voxi_capture_create(nil, nil, pcmCb) == nil)
+    #expect(voxi_capture_create(nil, eventCb, nil) == nil)
+    #expect(voxi_capture_create(nil, nil, nil) == nil)
+
+    var len: UInt = 123
+    var width: UInt32 = 456
+    var height: UInt32 = 789
+    let captureRc = voxi_screen_capture_frame(0, 512, nil, nil, &len, &width, &height, nil, nil)
+    #expect(captureRc == -3)
+    #expect(len == 0)
+    #expect(width == 0)
+    #expect(height == 0)
+
+    var sampleByte: UInt8 = 0
+    var outText: UnsafeMutablePointer<CChar>? = nil
+    let ocrRc = withUnsafePointer(to: &sampleByte) { ptr in
+        voxi_screen_ocr_image(ptr, UInt.max, &outText)
+    }
+    #expect(ocrRc == -1)
+    #expect(outText == nil)
+}

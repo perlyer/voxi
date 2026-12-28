@@ -127,7 +127,15 @@ export function useDesktopState(): UseDesktopStateResult {
   const [copyFlashKey, setCopyFlashKey] = useState(0);
   const [pathCopyFlashKey, setPathCopyFlashKey] = useState(0);
 
-  const pendingSetRef = useRef<Set<Exclude<PendingAction, null>>>(new Set());
+  const pendingCountsRef = useRef<Map<Exclude<PendingAction, null>, number>>(
+    new Map(),
+  );
+  const queuedSettingsRef = useRef<{
+    settings: AppSettings;
+    silent: boolean;
+    resolvers: Array<(ok: boolean) => void>;
+  } | null>(null);
+  const screenshotEditChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const revisionRef = useRef<number>(-1);
   const selectSeqRef = useRef<number>(0);
   const noticeSeqRef = useRef<number>(0);
@@ -220,17 +228,21 @@ export function useDesktopState(): UseDesktopStateResult {
       fn: () => Promise<T>,
       onSuccess?: (result: T) => void,
     ): Promise<boolean> => {
-      const active = pendingSetRef.current;
-      // Only guard same-action re-entry or mutually exclusive recording transitions.
+      const counts = pendingCountsRef.current;
+      const hasAction = (key: Exclude<PendingAction, null>) =>
+        (counts.get(key) ?? 0) > 0;
+      const allowConcurrent =
+        action === "select_recording" || action === "screenshot_edit";
+      // Guard same-action re-entry (except concurrent/queued actions) and mutually exclusive recording transitions.
       if (
-        action !== "select_recording" &&
-        (active.has(action) ||
+        !allowConcurrent &&
+        (hasAction(action) ||
           ((action === "start" || action === "stop") &&
-            (active.has("start") || active.has("stop"))))
+            (hasAction("start") || hasAction("stop"))))
       ) {
         return false;
       }
-      active.add(action);
+      counts.set(action, (counts.get(action) ?? 0) + 1);
       setPending(action);
       setActionError(null);
       try {
@@ -242,12 +254,76 @@ export function useDesktopState(): UseDesktopStateResult {
         setActionError(localizeBackendError(msg, langRef.current));
         return false;
       } finally {
-        active.delete(action);
-        const remaining = Array.from(active);
+        const nextCount = (counts.get(action) ?? 1) - 1;
+        if (nextCount <= 0) {
+          counts.delete(action);
+        } else {
+          counts.set(action, nextCount);
+        }
+        const remaining = Array.from(counts.keys());
         setPending(remaining.length > 0 ? remaining[remaining.length - 1] : null);
       }
     },
     [],
+  );
+
+  const enqueueSettingsUpdate = useCallback(
+    (settings: AppSettings, options?: { silent?: boolean }): Promise<boolean> => {
+      const silent = Boolean(options?.silent);
+      const isInFlight = (pendingCountsRef.current.get("update_settings") ?? 0) > 0;
+      if (isInFlight) {
+        return new Promise<boolean>((resolve) => {
+          const prev = queuedSettingsRef.current;
+          queuedSettingsRef.current = {
+            settings,
+            silent: prev ? prev.silent && silent : silent,
+            resolvers: prev ? [...prev.resolvers, resolve] : [resolve],
+          };
+        });
+      }
+
+      const execute = async (
+        targetSettings: AppSettings,
+        targetSilent: boolean,
+      ): Promise<boolean> => {
+        const ok = await runAction(
+          "update_settings",
+          () => api.updateSettings(targetSettings),
+          (res) => {
+            applyRaw(res);
+            langRef.current = targetSettings.ui_language;
+            if (!targetSilent) {
+              showNotice(getStrings(langRef.current).notices.settingsSaved);
+            }
+          },
+        );
+        const queued = queuedSettingsRef.current;
+        if (queued !== null) {
+          queuedSettingsRef.current = null;
+          const nextOk = await execute(queued.settings, queued.silent);
+          for (const resolve of queued.resolvers) {
+            resolve(nextOk);
+          }
+        }
+        return ok;
+      };
+
+      return execute(settings, silent);
+    },
+    [applyRaw, runAction, showNotice],
+  );
+
+  const enqueueScreenshotEdit = useCallback(
+    <T,>(
+      fn: () => Promise<T>,
+      onSuccess?: (result: T) => void,
+    ): Promise<boolean> => {
+      const run = () => runAction("screenshot_edit", fn, onSuccess);
+      const next = screenshotEditChainRef.current.then(run, run);
+      screenshotEditChainRef.current = next;
+      return next;
+    },
+    [runAction],
   );
 
   const reportAsyncError = useCallback((err: unknown) => {
@@ -336,13 +412,7 @@ export function useDesktopState(): UseDesktopStateResult {
     openResultFolder: (conversationId) =>
       void runAction("open_folder", () => api.openResultFolder(conversationId)),
     updateSettings: (settings, options) =>
-      runAction("update_settings", () => api.updateSettings(settings), (res) => {
-        applyRaw(res);
-        langRef.current = settings.ui_language;
-        if (!options?.silent) {
-          showNotice(getStrings(langRef.current).notices.settingsSaved);
-        }
-      }),
+      enqueueSettingsUpdate(settings, options),
     downloadModel: (modelId) =>
       void runAction("download", () => api.downloadModel(modelId), (res) => {
         applyRaw(res);
@@ -388,8 +458,7 @@ export function useDesktopState(): UseDesktopStateResult {
     toggleScreenCapturePause: () =>
       void runAction("screenshot", api.toggleScreenCapturePause, applyRaw),
     updateScreenshotAnnotations: (convId, shotId, annotations, caption) =>
-      runAction(
-        "screenshot_edit",
+      enqueueScreenshotEdit(
         () => api.updateScreenshotAnnotations(convId, shotId, annotations, caption),
         (res) => {
           applyRaw(res);
@@ -397,14 +466,12 @@ export function useDesktopState(): UseDesktopStateResult {
         },
       ),
     setScreenshotStatus: (convId, shotId, status) =>
-      runAction(
-        "screenshot_edit",
+      enqueueScreenshotEdit(
         () => api.setScreenshotStatus(convId, shotId, status),
         applyRaw,
       ),
     deleteScreenshot: (convId, shotId) =>
-      runAction(
-        "screenshot_edit",
+      enqueueScreenshotEdit(
         () => api.deleteScreenshot(convId, shotId),
         (res) => {
           applyRaw(res);
@@ -412,8 +479,7 @@ export function useDesktopState(): UseDesktopStateResult {
         },
       ),
     copyScreenshotImage: (convId, shotId) =>
-      runAction(
-        "screenshot_edit",
+      enqueueScreenshotEdit(
         () => api.copyScreenshotImage(convId, shotId),
         () => {
           showNotice(getStrings(langRef.current).notices.screenshotCopied);
@@ -426,7 +492,6 @@ export function useDesktopState(): UseDesktopStateResult {
         applyRaw,
       ),
     clearError: () => {
-      lastViewErrorRef.current = null;
       setActionError(null);
     },
   };

@@ -1,6 +1,5 @@
 import type {
   AiProvider,
-  AnalysisPreset,
   AsrEngine,
   EntityKind,
   ModelId,
@@ -61,6 +60,7 @@ export interface UiStrings {
   bootingSubtitle: string;
   defaultError: string;
   closeToast: string;
+  noSearchResultsShort: string;
   notices: {
     settingsSaved: string;
     modelDownloaded: string;
@@ -117,7 +117,6 @@ export interface UiStrings {
     settings: string;
     setupWizard: string;
     activeMicLabel: (name: string) => string;
-    dropAudioHint: string;
   };
   onboarding: {
     screenLabel: string;
@@ -232,7 +231,6 @@ export interface UiStrings {
     setupWhisper: string;
     noSearchResults: (query: string) => string;
     copyPathLabel: string;
-    copyPathTitle: string;
     copyPathMenuLabel: string;
     copyPathChoices: Record<ResultPathKind, string>;
     tabTranscript: string;
@@ -251,7 +249,6 @@ export interface UiStrings {
     visualsInlineToggle: string;
     visualsAnnotationsCount: (n: number) => string;
     filmstripTitle: (n: number) => string;
-    filmstripEmpty: string;
     annotatorTitle: string;
     annotatorMarkupToggle: string;
     annotatorToolSelect: string;
@@ -274,6 +271,12 @@ export interface UiStrings {
     annotatorSave: string;
     annotatorSaveClose: string;
     annotatorClose: string;
+    annotatorDiscardPrompt: string;
+    annotatorDiscardCancel: string;
+    annotatorDiscardConfirm: string;
+    annotatorSaveError: string;
+    annotatorCaptionLabel: string;
+    annotatorTextInputLabel: string;
     annotatorQuickHint: string;
     annotatorPrev: string;
     annotatorNext: string;
@@ -284,8 +287,6 @@ export interface UiStrings {
     annotatorFilmstripLabel: string;
     analyzeBtn: string;
     reAnalyzeBtn: string;
-    analysisPresetLabel: string;
-    analysisPresets: Record<AnalysisPreset, string>;
     templatesRunBtn: (count: number) => string;
     templatesAddBtn: string;
     templatesManageBtn: string;
@@ -308,26 +309,22 @@ export interface UiStrings {
     renameSpeakerHint: string;
     renameSpeakerInlineHint: string;
     renameSpeakerSave: string;
-    renameSpeakerCancel: string;
     copyFailed: string;
     analyzeTooltipReady: string;
     analyzeTooltipSetup: string;
     analyzingTitle: string;
     analyzingCopy: string;
-    analysisStagePart: (stage: string) => string;
     cancelAnalyzeBtn: string;
     followPlayback: string;
     copyTurn: string;
     copyActionsBtn: string;
     actionsCopied: string;
     analysisEmptyCopy: string;
-    analysisEmptyAction: string;
     analysisSetupAction: string;
     analysisCopyBtn: string;
     copyAllBtn: string;
     aiModelLabel: string;
     analysisApplyTitle: string;
-    analysisModelLabel: string;
     analysisSummaryHeading: string;
     analysisKeyPointsHeading: string;
     analysisJumpHint: string;
@@ -346,6 +343,7 @@ export interface UiStrings {
     unmuteTrack: (label: string) => string;
     speedLabel: string;
     audioUnavailable: string;
+    shotTickLabel: (ts: string, title?: string | null) => string;
     entityKinds: Record<"project" | "person" | "company" | "topic", string>;
     exportObsidian: string;
     obsidianExported: (path: string) => string;
@@ -420,10 +418,6 @@ export interface UiStrings {
     shortcutRecordPrompt: string;
     shortcutResetBtn: string;
     duplicateShortcutWarning: (combo: string) => string;
-    shortcutToggleRec: string;
-    shortcutQuickSnap: string;
-    shortcutQuickAnnotate: string;
-    shortcutPauseScreen: string;
     showGraphLabel: string;
     showGraphHint: string;
     autostartLabel: string;
@@ -476,7 +470,6 @@ export interface UiStrings {
     aiExportClearBtn: string;
     aiAutoExportLabel: string;
     aiAutoExportHint: string;
-    aiTemplatesShortcutLink: string;
     aiRulesHeading: string;
     aiRulesDesc: string;
     aiRulesAddBtn: string;
@@ -496,7 +489,6 @@ export interface UiStrings {
     discardBtn: string;
     keepEditingBtn: string;
     aiConnectionError: string;
-    aiConfigOpenBtn: string;
     aiConfigTitle: string;
     aiConfigDesc: string;
     aiConfigPlaceholder: string;
@@ -508,7 +500,6 @@ export interface UiStrings {
     aiConfigApplied: string;
     aiConfigDisabledHint: string;
     aiConfigGoToAiBtn: string;
-    aiConfigUsingModel: (model: string) => string;
     aiManageProvidersBtn: string;
     aiMultiKeyHint: string;
     aiAgentHeading: string;
@@ -519,14 +510,10 @@ export interface UiStrings {
     aiAgentHidePrompt: string;
     aiAgentShowMcp: string;
     aiAgentHideMcp: string;
-    mcpHeading: string;
-    mcpDesc: string;
     mcpCopyBtn: string;
     mcpCopied: string;
     aiTestBtn: string;
     aiTesting: string;
-    aiPresetLabel: string;
-    aiPresets: Record<AnalysisPreset, string>;
     llamaHeading: string;
     llamaStatusRunning: string;
     llamaStatusReady: string;
@@ -540,6 +527,7 @@ export interface UiStrings {
     llamaStartBtn: string;
     llamaStopBtn: string;
     llamaCatalogHeading: string;
+    llamaCatalogSummaries: Record<string, string>;
     llamaDownloadBtn: (sizeMb: number) => string;
     llamaDownloadedTag: string;
     globalShortcutLabel: string;
@@ -587,6 +575,7 @@ export interface UiStrings {
     screenResLabel: string;
     screenExcludedLabel: string;
     screenExcludedPlaceholder: string;
+    screenExcludedAddBtn: string;
     screenExcludedRemove: (app: string) => string;
     screenExcludedHint: string;
     screenDiskBudgetLabel: string;
@@ -597,7 +586,6 @@ export interface UiStrings {
     screenAutoLinkAiHint: string;
     generalHeading: string;
     uiLanguageLabel: string;
-    shortcutsHeading: string;
     shortcutsGlobalHeading: string;
     shortcutsAppHeading: string;
     shortcutsMediaHeading: string;
@@ -657,11 +645,6 @@ export interface UiStrings {
     zoomOut: string;
     resetView: string;
     closeInspector: string;
-    inspectorEmptyTag: string;
-    inspectorEmptyTitle: string;
-    inspectorEmptyCopy: string;
-    topEntitiesHeading: string;
-    topLinksHeading: string;
     entityChronicleHeading: string;
     mentionsCount: (n: number) => string;
     conversationHeading: string;
@@ -693,9 +676,8 @@ export interface UiStrings {
     setupAiPrompt: string;
     setupAiBtn: string;
     modelMenuLabel: string;
-    modelMenuLoading: string;
-    modelMenuUnconfigured: string;
-    modelOpenSettings: string;
+    failedBadge: string;
+    retryBtn: string;
     emptyTitle: string;
     emptySuggestions: [string, string, string];
   };
@@ -706,6 +688,7 @@ const RU: UiStrings = {
   bootingSubtitle: "Локальное хранилище и whisper.cpp",
   defaultError: "Произошла ошибка.",
   closeToast: "Закрыть уведомление",
+  noSearchResultsShort: "Ничего не найдено",
   notices: {
     settingsSaved: "Настройки сохранены",
     modelDownloaded: "Модель загружена и активирована",
@@ -762,7 +745,6 @@ const RU: UiStrings = {
     settings: "Настройки",
     setupWizard: "Мастер установки",
     activeMicLabel: (name) => `Микрофон: ${name}`,
-    dropAudioHint: "Отпустите аудиофайл для расшифровки",
   },
   onboarding: {
     screenLabel: "Настройка Voxi",
@@ -825,7 +807,7 @@ const RU: UiStrings = {
   },
   audioImport: {
     dropTitle: "Отпустите, чтобы импортировать аудио",
-    dropHint: "MP3, M4A, MP4, WAV, FLAC, OGG, AIFF, MOV",
+    dropHint: "MP3, M4A, MP4, WAV, FLAC, OGG, AIFF, AAC, MOV, WEBM, OPUS",
     imported: (count) =>
       count > 1
         ? `Импортировано файлов: ${count}. Идёт расшифровка…`
@@ -904,7 +886,6 @@ const RU: UiStrings = {
     setupWhisper: "Настроить Whisper",
     noSearchResults: (q) => `Ничего не найдено по запросу «${q}».`,
     copyPathLabel: "Скопировать путь",
-    copyPathTitle: "Скопировать путь",
     copyPathMenuLabel: "Какой путь скопировать",
     copyPathChoices: {
       markdown: "Путь к transcript.md",
@@ -931,7 +912,6 @@ const RU: UiStrings = {
     visualsInlineToggle: "В тексте",
     visualsAnnotationsCount: (n) => `Пометок: ${n}`,
     filmstripTitle: (n) => `Лента экрана (${n})`,
-    filmstripEmpty: "Дополнительных кадров ленты нет.",
     annotatorTitle: "Разметка скриншота",
     annotatorMarkupToggle: "Разметка",
     annotatorToolSelect: "Выбор",
@@ -954,6 +934,12 @@ const RU: UiStrings = {
     annotatorSave: "Сохранить",
     annotatorSaveClose: "Сохранить и закрыть",
     annotatorClose: "Закрыть",
+    annotatorDiscardPrompt: "Закрыть без сохранения правок?",
+    annotatorDiscardCancel: "Отмена",
+    annotatorDiscardConfirm: "Закрыть",
+    annotatorSaveError: "Не удалось сохранить пометки. Попробуйте ещё раз.",
+    annotatorCaptionLabel: "Подпись к скриншоту",
+    annotatorTextInputLabel: "Текст аннотации",
     annotatorQuickHint: "Enter — сохранить и закрыть · Esc — закрыть без правок",
     annotatorPrev: "Предыдущий кадр",
     annotatorNext: "Следующий кадр",
@@ -964,14 +950,6 @@ const RU: UiStrings = {
     annotatorFilmstripLabel: "Слайдер кадров",
     analyzeBtn: "Разобрать с ИИ",
     reAnalyzeBtn: "Обновить разбор",
-    analysisPresetLabel: "Фокус разбора",
-    analysisPresets: {
-      auto: "Авто (универсальный)",
-      daily: "Дейли / стендап",
-      one_on_one: "1-на-1 / ревью",
-      client: "Клиент / продажи",
-      interview: "Интервью / наём",
-    },
     templatesRunBtn: (count) =>
       count > 1 ? `Запустить (${count})` : "Запустить разбор",
     templatesAddBtn: "+ Запрос",
@@ -996,17 +974,12 @@ const RU: UiStrings = {
     renameSpeakerHint: "Нажмите на имя спикера, чтобы переименовать во всей записи",
     renameSpeakerInlineHint: "Enter — сохранить · Esc — отмена",
     renameSpeakerSave: "Сохранить имя",
-    renameSpeakerCancel: "Отмена",
     copyFailed: "Не удалось скопировать в буфер обмена",
     analyzeTooltipReady: "Сформировать выжимку и задачи через ИИ",
     analyzeTooltipSetup: "Настроить локальный или облачный ИИ",
     analyzingTitle: "ИИ анализирует разговор…",
     analyzingCopy:
       "Длинные звонки обрабатываются частями (map-reduce), чтобы уверенно работать даже на слабых ПК.",
-    analysisStagePart: (stage) =>
-      stage === "merge"
-        ? "Финальная сборка разбора…"
-        : `Обработка фрагмента ${stage}…`,
     cancelAnalyzeBtn: "Остановить разбор",
     followPlayback: "Следовать",
     copyTurn: "Копировать реплику",
@@ -1014,13 +987,11 @@ const RU: UiStrings = {
     actionsCopied: "Задачи скопированы",
     analysisEmptyCopy:
       "Один компактный проход: осмысленный заголовок, суть встречи, опорные точки с таймкодами, задачи и ключевые сущности.",
-    analysisEmptyAction: "Разобрать сейчас",
     analysisSetupAction: "Настроить ИИ",
     analysisCopyBtn: "Копировать разбор",
     copyAllBtn: "Копировать всё",
     aiModelLabel: "Модель ИИ",
     analysisApplyTitle: "Применить заголовок",
-    analysisModelLabel: "Модель",
     analysisSummaryHeading: "Краткое саммари",
     analysisKeyPointsHeading: "Опорные точки",
     analysisJumpHint: "Нажмите на таймкод, чтобы перейти к реплике",
@@ -1039,6 +1010,8 @@ const RU: UiStrings = {
     unmuteTrack: (label) => `Включить дорожку ${label}`,
     speedLabel: "Скорость воспроизведения",
     audioUnavailable: "Аудиофайл недоступен",
+    shotTickLabel: (ts, title) =>
+      title ? `Скриншот ${ts} — ${title}` : `Скриншот ${ts}`,
     entityKinds: {
       project: "Проект",
       person: "Человек",
@@ -1157,10 +1130,6 @@ const RU: UiStrings = {
     shortcutRecordPrompt: "Нажмите клавиши…",
     shortcutResetBtn: "Сбросить стандартные",
     duplicateShortcutWarning: (combo) => `Комбинация ${combo} уже используется для другого действия`,
-    shortcutToggleRec: "Старт / Стоп записи",
-    shortcutQuickSnap: "Быстрый скриншот",
-    shortcutQuickAnnotate: "Скриншот и разметка",
-    shortcutPauseScreen: "Пауза захвата экрана",
     showGraphLabel: "Показывать граф знаний",
     showGraphHint: "Скрывает вкладку «Граф» в сайдбаре и блок связанных звонков.",
     autostartLabel: "Запускать при входе в систему",
@@ -1219,7 +1188,6 @@ const RU: UiStrings = {
     aiExportClearBtn: "Сбросить",
     aiAutoExportLabel: "Автоэкспорт .md после разбора",
     aiAutoExportHint: "Сразу сохранять готовые файлы в выбранную папку",
-    aiTemplatesShortcutLink: "Настроить шаблоны, правила и экспорт →",
     aiRulesHeading: "Правила по проектам",
     aiRulesDesc:
       "Автоматически определяют проект по заголовку и транскрипту созвона, запускают нужные шаблоны и сохраняют копии .md в папку проекта.",
@@ -1241,7 +1209,6 @@ const RU: UiStrings = {
     discardBtn: "Не сохранять",
     keepEditingBtn: "Продолжить",
     aiConnectionError: "Ошибка подключения",
-    aiConfigOpenBtn: "Настроить с ИИ",
     aiConfigTitle: "Встроенный ИИ Voxi",
     aiConfigDesc:
       "Использует модель, уже подключённую во вкладке «ИИ-разбор». Опишите словами, что настроить — Voxi покажет список изменений до применения.",
@@ -1256,7 +1223,6 @@ const RU: UiStrings = {
     aiConfigDisabledHint:
       "Встроенный ИИ сейчас выключен. Подключите модель во вкладке «ИИ-разбор» или воспользуйтесь блоком ниже (через ChatGPT / Claude).",
     aiConfigGoToAiBtn: "Открыть «ИИ-разбор» →",
-    aiConfigUsingModel: (model) => model,
     aiManageProvidersBtn: "Управление провайдерами",
     aiMultiKeyHint:
       "Ключи сохраняются отдельно для каждого провайдера — переключайте провайдер и модель прямо в звонке.",
@@ -1269,21 +1235,10 @@ const RU: UiStrings = {
     aiAgentHidePrompt: "Скрыть промпт",
     aiAgentShowMcp: "Показать MCP-конфиг",
     aiAgentHideMcp: "Скрыть MCP-конфиг",
-    mcpHeading: "MCP-сервер для внешних агентов",
-    mcpDesc:
-      "Подключите локальный stdio-сервер Voxi --mcp в Cursor, Claude Desktop или Antigravity, чтобы настраивать шаблоны/правила и читать заметки созвонов. API-ключи скрыты.",
     mcpCopyBtn: "Копировать MCP-конфиг",
     mcpCopied: "Скопировано",
     aiTestBtn: "Проверить подключение",
     aiTesting: "Проверка…",
-    aiPresetLabel: "Фокус разбора по умолчанию",
-    aiPresets: {
-      auto: "Авто (универсальный)",
-      daily: "Дейли / стендап",
-      one_on_one: "1-на-1 / ревью",
-      client: "Клиент / продажи",
-      interview: "Интервью / наём",
-    },
     llamaHeading: "Встроенный движок llama.cpp",
     llamaStatusRunning: "Запущен локально",
     llamaStatusReady: "Бинарник найден",
@@ -1298,6 +1253,11 @@ const RU: UiStrings = {
     llamaStartBtn: "Запустить llama-server",
     llamaStopBtn: "Остановить",
     llamaCatalogHeading: "Скачать GGUF-модель (HuggingFace)",
+    llamaCatalogSummaries: {
+      qwen3_4b: "Быстрая и точная RU/EN локальная модель",
+      qwen3_8b: "Высокое качество для длинных созвонов",
+      gemma3_4b: "Компактная мультиязычная модель Google",
+    },
     llamaDownloadBtn: (sizeMb) => `Скачать (${sizeMb} МБ)`,
     llamaDownloadedTag: "На диске",
     globalShortcutLabel: "Глобальные клавиши",
@@ -1357,6 +1317,7 @@ const RU: UiStrings = {
     screenResLabel: "Разрешение",
     screenExcludedLabel: "Исключённые приложения",
     screenExcludedPlaceholder: "Добавить приложение…",
+    screenExcludedAddBtn: "Добавить приложение в исключения",
     screenExcludedRemove: (app) => `Убрать ${app}`,
     screenExcludedHint: "Скрытые окна не попадают в кадры и ленту.",
     screenDiskBudgetLabel: "Кэш ленты, МБ",
@@ -1367,7 +1328,6 @@ const RU: UiStrings = {
     screenAutoLinkAiHint: "Передавать текст слайдов в саммари",
     generalHeading: "Язык и внешний вид",
     uiLanguageLabel: "Язык интерфейса",
-    shortcutsHeading: "Горячие клавиши",
     shortcutsGlobalHeading: "Глобальные",
     shortcutsAppHeading: "Навигация",
     shortcutsMediaHeading: "Плеер и разметка",
@@ -1434,12 +1394,6 @@ const RU: UiStrings = {
     zoomOut: "Отдалить",
     resetView: "Сбросить масштаб",
     closeInspector: "Закрыть карточку",
-    inspectorEmptyTag: "ПАМЯТЬ ВОКСИ",
-    inspectorEmptyTitle: "Выберите узел на графе",
-    inspectorEmptyCopy:
-      "Нажмите на сущность, чтобы увидеть хронику упоминаний во всех созвонах, или выберите созвон для перехода к записи.",
-    topEntitiesHeading: "Ключевые сущности",
-    topLinksHeading: "Связанные созвоны",
     entityChronicleHeading: "Хроника по созвонам",
     mentionsCount: (n) => `${n} упом.`,
     conversationHeading: "Созвон в графе",
@@ -1472,9 +1426,8 @@ const RU: UiStrings = {
     setupAiPrompt: "Подключите локальный или облачный ИИ в настройках, чтобы задавать вопросы по звонкам.",
     setupAiBtn: "Настроить ИИ",
     modelMenuLabel: "Выбор модели ИИ",
-    modelMenuLoading: "Обновление списка…",
-    modelMenuUnconfigured: "ИИ-провайдер не подключён",
-    modelOpenSettings: "Настройки ИИ…",
+    failedBadge: "Ошибка отправки",
+    retryBtn: "Повторить",
     emptyTitle: "Спросите что угодно о ваших созвонах",
     emptySuggestions: [
       "Какие ключевые решения приняли на последних созвонах?",
@@ -1489,6 +1442,7 @@ const EN: UiStrings = {
   bootingSubtitle: "Local store and whisper.cpp",
   defaultError: "Something went wrong.",
   closeToast: "Dismiss notification",
+  noSearchResultsShort: "No results",
   notices: {
     settingsSaved: "Settings saved",
     modelDownloaded: "Model downloaded and activated",
@@ -1546,7 +1500,6 @@ const EN: UiStrings = {
     settings: "Settings",
     setupWizard: "Setup Wizard",
     activeMicLabel: (name) => `Mic: ${name}`,
-    dropAudioHint: "Drop audio file to transcribe",
   },
   onboarding: {
     screenLabel: "Voxi Setup",
@@ -1609,7 +1562,7 @@ const EN: UiStrings = {
   },
   audioImport: {
     dropTitle: "Drop to import audio",
-    dropHint: "MP3, M4A, MP4, WAV, FLAC, OGG, AIFF, MOV",
+    dropHint: "MP3, M4A, MP4, WAV, FLAC, OGG, AIFF, AAC, MOV, WEBM, OPUS",
     imported: (count) =>
       count > 1
         ? `Imported ${count} files. Transcribing…`
@@ -1688,7 +1641,6 @@ const EN: UiStrings = {
     setupWhisper: "Setup Whisper",
     noSearchResults: (q) => `No matches for “${q}”.`,
     copyPathLabel: "Copy path",
-    copyPathTitle: "Copy path",
     copyPathMenuLabel: "Choose path to copy",
     copyPathChoices: {
       markdown: "Copy transcript.md path",
@@ -1715,7 +1667,6 @@ const EN: UiStrings = {
     visualsInlineToggle: "Inline",
     visualsAnnotationsCount: (n) => `Marks: ${n}`,
     filmstripTitle: (n) => `Screen Filmstrip (${n})`,
-    filmstripEmpty: "No extra filmstrip frames.",
     annotatorTitle: "Screenshot Markup",
     annotatorMarkupToggle: "Markup",
     annotatorToolSelect: "Select",
@@ -1738,6 +1689,12 @@ const EN: UiStrings = {
     annotatorSave: "Save",
     annotatorSaveClose: "Save & Close",
     annotatorClose: "Close",
+    annotatorDiscardPrompt: "Discard unsaved changes?",
+    annotatorDiscardCancel: "Cancel",
+    annotatorDiscardConfirm: "Discard",
+    annotatorSaveError: "Failed to save annotations. Please try again.",
+    annotatorCaptionLabel: "Screenshot caption",
+    annotatorTextInputLabel: "Annotation text",
     annotatorQuickHint: "Enter to save & close · Esc to close",
     annotatorPrev: "Previous frame",
     annotatorNext: "Next frame",
@@ -1748,14 +1705,6 @@ const EN: UiStrings = {
     annotatorFilmstripLabel: "Frame slider",
     analyzeBtn: "Analyze with AI",
     reAnalyzeBtn: "Re-run Analysis",
-    analysisPresetLabel: "Analysis focus",
-    analysisPresets: {
-      auto: "Auto (general)",
-      daily: "Daily / Standup",
-      one_on_one: "1-on-1 / Check-in",
-      client: "Client / Sales",
-      interview: "Interview / Hiring",
-    },
     templatesRunBtn: (count) =>
       count > 1 ? `Run (${count})` : "Run AI Analysis",
     templatesAddBtn: "+ Prompt",
@@ -1780,17 +1729,12 @@ const EN: UiStrings = {
     renameSpeakerHint: "Click a speaker name to rename across this recording",
     renameSpeakerInlineHint: "Enter to save · Esc to cancel",
     renameSpeakerSave: "Save name",
-    renameSpeakerCancel: "Cancel",
     copyFailed: "Could not copy to clipboard",
     analyzeTooltipReady: "Generate structured summary, key points & tasks",
     analyzeTooltipSetup: "Configure local or cloud AI provider",
     analyzingTitle: "AI is analyzing the conversation…",
     analyzingCopy:
       "Long calls are summarized via map-reduce chunks so lightweight local models stay fast and accurate.",
-    analysisStagePart: (stage) =>
-      stage === "merge"
-        ? "Merging final summary…"
-        : `Processing chunk ${stage}…`,
     cancelAnalyzeBtn: "Cancel Analysis",
     followPlayback: "Follow",
     copyTurn: "Copy turn",
@@ -1798,13 +1742,11 @@ const EN: UiStrings = {
     actionsCopied: "Tasks copied",
     analysisEmptyCopy:
       "Single structured pass: meaningful title, executive summary, clickable timeline key points, action items, and entities.",
-    analysisEmptyAction: "Analyze Now",
     analysisSetupAction: "Configure AI",
     analysisCopyBtn: "Copy Summary",
     copyAllBtn: "Copy All",
     aiModelLabel: "AI Model",
     analysisApplyTitle: "Apply Suggested Title",
-    analysisModelLabel: "Model",
     analysisSummaryHeading: "Summary",
     analysisKeyPointsHeading: "Key Points",
     analysisJumpHint: "Click any timestamp to jump to that turn",
@@ -1823,6 +1765,8 @@ const EN: UiStrings = {
     unmuteTrack: (label) => `Unmute ${label} track`,
     speedLabel: "Playback speed",
     audioUnavailable: "Audio track unavailable",
+    shotTickLabel: (ts, title) =>
+      title ? `Screenshot ${ts} — ${title}` : `Screenshot ${ts}`,
     entityKinds: {
       project: "Project",
       person: "Person",
@@ -1941,10 +1885,6 @@ const EN: UiStrings = {
     shortcutRecordPrompt: "Press keys…",
     shortcutResetBtn: "Reset defaults",
     duplicateShortcutWarning: (combo) => `Shortcut ${combo} is already assigned to another action`,
-    shortcutToggleRec: "Start / Stop recording",
-    shortcutQuickSnap: "Quick screenshot",
-    shortcutQuickAnnotate: "Snap & Quick Annotate",
-    shortcutPauseScreen: "Pause screen capture",
     showGraphLabel: "Show Knowledge Graph",
     showGraphHint: "Hides the Graph tab in the sidebar and Related Calls in transcripts.",
     autostartLabel: "Launch at login",
@@ -2003,7 +1943,6 @@ const EN: UiStrings = {
     aiExportClearBtn: "Clear",
     aiAutoExportLabel: "Auto-export .md after analysis",
     aiAutoExportHint: "Automatically write generated files to the selected folder",
-    aiTemplatesShortcutLink: "Configure templates, project rules & export →",
     aiRulesHeading: "Project Routing Rules",
     aiRulesDesc:
       "Automatically match calls by title or transcript keywords, run project-specific templates, and export .md copies into the project folder.",
@@ -2025,7 +1964,6 @@ const EN: UiStrings = {
     discardBtn: "Discard",
     keepEditingBtn: "Keep editing",
     aiConnectionError: "Connection error",
-    aiConfigOpenBtn: "Configure with AI",
     aiConfigTitle: "Built-in Voxi AI",
     aiConfigDesc:
       "Uses the model already connected in AI Summary. Describe what you want in plain language — Voxi previews changes before applying.",
@@ -2040,7 +1978,6 @@ const EN: UiStrings = {
     aiConfigDisabledHint:
       "Built-in AI is currently off. Connect a model in AI Summary or use the ChatGPT / Claude prompt block below.",
     aiConfigGoToAiBtn: "Open AI Summary →",
-    aiConfigUsingModel: (model) => model,
     aiManageProvidersBtn: "Manage providers",
     aiMultiKeyHint:
       "API keys are saved separately per provider — switch providers and models directly inside any call.",
@@ -2053,21 +1990,10 @@ const EN: UiStrings = {
     aiAgentHidePrompt: "Hide prompt",
     aiAgentShowMcp: "Show MCP config",
     aiAgentHideMcp: "Hide MCP config",
-    mcpHeading: "MCP Server for External Agents",
-    mcpDesc:
-      "Connect the local stdio server Voxi --mcp in Cursor, Claude Desktop, or Antigravity to manage templates, project rules, and meeting notes. API keys are redacted.",
     mcpCopyBtn: "Copy MCP Config",
     mcpCopied: "Copied",
     aiTestBtn: "Test AI Connection",
     aiTesting: "Testing…",
-    aiPresetLabel: "Default analysis preset",
-    aiPresets: {
-      auto: "Auto (general)",
-      daily: "Daily / Standup",
-      one_on_one: "1-on-1 / Check-in",
-      client: "Client / Sales",
-      interview: "Interview / Hiring",
-    },
     llamaHeading: "Built-in llama.cpp Server",
     llamaStatusRunning: "Running locally",
     llamaStatusReady: "Binary detected",
@@ -2082,6 +2008,11 @@ const EN: UiStrings = {
     llamaStartBtn: "Start llama-server",
     llamaStopBtn: "Stop",
     llamaCatalogHeading: "Download GGUF Model (HuggingFace)",
+    llamaCatalogSummaries: {
+      qwen3_4b: "Fast & accurate RU/EN local LLM",
+      qwen3_8b: "Higher depth for long calls",
+      gemma3_4b: "Compact Google multilingual model",
+    },
     llamaDownloadBtn: (sizeMb) => `Download (${sizeMb} MB)`,
     llamaDownloadedTag: "On disk",
     globalShortcutLabel: "Global shortcuts",
@@ -2141,6 +2072,7 @@ const EN: UiStrings = {
     screenResLabel: "Resolution",
     screenExcludedLabel: "Excluded apps",
     screenExcludedPlaceholder: "Add app…",
+    screenExcludedAddBtn: "Add excluded app",
     screenExcludedRemove: (app) => `Remove ${app}`,
     screenExcludedHint: "Excluded windows are skipped or hidden from captures.",
     screenDiskBudgetLabel: "Filmstrip cache, MB",
@@ -2151,7 +2083,6 @@ const EN: UiStrings = {
     screenAutoLinkAiHint: "Include slide text in summaries",
     generalHeading: "Language & Appearance",
     uiLanguageLabel: "Interface Language",
-    shortcutsHeading: "Keyboard Shortcuts",
     shortcutsGlobalHeading: "Global",
     shortcutsAppHeading: "Navigation",
     shortcutsMediaHeading: "Playback & Markup",
@@ -2218,12 +2149,6 @@ const EN: UiStrings = {
     zoomOut: "Zoom out",
     resetView: "Reset view",
     closeInspector: "Close panel",
-    inspectorEmptyTag: "VOXI MEMORY",
-    inspectorEmptyTitle: "Select a node on the graph",
-    inspectorEmptyCopy:
-      "Click an entity to inspect its chronicle across calls, or click a call to open its transcript.",
-    topEntitiesHeading: "Top Entities",
-    topLinksHeading: "Connected Calls",
     entityChronicleHeading: "Chronicle Across Calls",
     mentionsCount: (n) => `${n} mentions`,
     conversationHeading: "Call in Graph",
@@ -2256,9 +2181,8 @@ const EN: UiStrings = {
     setupAiPrompt: "Configure a local or cloud AI provider in Settings to ask questions across your calls.",
     setupAiBtn: "Configure AI",
     modelMenuLabel: "Select AI model",
-    modelMenuLoading: "Loading models…",
-    modelMenuUnconfigured: "No AI provider configured",
-    modelOpenSettings: "AI settings…",
+    failedBadge: "Failed to send",
+    retryBtn: "Retry",
     emptyTitle: "Ask anything about your calls",
     emptySuggestions: [
       "What key decisions were made in recent calls?",

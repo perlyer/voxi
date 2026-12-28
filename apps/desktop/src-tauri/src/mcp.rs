@@ -1,12 +1,12 @@
 use std::{
     fs,
     io::{self, BufRead, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
-use voxi_domain::{AnalysisNotesV1, AnalysisV1, TranscriptV1};
+use voxi_domain::{AnalysisNotesV1, AnalysisV1};
 
 use crate::{
     ai::{self, ConfigAction},
@@ -18,7 +18,6 @@ const SETTINGS_FILE: &str = "settings.json";
 const DB_FILE: &str = "voxi.db";
 const RECORDINGS_DIR: &str = "recordings";
 const NOTES_FILE: &str = "notes.json";
-const TRANSCRIPT_FILE: &str = "transcript.json";
 const ANALYSIS_FILE: &str = "analysis.json";
 
 /// Resolves Voxi's runtime data directory matching Tauri's `app_data_dir()`.
@@ -315,6 +314,102 @@ fn tool_get_settings(data_root: &Path) -> Result<Value, String> {
     }))
 }
 
+const MIN_MCP_RETENTION_DAYS: u32 = 7;
+
+fn validate_mcp_export_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Export folder path is empty".to_owned());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("Export folder path must be absolute".to_owned());
+    }
+    let mut normal_components: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err("Export folder path must not contain '..'".to_owned());
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy().to_ascii_lowercase();
+                if matches!(s.as_str(), ".ssh" | ".gnupg" | ".aws" | ".kube" | ".config") {
+                    return Err(format!(
+                        "Refusing export into sensitive directory segment: {s}"
+                    ));
+                }
+                normal_components.push(s);
+            }
+            _ => {}
+        }
+    }
+    if normal_components.is_empty() {
+        return Err("Refusing export into filesystem root".to_owned());
+    }
+    let first = normal_components[0].as_str();
+    let blocked_top = matches!(
+        first,
+        "etc"
+            | "usr"
+            | "bin"
+            | "sbin"
+            | "system"
+            | "library"
+            | "proc"
+            | "sys"
+            | "dev"
+            | "boot"
+            | "windows"
+            | "program files"
+            | "program files (x86)"
+    ) || (first == "var"
+        && normal_components.get(1).map(String::as_str) == Some("root"));
+    if blocked_top {
+        return Err(format!(
+            "Refusing export into system directory: {}",
+            path.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing export into symlink target directory".to_owned());
+        }
+        if !meta.is_dir() {
+            return Err("Export target path exists and is not a directory".to_owned());
+        }
+    }
+    Ok(path)
+}
+
+fn validate_mcp_config_actions(actions: &[ConfigAction]) -> Result<(), String> {
+    for action in actions {
+        match action {
+            ConfigAction::SetGeneral {
+                retention_days: Some(days),
+                ..
+            } if *days < MIN_MCP_RETENTION_DAYS => {
+                return Err(format!(
+                    "MCP cannot set retention_days below {MIN_MCP_RETENTION_DAYS} days; adjust this directly in Voxi Settings"
+                ));
+            }
+            ConfigAction::UpsertProjectRule {
+                export_folder: Some(folder),
+                ..
+            } if !folder.trim().is_empty() => {
+                validate_mcp_export_dir(folder)?;
+            }
+            ConfigAction::SetAi {
+                export_folder: Some(folder),
+                ..
+            } if !folder.trim().is_empty() => {
+                validate_mcp_export_dir(folder)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn tool_apply_config_actions(data_root: &Path, args: &Value) -> Result<Value, String> {
     let raw_actions = args
         .get("actions")
@@ -324,6 +419,7 @@ fn tool_apply_config_actions(data_root: &Path, args: &Value) -> Result<Value, St
     if actions.is_empty() {
         return Err("Actions list must not be empty".to_owned());
     }
+    validate_mcp_config_actions(&actions)?;
 
     let settings_path = data_root.join(SETTINGS_FILE);
     let current = state::load_settings(&settings_path);
@@ -350,6 +446,19 @@ fn open_db_readonly(data_root: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+fn escape_sql_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, String> {
     let limit = args
         .get("limit")
@@ -364,18 +473,20 @@ fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, String>
         .map(str::to_lowercase);
 
     let conn = open_db_readonly(data_root)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, title, created_at_ms, duration_ms, status
-             FROM recordings
-             ORDER BY created_at_ms DESC
-             LIMIT ?1",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(
-            params![if query.is_some() { 500_i64 } else { limit }],
-            |r| {
+    let rows_vec: Vec<(String, Option<String>, i64, i64, String)> = if let Some(q) = &query {
+        let pattern = escape_sql_like(q);
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, created_at_ms, duration_ms, status
+                 FROM recordings
+                 WHERE lower(COALESCE(title, 'Recording')) LIKE ?1 ESCAPE '\\'
+                    OR lower(id) LIKE ?1 ESCAPE '\\'
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![pattern, limit], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -383,19 +494,35 @@ fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, String>
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
                 ))
-            },
-        )
-        .map_err(|e| e.to_string())?;
+            })
+            .map_err(|e| e.to_string())?;
+        mapped.flatten().collect()
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, created_at_ms, duration_ms, status
+                 FROM recordings
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        mapped.flatten().collect()
+    };
 
     let mut items = Vec::new();
-    for row in rows.flatten() {
-        let (id, title, created_at_ms, duration_ms, status) = row;
+    for (id, title, created_at_ms, duration_ms, status) in rows_vec {
         let display_title = title.unwrap_or_else(|| "Recording".to_owned());
-        if let Some(q) = &query {
-            if !display_title.to_lowercase().contains(q) && !id.to_lowercase().contains(q) {
-                continue;
-            }
-        }
         let rec_dir = data_root.join(RECORDINGS_DIR).join(&id);
         let has_notes = rec_dir.join(NOTES_FILE).is_file() || rec_dir.join(ANALYSIS_FILE).is_file();
         items.push(json!({
@@ -407,9 +534,6 @@ fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, String>
             "status": status,
             "has_ai_notes": has_notes,
         }));
-        if items.len() >= limit as usize {
-            break;
-        }
     }
 
     Ok(json!({ "recordings": items }))
@@ -482,22 +606,16 @@ fn tool_get_recording(data_root: &Path, args: &Value) -> Result<Value, String> {
         .and_then(|b| serde_json::from_slice::<AnalysisV1>(&b).ok());
 
     let transcript = if include_transcript {
-        fs::read(rec_dir.join(TRANSCRIPT_FILE))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<TranscriptV1>(&b).ok())
-            .map(|t| {
-                t.turns
-                    .into_iter()
-                    .map(|turn| {
-                        json!({
-                            "start_ms": turn.start_ms,
-                            "speaker": turn.speaker,
-                            "text": turn.text,
-                        })
-                    })
-                    .collect::<Vec<_>>()
+        state::load_turns_from_dir(&data_root.join(RECORDINGS_DIR), &conv_id)
+            .into_iter()
+            .map(|turn| {
+                json!({
+                    "start_ms": turn.start_ms,
+                    "speaker": turn.speaker,
+                    "text": turn.text,
+                })
             })
-            .unwrap_or_default()
+            .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -544,11 +662,7 @@ fn tool_export_notes(data_root: &Path, args: &Value) -> Result<Value, String> {
         })
         .unwrap_or_else(|| ("meeting".to_owned(), 0));
 
-    let turns = fs::read(rec_dir.join(TRANSCRIPT_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<TranscriptV1>(&b).ok())
-        .map(|t| t.turns)
-        .unwrap_or_default();
+    let turns = state::load_turns_from_dir(&data_root.join(RECORDINGS_DIR), &conv_id);
 
     let target_dir = args
         .get("target_dir")
@@ -577,6 +691,7 @@ fn tool_export_notes(data_root: &Path, args: &Value) -> Result<Value, String> {
         .ok_or_else(|| {
             "No export folder specified or configured in Settings / Project Rules".to_owned()
         })?;
+    let validated_target = validate_mcp_export_dir(&target_dir)?;
 
     let notes = fs::read(rec_dir.join(NOTES_FILE))
         .ok()
@@ -588,7 +703,8 @@ fn tool_export_notes(data_root: &Path, args: &Value) -> Result<Value, String> {
         .and_then(|b| serde_json::from_slice::<AnalysisV1>(&b).ok());
 
     let exported_path = state::write_notes_export_dir(
-        Path::new(&target_dir),
+        &validated_target,
+        &conv_id,
         &title,
         created_ms,
         &notes,
@@ -786,5 +902,84 @@ mod tests {
         let exported_dir = PathBuf::from(payload["exported_dir"].as_str().unwrap());
         assert!(exported_dir.starts_with(&export_root));
         assert!(exported_dir.join("summary.md").is_file());
+    }
+
+    #[test]
+    fn mcp_enforces_guardrails_and_searches_beyond_500_recordings() {
+        let tmp = TempDir::new().unwrap();
+
+        // Reject destructive retention_days < 7 and sensitive export folders.
+        let bad_retention = handle_jsonrpc_message(
+            tmp.path(),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "voxi_apply_config_actions",
+                    "arguments": {
+                        "actions": [{ "action": "set_general", "retention_days": 1 }]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_retention["result"]["isError"], true);
+
+        assert!(validate_mcp_export_dir("/").is_err());
+        assert!(validate_mcp_export_dir("/etc/voxi").is_err());
+        assert!(validate_mcp_export_dir("/Users/alice/.ssh/notes").is_err());
+        assert!(validate_mcp_export_dir("/tmp/a/../b").is_err());
+        assert!(validate_mcp_export_dir("relative/dir").is_err());
+
+        // Search finds a matching older recording beyond row 500 in SQLite.
+        let conn = Connection::open(tmp.path().join(DB_FILE)).unwrap();
+        conn.execute(
+            "CREATE TABLE recordings (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                created_at_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                storage_bytes INTEGER NOT NULL,
+                error_message TEXT
+            )",
+            [],
+        )
+        .unwrap();
+        let needle_id = ConversationId::new().to_string();
+        conn.execute(
+            "INSERT INTO recordings VALUES (?1, 'Needle Project 550', 100, 1000, 'ready', 10, NULL)",
+            params![&needle_id],
+        )
+        .unwrap();
+        for i in 1..=520_i64 {
+            conn.execute(
+                "INSERT INTO recordings VALUES (?1, ?2, ?3, 1000, 'ready', 10, NULL)",
+                params![format!("rec-{i:04}"), format!("Filler {i}"), 1_000 + i],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let found = handle_jsonrpc_message(
+            tmp.path(),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "voxi_list_recordings",
+                    "arguments": { "query": "needle", "limit": 5 }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(found["result"]["isError"], false);
+        let payload: Value =
+            serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let recs = payload["recordings"].as_array().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["conversation_id"], needle_id);
     }
 }

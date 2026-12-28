@@ -125,6 +125,15 @@ fn resolve_ai_runtime(
                 return Err("AI model name is required".to_owned());
             }
             let api_key = settings.api_key.trim().to_owned();
+            if !is_local_url(&base_url)
+                && !base_url.starts_with("https://")
+                && (settings.provider == AiProvider::Cloud || !api_key.is_empty())
+            {
+                return Err(
+                    "Cloud AI Base URL must use https:// (http:// is only allowed for localhost)"
+                        .to_owned(),
+                );
+            }
             if settings.provider == AiProvider::Cloud
                 && api_key.is_empty()
                 && !is_local_url(&base_url)
@@ -197,6 +206,63 @@ impl Default for AiTemplate {
 }
 
 pub fn default_ai_templates() -> Vec<AiTemplate> {
+    default_ai_templates_for_lang("ru")
+}
+
+pub fn default_ai_templates_for_lang(ui_language: &str) -> Vec<AiTemplate> {
+    if ui_language.eq_ignore_ascii_case("en") {
+        return vec![
+            AiTemplate {
+                id: "summary".to_owned(),
+                name: "Meeting Summary".to_owned(),
+                filename: "summary.md".to_owned(),
+                prompt: "Write a structured Markdown meeting summary in the language of the conversation:\n\
+## Overview\n\
+2–4 sentences covering the core topic and outcome.\n\n\
+## Key Decisions\n\
+- Concise bullets with concrete agreements and [MM:SS] timestamps.\n\n\
+## Important Details\n\
+- Main topics, arguments, and constraints with [MM:SS] timestamps.\n\n\
+## Open Questions\n\
+- What remains unresolved or needs follow-up.\n\n\
+Be concise and never invent facts absent from the transcript."
+                    .to_owned(),
+                run_by_default: true,
+            },
+            AiTemplate {
+                id: "tasks".to_owned(),
+                name: "Task List".to_owned(),
+                filename: "tasks.md".to_owned(),
+                prompt: "Extract all concrete tasks, edits, and action items from the conversation as a Markdown checklist in the language of the conversation.\n\
+Group by sections:\n\
+## Next Actions\n\
+- [ ] **[Owner, if mentioned]** Concrete task — brief context [MM:SS]\n\n\
+## Backlog / Later\n\
+- [ ] ...\n\n\
+## Waiting On / Dependencies\n\
+- Who or what is blocking progress.\n\n\
+Include only tasks actually discussed, with zero fluff."
+                    .to_owned(),
+                run_by_default: true,
+            },
+            AiTemplate {
+                id: "roadmap".to_owned(),
+                name: "Roadmap / Plan".to_owned(),
+                filename: "roadmap.md".to_owned(),
+                prompt: "Compile a product roadmap and execution plan from this meeting in Markdown in the language of the conversation:\n\
+## Features & Improvements\n\
+- Planned product or UI changes with [MM:SS] timestamps.\n\n\
+## Bugs & Tech Debt\n\
+- Broken areas or refactoring items mentioned.\n\n\
+## Ideas & Hypotheses\n\
+- Future explorations or experiments to validate.\n\n\
+## Next Milestone\n\
+- What we are aiming to reach by the next sync."
+                    .to_owned(),
+                run_by_default: false,
+            },
+        ];
+    }
     vec![
         AiTemplate {
             id: "summary".to_owned(),
@@ -248,6 +314,12 @@ pub fn default_ai_templates() -> Vec<AiTemplate> {
             run_by_default: false,
         },
     ]
+}
+
+pub fn is_untouched_default_templates(templates: &[AiTemplate]) -> bool {
+    templates.is_empty()
+        || templates == default_ai_templates_for_lang("ru").as_slice()
+        || templates == default_ai_templates_for_lang("en").as_slice()
 }
 
 pub fn sanitize_template_filename(raw: &str, fallback_id: &str) -> String {
@@ -581,10 +653,39 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn is_safe_ai_redirect(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    if origin.scheme() == "https" && target.scheme() != "https" {
+        return false;
+    }
+    let same_host = origin
+        .host_str()
+        .zip(target.host_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_port = origin.port_or_known_default() == target.port_or_known_default();
+    same_host && same_port
+}
+
+fn ai_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects from AI endpoint");
+        }
+        let Some(origin) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        if is_safe_ai_redirect(origin, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked cross-origin or protocol-downgrade redirect from AI endpoint")
+        }
+    })
+}
+
 fn build_client(timeout: Duration) -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
+        .redirect(ai_redirect_policy())
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
 }
@@ -1109,11 +1210,10 @@ Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names o
     match parse_analysis_payload(&raw_json, conversation_id, generated_at_ms, model) {
         Ok(parsed) => Ok(parsed),
         Err(first_err) => {
-            let preview: String = raw_json.chars().take(280).collect();
             append_ai_log(
                 log_path,
                 &format!(
-                    "parse_error model={model} err={first_err} raw_len={} preview={preview:?}",
+                    "parse_error model={model} err={first_err} raw_len={}",
                     raw_json.chars().count()
                 ),
             );
@@ -1149,10 +1249,12 @@ Preserve key [MM:SS] timestamps, decisions, tasks with owners, and exact names o
                 {
                     return Ok(parsed_retry);
                 }
-                let retry_preview: String = reformatted.chars().take(280).collect();
                 append_ai_log(
                     log_path,
-                    &format!("reformat_parse_error model={model} preview={retry_preview:?}"),
+                    &format!(
+                        "reformat_parse_error model={model} raw_len={}",
+                        reformatted.chars().count()
+                    ),
                 );
             }
 
@@ -1388,7 +1490,10 @@ fn chat_completion_messages_with_budget(
             let preview: String = body_text.chars().take(240).collect();
             append_ai_log(
                 log_path,
-                &format!("anthropic_http model={model} status={status} preview={preview:?}"),
+                &format!(
+                    "anthropic_http model={model} status={status} body_len={}",
+                    body_text.len()
+                ),
             );
             return Err(format!(
                 "AI server error (HTTP {status}): {}",
@@ -1490,7 +1595,10 @@ fn chat_completion_messages_with_budget(
             let preview: String = body_text.chars().take(240).collect();
             append_ai_log(
                 log_path,
-                &format!("openai_http model={model} json_mode={json_mode} status={status} preview={preview:?}"),
+                &format!(
+                    "openai_http model={model} json_mode={json_mode} status={status} body_len={}",
+                    body_text.len()
+                ),
             );
             return Err(format!(
                 "AI server error (HTTP {status}): {}",
@@ -2358,10 +2466,24 @@ pub fn answer_question(
         None,
     )?;
 
-    Ok(parse_ask_answer(&raw, contexts, model))
+    Ok(parse_ask_answer_for_lang(
+        &raw,
+        contexts,
+        model,
+        ui_language,
+    ))
 }
 
 pub fn parse_ask_answer(raw: &str, contexts: &[AskCallContext], model: &str) -> AskAnswer {
+    parse_ask_answer_for_lang(raw, contexts, model, "ru")
+}
+
+pub fn parse_ask_answer_for_lang(
+    raw: &str,
+    contexts: &[AskCallContext],
+    model: &str,
+    ui_language: &str,
+) -> AskAnswer {
     let cleaned = strip_think_and_fences(raw);
     let parsed_value = extract_and_parse_json_object(&cleaned);
 
@@ -2392,7 +2514,13 @@ pub fn parse_ask_answer(raw: &str, contexts: &[AskCallContext], model: &str) -> 
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| "Не удалось сформировать текстовый ответ.".to_owned())
+                .unwrap_or_else(|| {
+                    if ui_language.eq_ignore_ascii_case("en") {
+                        "Unable to generate a text answer.".to_owned()
+                    } else {
+                        "Не удалось сформировать текстовый ответ.".to_owned()
+                    }
+                })
         });
 
     let titles_by_id: std::collections::HashMap<&str, &str> = contexts
@@ -2878,7 +3006,7 @@ pub fn apply_config_actions(
 
     let mut next = current.clone();
     if next.ai.templates.is_empty() {
-        next.ai.templates = default_ai_templates();
+        next.ai.templates = default_ai_templates_for_lang(&next.ui_language);
     }
     let mut is_en = next.ui_language.eq_ignore_ascii_case("en");
     let mut changes = Vec::new();
@@ -3920,5 +4048,41 @@ Discussed release milestones [01:15].
         assert!(parsed["summary"].contains("Discussed release milestones"));
         assert!(parsed["tasks"].contains("Ship v0.5.0"));
         assert!(!parsed.contains_key("roadmap"));
+    }
+
+    #[test]
+    fn enforces_https_for_cloud_ai_blocks_unsafe_redirects_and_localizes_defaults() {
+        let http_cloud = AiSettings {
+            provider: AiProvider::Cloud,
+            base_url: "http://api.openai.com/v1".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            api_key: "sk-secret".to_owned(),
+            ..AiSettings::default()
+        };
+        assert!(resolve_ai_runtime(&http_cloud, false, true).is_err());
+
+        let http_local = AiSettings {
+            provider: AiProvider::Local,
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            model: "qwen3:8b".to_owned(),
+            ..AiSettings::default()
+        };
+        assert!(resolve_ai_runtime(&http_local, false, true).is_ok());
+
+        let orig = reqwest::Url::parse("https://api.anthropic.com/v1/messages").unwrap();
+        let same = reqwest::Url::parse("https://api.anthropic.com/v1/messages/").unwrap();
+        let downgrade = reqwest::Url::parse("http://api.anthropic.com/v1/messages").unwrap();
+        let cross = reqwest::Url::parse("https://evil.example/v1/messages").unwrap();
+        assert!(is_safe_ai_redirect(&orig, &same));
+        assert!(!is_safe_ai_redirect(&orig, &downgrade));
+        assert!(!is_safe_ai_redirect(&orig, &cross));
+
+        let en_tpls = default_ai_templates_for_lang("en");
+        assert_eq!(en_tpls.len(), 3);
+        assert_eq!(en_tpls[0].name, "Meeting Summary");
+        assert!(is_untouched_default_templates(&en_tpls));
+
+        let empty_ans = parse_ask_answer_for_lang("{}", &[], "gpt-4o-mini", "en");
+        assert_eq!(empty_ans.answer, "Unable to generate a text answer.");
     }
 }

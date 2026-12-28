@@ -180,21 +180,28 @@ export function AcousticWaveField({ mood = "idle" }: { mood?: BrandMarkMood }) {
 
     let rafId = 0;
     let disposed = false;
+    let cachedW = 1;
+    let cachedH = 1;
+    let cachedDpr = 1;
 
-    const resize = () => {
+    const syncSize = () => {
       const dpr = Math.max(1, window.devicePixelRatio || 1);
       const rect = canvas.getBoundingClientRect();
       const width = Math.max(1, Math.floor(rect.width));
       const height = Math.max(1, Math.floor(rect.height));
+      cachedW = width;
+      cachedH = height;
+      cachedDpr = dpr;
       if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
         canvas.width = width * dpr;
         canvas.height = height * dpr;
       }
-      return { width, height, dpr };
     };
 
     const draw = (timeSec: number) => {
-      const { width, height, dpr } = resize();
+      const width = cachedW;
+      const height = cachedH;
+      const dpr = cachedDpr;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
@@ -240,6 +247,7 @@ export function AcousticWaveField({ mood = "idle" }: { mood?: BrandMarkMood }) {
       rafId = window.requestAnimationFrame(tick);
     };
 
+    syncSize();
     draw(0);
     if (!reduceMotion && typeof window.requestAnimationFrame === "function") {
       rafId = window.requestAnimationFrame(tick);
@@ -256,13 +264,22 @@ export function AcousticWaveField({ mood = "idle" }: { mood?: BrandMarkMood }) {
       }
     };
 
-    const onResize = () => draw((performance.now() - startMs) / 1000);
+    const onResize = () => {
+      syncSize();
+      draw((performance.now() - startMs) / 1000);
+    };
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(onResize);
+      ro.observe(canvas);
+    }
     window.addEventListener("resize", onResize);
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       disposed = true;
       if (rafId !== 0) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibility);
     };

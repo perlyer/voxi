@@ -1,18 +1,17 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
-import { listAudioInputs } from "../api";
 import { dispatchAsciiTransition } from "../asciiFx";
 import { getStrings } from "../i18n";
 import {
   ASR_MODELS,
-  DEFAULT_SCREEN_CAPTURE_SETTINGS,
+  DEFAULT_EXCLUDED_APPS,
   defaultModelForEngine,
+  defaultScreenCaptureSettings,
   engineBadgeLabel,
   formatStorageSize,
-  modelsForEngine,
+  isActiveEngineFound,
   type AppSettings,
   type AsrEngine,
-  type AudioInputDevice,
   type CaptureScope,
   type DesktopViewState,
   type ModelId,
@@ -30,7 +29,15 @@ import {
   IconSber,
   IconUpload,
 } from "./icons";
-import { MicSelectors, sherpaEstimatedSizeMb } from "./settingsShared";
+import {
+  computeDownloadPercent,
+  filterVisibleAsrModels,
+  MicSelectors,
+  resolveActiveMicInfo,
+  sherpaEstimatedSizeMb,
+  useAudioInputs,
+  type AsrModelFilter,
+} from "./settingsShared";
 
 export interface OnboardingViewProps {
   view: DesktopViewState;
@@ -64,25 +71,9 @@ export function OnboardingView({
   onOpenPermissionSettings,
 }: OnboardingViewProps) {
   const [step, setStep] = useState(0);
-  const [modelFilter, setModelFilter] = useState<"recommended" | "ru" | "all">(
-    "recommended",
-  );
-  const [audioInputs, setAudioInputs] = useState<AudioInputDevice[]>([]);
+  const [modelFilter, setModelFilter] = useState<AsrModelFilter>("recommended");
+  const audioInputs = useAudioInputs();
   const [newExcludedApp, setNewExcludedApp] = useState("");
-
-  useEffect(() => {
-    let active = true;
-    void listAudioInputs()
-      .then((list) => {
-        if (active && Array.isArray(list)) {
-          setAudioInputs(list);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const lang = view.settings.ui_language;
   const strings = getStrings(lang);
@@ -90,65 +81,43 @@ export function OnboardingView({
   const setS = strings.settings;
 
   const download = view.engine.download_progress;
-  const downloadPercent =
-    download && download.total_bytes > 0
-      ? Math.min(
-          100,
-          Math.round((download.received_bytes / download.total_bytes) * 100),
-        )
-      : 0;
+  const downloadPercent = computeDownloadPercent(download);
 
   const activeEngine: AsrEngine = view.settings.asr_engine ?? "universal";
   const isUniversal = activeEngine === "universal";
   const isGigaAm = activeEngine === "giga_am";
   const activeModel =
     ASR_MODELS.find((m) => m.id === view.settings.model_id) ?? ASR_MODELS[0];
-  const activeEngineReady = isUniversal
-    ? (view.engine.universal_found ?? true)
-    : isGigaAm
-      ? view.engine.sherpa_found
-      : view.engine.whisper_found;
+  const activeEngineReady = isActiveEngineFound(view);
   const activeEnginePath = isUniversal
     ? "transcribe-cpp"
     : isGigaAm
       ? view.engine.sherpa_path
       : view.engine.whisper_path;
-  const allEngineModels = modelsForEngine(activeEngine);
-  const visibleModels = isUniversal
-    ? allEngineModels.filter((m) => {
-        if (modelFilter === "all") return true;
-        if (modelFilter === "ru") return Boolean(m.supportsRu);
-        return (
-          Boolean(m.recommended) ||
-          m.id === view.settings.model_id ||
-          view.engine.installed_models.includes(m.id)
-        );
-      })
-    : allEngineModels;
+  const visibleModels = filterVisibleAsrModels(
+    activeEngine,
+    modelFilter,
+    view.settings.model_id,
+    view.engine.installed_models,
+  );
   const readyForAsr = activeEngineReady && view.engine.active_model_installed;
 
   const screenCfg: ScreenCaptureSettings = {
-    ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+    ...defaultScreenCaptureSettings(view.engine.platform),
     ...(view.settings.screen_capture ?? {}),
     excluded_apps:
-      view.settings.screen_capture?.excluded_apps ??
-      DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
+      view.settings.screen_capture?.excluded_apps ?? [...DEFAULT_EXCLUDED_APPS],
   };
 
-  const selectedMicDevice = audioInputs.find(
-    (d) =>
-      view.settings.preferred_microphone &&
-      (d.id === view.settings.preferred_microphone ||
-        d.name === view.settings.preferred_microphone),
-  );
-  const defaultMicDevice = audioInputs.find((d) => d.is_default);
+  const {
+    selectedDevice: selectedMicDevice,
+    defaultDevice: defaultMicDevice,
+    isBluetooth: activeMicIsBluetooth,
+  } = resolveActiveMicInfo(audioInputs, view.settings.preferred_microphone);
   const activeMicLabel =
     selectedMicDevice?.name ??
     defaultMicDevice?.name ??
     setS.micSystemDefault;
-  const activeMicIsBluetooth = Boolean(
-    (selectedMicDevice ?? defaultMicDevice)?.is_bluetooth,
-  );
 
   const updateSettingsField = (patch: Partial<AppSettings>) => {
     void onUpdateSettings({
@@ -748,6 +717,7 @@ export function OnboardingView({
                           <input
                             type="text"
                             className="excluded-apps-editor__input"
+                            aria-label={setS.screenExcludedLabel}
                             placeholder={setS.screenExcludedPlaceholder}
                             value={newExcludedApp}
                             onChange={(e) => setNewExcludedApp(e.target.value)}
@@ -764,6 +734,7 @@ export function OnboardingView({
                             <button
                               type="button"
                               className="btn btn--ghost btn--compact"
+                              aria-label={setS.screenExcludedAddBtn}
                               onClick={addExcludedApp}
                             >
                               <span>+</span>

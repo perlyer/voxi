@@ -753,13 +753,13 @@ pub async fn install_update(
     .await
     .map_err(|e| e.to_string())??;
 
-    let shutdown_backend = Arc::clone(backend.inner());
-    shutdown_backend.shutdown();
-
     let launcher_path = staged_path.clone();
     tokio::task::spawn_blocking(move || platform::launch_staged_update(&launcher_path))
         .await
         .map_err(|e| e.to_string())??;
+
+    let shutdown_backend = Arc::clone(backend.inner());
+    shutdown_backend.shutdown();
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {

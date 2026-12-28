@@ -7,6 +7,7 @@ import {
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { getDemoPreset } from "../demo";
 import { getStrings } from "../i18n";
@@ -316,7 +317,14 @@ export function AudioPlayer({
   const [mediaDurationMs, setMediaDurationMs] = useState(durationMs);
   const [micMuted, setMicMuted] = useState(false);
   const [sysMuted, setSysMuted] = useState(false);
-  const [hoveredShotId, setHoveredShotId] = useState<string | null>(null);
+  const [hoveredShot, setHoveredShot] = useState<{
+    id: string;
+    url: string;
+    timestampMs: number;
+    left: number;
+    top?: number;
+    bottom?: number;
+  } | null>(null);
   const [speedIdx, setSpeedIdx] = useState(readSavedSpeedIdx);
   const [micReady, setMicReady] = useState(!audioTracks.microphone);
   const [sysReady, setSysReady] = useState(!audioTracks.system);
@@ -910,6 +918,17 @@ export function AudioPlayer({
     }
   };
 
+  useEffect(() => {
+    if (!hoveredShot) return;
+    const dismiss = () => setHoveredShot(null);
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, [hoveredShot]);
+
   const hoverPct = hoverRatio !== null ? hoverRatio * 100 : null;
   const hoverBarIdx =
     hoverRatio !== null
@@ -1157,36 +1176,82 @@ export function AudioPlayer({
                 shot.trigger === "manual" ||
                 shot.pinned ||
                 shot.annotations.items.length > 0;
+              const shotLabel = s.shotTickLabel(
+                formatMmSs(shot.timestamp_ms),
+                shot.window_title,
+              );
               return (
                 <button
                   key={shot.id}
                   type="button"
                   className={`audio-wave__shot-tick${isManualOrMarked ? " is-manual" : ""}`}
                   style={{ left: `${pct.toFixed(3)}%` }}
+                  aria-label={shotLabel}
                   title={`${formatMmSs(shot.timestamp_ms)}${shot.window_title ? ` · ${shot.window_title}` : ""}`}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                   }}
-                  onMouseEnter={() => setHoveredShotId(shot.id)}
+                  onMouseEnter={(e) => {
+                    if (!thumbUrl) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const previewW = 154;
+                    const previewH = 110;
+                    const centerX = rect.left + rect.width / 2;
+                    const left = Math.max(
+                      8,
+                      Math.min(
+                        centerX - previewW / 2,
+                        window.innerWidth - previewW - 8,
+                      ),
+                    );
+                    const placeBelow = rect.top < previewH + 12;
+                    setHoveredShot({
+                      id: shot.id,
+                      url: thumbUrl,
+                      timestampMs: shot.timestamp_ms,
+                      left,
+                      ...(placeBelow
+                        ? { top: rect.bottom + 8 }
+                        : { bottom: window.innerHeight - rect.top + 8 }),
+                    });
+                  }}
                   onMouseLeave={() =>
-                    setHoveredShotId((cur) => (cur === shot.id ? null : cur))
+                    setHoveredShot((cur) => (cur?.id === shot.id ? null : cur))
+                  }
+                  onBlur={() =>
+                    setHoveredShot((cur) => (cur?.id === shot.id ? null : cur))
                   }
                   onClick={(e) => {
                     e.stopPropagation();
+                    setHoveredShot(null);
                     onSelectScreenshot?.(shot);
                   }}
-                >
-                  {hoveredShotId === shot.id && thumbUrl && (
-                    <span className="audio-wave__shot-preview" aria-hidden="true">
-                      <img src={thumbUrl} alt="" />
-                      <span>{formatMmSs(shot.timestamp_ms)}</span>
-                    </span>
-                  )}
-                </button>
+                />
               );
             })}
         </div>
       </div>
+
+      {hoveredShot &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <span
+            className="audio-wave__shot-preview"
+            aria-hidden="true"
+            style={{
+              left: `${hoveredShot.left}px`,
+              top: hoveredShot.top !== undefined ? `${hoveredShot.top}px` : undefined,
+              bottom:
+                hoveredShot.bottom !== undefined
+                  ? `${hoveredShot.bottom}px`
+                  : undefined,
+            }}
+          >
+            <img src={hoveredShot.url} alt="" />
+            <span>{formatMmSs(hoveredShot.timestampMs)}</span>
+          </span>,
+          document.body,
+        )}
 
       {(micError || sysError) && (
         <span className="audio-player__err" role="status">

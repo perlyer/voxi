@@ -554,3 +554,82 @@ fn an_append_is_refused_while_the_pending_rotation_still_fails() {
     assert_eq!(decode(&files[&1]), expected);
     assert_journal_matches_published(&dir, "persistent failure");
 }
+
+#[test]
+fn pre_encode_rotation_failures_obey_rotation_retry_frames() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct PersistentPreEncodeFault {
+        fail_sync_part: Arc<AtomicBool>,
+        fail_write_flac: Arc<AtomicBool>,
+        part_sync_calls: Arc<AtomicUsize>,
+        write_flac_calls: Arc<AtomicUsize>,
+    }
+    impl DurableFs for PersistentPreEncodeFault {
+        fn sync_file(&self, path: &Path) -> io::Result<()> {
+            if path.extension().is_some_and(|ext| ext == "part") {
+                self.part_sync_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_sync_part.load(Ordering::SeqCst) {
+                    return Err(injected());
+                }
+            }
+            voxi_storage::StdDurableFs.sync_file(path)
+        }
+        fn write_file(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+            self.write_flac_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_write_flac.load(Ordering::SeqCst) {
+                return Err(injected());
+            }
+            fs::write(path, contents)
+        }
+        fn sync_dir(&self, path: &Path) -> io::Result<()> {
+            voxi_storage::StdDurableFs.sync_dir(path)
+        }
+        fn atomic_rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            fs::rename(from, to)
+        }
+    }
+
+    for (name, fail_sync) in [("sync_part", true), ("write_flac", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let fault = PersistentPreEncodeFault::default();
+        if fail_sync {
+            fault.fail_sync_part.store(true, Ordering::SeqCst);
+        } else {
+            fault.fail_write_flac.store(true, Ordering::SeqCst);
+        }
+        let mut spool =
+            SpoolStore::begin_with_fs(root.path(), ConversationId::new(), fault.clone(), 1_000)
+                .unwrap();
+        spool.rotation_retry_frames = 5_000;
+
+        // First buffer fills segment 0 and triggers rotation, which fails pre-encode.
+        assert!(spool
+            .append_pcm(TrackRole::Microphone, mono(&ramp(1_000, 1)))
+            .is_err());
+
+        // Deliver 30 more 1_000-frame buffers (= 30_000 refused frames).
+        // With rotation_retry_frames = 5_000, rotation must retry ~6 times, NOT 30 times!
+        for i in 0..30 {
+            assert!(spool
+                .append_pcm(TrackRole::Microphone, mono(&ramp(1_000, i + 2)))
+                .is_err());
+        }
+        let attempts = if fail_sync {
+            fault.part_sync_calls.load(Ordering::SeqCst)
+        } else {
+            fault.write_flac_calls.load(Ordering::SeqCst)
+        };
+        assert!(
+            (6..=8).contains(&attempts),
+            "{name}: expected throttled attempts in 6..=8, got {attempts}"
+        );
+
+        // Heal and verify rotation completes cleanly on seal.
+        fault.fail_sync_part.store(false, Ordering::SeqCst);
+        fault.fail_write_flac.store(false, Ordering::SeqCst);
+        let sealed = spool.stop_and_seal().unwrap();
+        assert_eq!(sealed.manifest.artifacts.len(), 1, "{name}");
+    }
+}

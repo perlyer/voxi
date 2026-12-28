@@ -787,14 +787,19 @@ impl WhisperAssets {
     pub fn part_files_size_bytes(&self) -> u64 {
         collect_part_files(&self.root)
             .into_iter()
-            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .map(|p| path_size_bytes(&p))
             .sum()
     }
 
     pub fn remove_part_files(&self) -> io::Result<()> {
         for path in collect_part_files(&self.root) {
-            if path.exists() {
-                fs::remove_file(path)?;
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
             }
         }
         Ok(())
@@ -1156,10 +1161,22 @@ impl WhisperAssets {
     }
 }
 
+const MAX_DIR_WALK_DEPTH: usize = 32;
+
 pub fn path_size_bytes(path: &Path) -> u64 {
+    path_size_bytes_bounded(path, 0)
+}
+
+fn path_size_bytes_bounded(path: &Path, depth: usize) -> u64 {
+    if depth > MAX_DIR_WALK_DEPTH {
+        return 0;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
     if meta.is_file() {
         return meta.len();
     }
@@ -1169,26 +1186,39 @@ pub fn path_size_bytes(path: &Path) -> u64 {
         };
         return entries
             .flatten()
-            .map(|entry| path_size_bytes(&entry.path()))
+            .map(|entry| path_size_bytes_bounded(&entry.path(), depth + 1))
             .sum();
     }
     0
 }
 
 fn collect_part_files(dir: &Path) -> Vec<PathBuf> {
+    collect_part_files_bounded(dir, 0)
+}
+
+fn collect_part_files_bounded(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    if depth > MAX_DIR_WALK_DEPTH {
+        return found;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return found;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             if path.extension().and_then(|e| e.to_str()) == Some("downloading") {
                 found.push(path);
             } else {
-                found.extend(collect_part_files(&path));
+                found.extend(collect_part_files_bounded(&path, depth + 1));
             }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("part") {
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("part") {
             found.push(path);
         }
     }
@@ -1344,7 +1374,55 @@ pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), As
 pub fn extract_tar_bz2_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), AssetError> {
     let file = fs::File::open(archive_path)?;
     let decoder = bzip2_rs::DecoderReader::new(BufReader::new(file));
-    let mut archive = tar::Archive::new(decoder);
+    extract_tar_reader_safely(decoder, dest_dir)
+}
+
+fn ensure_safe_dir_components(
+    dest_dir: &Path,
+    canon_dest: &Path,
+    rel_dir: &Path,
+) -> Result<PathBuf, AssetError> {
+    let mut cur = dest_dir.to_path_buf();
+    for comp in rel_dir.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(AssetError::Archive(
+                                "archive path traverses non-directory or symlink component"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur)?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ => {
+                return Err(AssetError::Archive(
+                    "unsafe path component in archive".to_owned(),
+                ));
+            }
+        }
+    }
+    let canon_cur = fs::canonicalize(&cur)?;
+    if !canon_cur.starts_with(canon_dest) {
+        return Err(AssetError::Archive(
+            "archive directory escapes destination".to_owned(),
+        ));
+    }
+    Ok(canon_cur)
+}
+
+fn extract_tar_reader_safely<R: io::Read>(reader: R, dest_dir: &Path) -> Result<(), AssetError> {
+    fs::create_dir_all(dest_dir)?;
+    let canon_dest = fs::canonicalize(dest_dir)?;
+    let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|e| AssetError::Archive(e.to_string()))?;
@@ -1356,13 +1434,21 @@ pub fn extract_tar_bz2_safely(archive_path: &Path, dest_dir: &Path) -> Result<()
             .map_err(|e| AssetError::Archive(e.to_string()))?
             .into_owned();
         validate_rel_path(&rel)?;
-        let out_path = dest_dir.join(&rel);
         let kind = entry.header().entry_type();
 
         if kind.is_dir() {
-            fs::create_dir_all(&out_path)?;
+            ensure_safe_dir_components(dest_dir, &canon_dest, &rel)?;
             continue;
         }
+
+        let Some(file_name) = rel.file_name() else {
+            return Err(AssetError::Archive(
+                "archive entry missing file name".to_owned(),
+            ));
+        };
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let canon_parent = ensure_safe_dir_components(dest_dir, &canon_dest, parent_rel)?;
+        let out_path = canon_parent.join(file_name);
 
         if kind.is_symlink() {
             let link_target = entry
@@ -1370,21 +1456,16 @@ pub fn extract_tar_bz2_safely(archive_path: &Path, dest_dir: &Path) -> Result<()
                 .map_err(|e| AssetError::Archive(e.to_string()))?
                 .ok_or_else(|| AssetError::Archive("missing symlink target".to_owned()))?
                 .into_owned();
-            validate_rel_symlink(&out_path, dest_dir, &link_target)?;
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
-                let canon_dest = fs::canonicalize(dest_dir)?;
-                let canon_parent = fs::canonicalize(parent)?;
-                if !canon_parent.starts_with(&canon_dest) {
-                    return Err(AssetError::Archive(
-                        "symlink parent escapes destination".to_owned(),
-                    ));
-                }
-            }
+            validate_rel_symlink(&out_path, &canon_dest, &link_target)?;
             #[cfg(unix)]
             {
-                if out_path.exists() || fs::symlink_metadata(&out_path).is_ok() {
-                    let _ = fs::remove_file(&out_path);
+                if let Ok(existing) = fs::symlink_metadata(&out_path) {
+                    if existing.file_type().is_dir() && !existing.file_type().is_symlink() {
+                        return Err(AssetError::Archive(
+                            "symlink cannot overwrite existing directory".to_owned(),
+                        ));
+                    }
+                    fs::remove_file(&out_path)?;
                 }
                 std::os::unix::fs::symlink(&link_target, &out_path)?;
             }
@@ -1392,17 +1473,17 @@ pub fn extract_tar_bz2_safely(archive_path: &Path, dest_dir: &Path) -> Result<()
         }
 
         if kind.is_file() {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
-                let canon_dest = fs::canonicalize(dest_dir)?;
-                let canon_parent = fs::canonicalize(parent)?;
-                if !canon_parent.starts_with(&canon_dest) {
+            if let Ok(existing) = fs::symlink_metadata(&out_path) {
+                if existing.file_type().is_dir() && !existing.file_type().is_symlink() {
                     return Err(AssetError::Archive(
-                        "file parent escapes destination".to_owned(),
+                        "regular file cannot overwrite existing directory".to_owned(),
                     ));
                 }
+                fs::remove_file(&out_path)?;
             }
-            let mut out = fs::File::create(&out_path)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            let mut out = opts.open(&out_path)?;
             io::copy(&mut entry, &mut out)?;
             out.flush()?;
             #[cfg(unix)]
@@ -1413,7 +1494,7 @@ pub fn extract_tar_bz2_safely(archive_path: &Path, dest_dir: &Path) -> Result<()
                     .components()
                     .any(|c| c.as_os_str() == std::ffi::OsStr::new("bin"));
                 if is_bin || (mode & 0o111 != 0) {
-                    fs::set_permissions(&out_path, fs::Permissions::from_mode(0o755))?;
+                    out.set_permissions(fs::Permissions::from_mode(0o755))?;
                 }
             }
         }
@@ -1533,6 +1614,65 @@ fn missing_sherpa_hint() -> &'static str {
     "sherpa-onnx-offline not found. Click 'Download sherpa-onnx' in Settings or specify its path."
 }
 
+fn run_command_output_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_reader.join().unwrap_or_default();
+                let stderr = stderr_reader.join().unwrap_or_default();
+                return Ok((status, stdout, stderr));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(err.to_string());
+            }
+        }
+    }
+}
+
 fn probe_server_help(path: &Path) -> Result<(), String> {
     let mut cmd = Command::new(path);
     cmd.arg("--help");
@@ -1541,13 +1681,13 @@ fn probe_server_help(path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if output.status.success() {
+    let (status, _stdout, stderr_bytes) =
+        run_command_output_with_timeout(cmd, std::time::Duration::from_secs(5))?;
+    if status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let code = output
-            .status
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let code = status
             .code()
             .map_or_else(|| "signal".to_owned(), |c| c.to_string());
         Err(format!("exit {code} {}", stderr.trim()))
@@ -1563,17 +1703,17 @@ fn probe_sherpa_help(path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd.output().map_err(|e| e.to_string())?;
+    let (status, stdout_bytes, stderr_bytes) =
+        run_command_output_with_timeout(cmd, std::time::Duration::from_secs(5))?;
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stdout_bytes),
+        String::from_utf8_lossy(&stderr_bytes)
     );
-    if output.status.success() || combined.contains("Usage:") {
+    if status.success() || combined.contains("Usage:") {
         Ok(())
     } else {
-        let code = output
-            .status
+        let code = status
             .code()
             .map_or_else(|| "signal".to_owned(), |c| c.to_string());
         Err(format!("exit {code} {}", combined.trim()))
@@ -1596,17 +1736,31 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    find_file_recursive_bounded(dir, target_name, 0)
+}
+
+fn find_file_recursive_bounded(dir: &Path, target_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth > MAX_DIR_WALK_DEPTH {
+        return None;
+    }
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_file_recursive(&path, target_name) {
+        if ft.is_dir() {
+            if let Some(found) = find_file_recursive_bounded(&path, target_name, depth + 1) {
                 return Some(found);
             }
-        } else if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+        } else if ft.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
         {
             return Some(path);
         }
@@ -1695,5 +1849,89 @@ mod tests {
             Path::new("liba.1.dylib")
         )
         .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_four_entry_symlink_slip_attack_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "a/b/c", io::empty())
+                .unwrap();
+
+            let mut link1 = tar::Header::new_gnu();
+            link1.set_entry_type(tar::EntryType::Symlink);
+            link1.set_size(0);
+            link1.set_mode(0o777);
+            builder
+                .append_link(&mut link1, "a/b/c/d", "../../..")
+                .unwrap();
+
+            let mut link2 = tar::Header::new_gnu();
+            link2.set_entry_type(tar::EntryType::Symlink);
+            link2.set_size(0);
+            link2.set_mode(0o777);
+            builder
+                .append_link(&mut link2, "a/b/c/d/evil", "../outside.txt")
+                .unwrap();
+
+            let payload = b"PWNED";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "evil", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        assert!(extract_tar_reader_safely(io::Cursor::new(tar_bytes), &dest).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
+    }
+
+    #[test]
+    fn part_files_size_and_removal_handle_downloading_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = WhisperAssets::new(tmp.path());
+        fs::create_dir_all(assets.models_dir()).unwrap();
+        fs::write(assets.models_dir().join("model.gguf.part"), vec![1u8; 100]).unwrap();
+        let dl_dir = assets.models_dir().join("giga_am.downloading");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::write(dl_dir.join("encoder.onnx"), vec![2u8; 250]).unwrap();
+
+        assert_eq!(assets.part_files_size_bytes(), 350);
+        assets.remove_part_files().unwrap();
+        assert_eq!(assets.part_files_size_bytes(), 0);
+        assert!(!dl_dir.exists());
+        assert!(!assets.models_dir().join("model.gguf.part").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_walks_skip_symlink_cycles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), sub.join("loop")).unwrap();
+
+        assert!(collect_part_files(tmp.path()).is_empty());
+        assert!(find_file_recursive(tmp.path(), "nonexistent.bin").is_none());
+        assert_eq!(path_size_bytes(tmp.path()), 0);
     }
 }

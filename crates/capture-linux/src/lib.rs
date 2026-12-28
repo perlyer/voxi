@@ -6,6 +6,8 @@ use std::sync::{
 use std::thread::JoinHandle;
 
 use async_trait::async_trait;
+#[cfg(target_os = "linux")]
+use voxi_capture_api::{join_threads_bounded, DEFAULT_THREAD_JOIN_TIMEOUT};
 use voxi_capture_api::{
     load_level, CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics,
     CaptureSink, PreparedCapture, LEVEL_NONE_BITS,
@@ -53,6 +55,21 @@ impl Default for LinuxCaptureAdapter {
     }
 }
 
+impl LinuxCaptureAdapter {
+    #[cfg(any(target_os = "linux", test))]
+    fn rotate_session_handles(&mut self) -> (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>) {
+        // Fresh per-session atomics prevent a detached thread from a timed-out stop()
+        // from observing running == true again or mutating the next session's levels.
+        let running = Arc::new(AtomicBool::new(true));
+        let system_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
+        let microphone_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
+        self.running = Arc::clone(&running);
+        self.system_level = Arc::clone(&system_level);
+        self.microphone_level = Arc::clone(&microphone_level);
+        (running, system_level, microphone_level)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use std::{
@@ -71,7 +88,10 @@ mod platform {
         stream::Direction,
     };
     use libpulse_simple_binding::Simple;
-    use voxi_capture_api::{monotonic_ns, CaptureError, CaptureEvent, CaptureSink, PcmFrame};
+    use voxi_capture_api::{
+        join_threads_bounded, monotonic_ns, CaptureError, CaptureEvent, CaptureSink, PcmFrame,
+        DEFAULT_THREAD_JOIN_TIMEOUT,
+    };
     use voxi_domain::TrackRole;
 
     use super::{bytes_ne_to_f32, resolve_monitor_device_name, rms_f32, store_level};
@@ -100,6 +120,7 @@ mod platform {
         let mic_thread = {
             let sink = Arc::clone(&sink);
             let running = Arc::clone(&running);
+            let running_for_err = Arc::clone(&running);
             thread::Builder::new()
                 .name("voxi-pulse-mic".to_owned())
                 .spawn(move || {
@@ -141,7 +162,7 @@ mod platform {
                             start,
                         )
                     };
-                    if res.is_err() {
+                    if res.is_err() && running_for_err.load(Ordering::Acquire) {
                         sink.push_event(CaptureEvent::Fatal { code: 201 });
                     }
                 })
@@ -151,10 +172,11 @@ mod platform {
         let sys_thread = {
             let sink = Arc::clone(&sink);
             let running_sys = Arc::clone(&running);
+            let running_for_err = Arc::clone(&running_sys);
             match thread::Builder::new()
                 .name("voxi-pulse-monitor".to_owned())
                 .spawn(move || {
-                    if let Err(()) = capture_stream(
+                    if capture_stream(
                         Some(monitor_source.as_str()),
                         "Voxi System Audio",
                         TrackRole::System,
@@ -163,40 +185,23 @@ mod platform {
                         running_sys,
                         sys_level,
                         start,
-                    ) {
+                    )
+                    .is_err()
+                        && running_for_err.load(Ordering::Acquire)
+                    {
                         sink.push_event(CaptureEvent::Fatal { code: 202 });
                     }
                 }) {
                 Ok(handle) => handle,
                 Err(_) => {
                     running.store(false, Ordering::Release);
-                    let _ = mic_thread.join();
+                    join_threads_bounded(vec![mic_thread], DEFAULT_THREAD_JOIN_TIMEOUT);
                     return Err(CaptureError::NativeFailure(202));
                 }
             }
         };
 
         Ok(vec![mic_thread, sys_thread])
-    }
-
-    pub fn join_threads_bounded(threads: Vec<JoinHandle<()>>) {
-        let deadline = Instant::now() + std::time::Duration::from_millis(1500);
-        for handle in threads {
-            while !handle.is_finished() && Instant::now() < deadline {
-                thread::sleep(std::time::Duration::from_millis(20));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                // PulseAudio Simple::read() can block indefinitely on a suspended monitor sink.
-                // Reap on a detached thread so stop()/drop() never freezes the app.
-                let _ = thread::Builder::new()
-                    .name("voxi-pulse-reaper".to_owned())
-                    .spawn(move || {
-                        let _ = handle.join();
-                    });
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,6 +243,9 @@ mod platform {
         let mut buffer = vec![0u8; chunk_bytes];
         while running.load(Ordering::Acquire) {
             simple.read(&mut buffer).map_err(|_| ())?;
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
             let samples = bytes_ne_to_f32(&buffer);
             store_level(&level_slot, rms_f32(&samples));
             sink.push_pcm(PcmFrame {
@@ -274,15 +282,12 @@ impl CaptureAdapter for LinuxCaptureAdapter {
         }
         #[cfg(target_os = "linux")]
         {
-            self.system_level.store(LEVEL_NONE_BITS, Ordering::Release);
-            self.microphone_level
-                .store(LEVEL_NONE_BITS, Ordering::Release);
-            self.running.store(true, Ordering::Release);
+            let (running, system_level, microphone_level) = self.rotate_session_handles();
             match platform::spawn_capture_threads(
                 sink,
-                Arc::clone(&self.running),
-                Arc::clone(&self.microphone_level),
-                Arc::clone(&self.system_level),
+                Arc::clone(&running),
+                microphone_level,
+                system_level,
                 self.microphone_device_id.clone(),
             ) {
                 Ok(threads) => {
@@ -291,7 +296,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
                     Ok(())
                 }
                 Err(err) => {
-                    self.running.store(false, Ordering::Release);
+                    running.store(false, Ordering::Release);
                     Err(err)
                 }
             }
@@ -308,7 +313,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
         #[cfg(target_os = "linux")]
         {
             let threads = std::mem::take(&mut self.threads);
-            platform::join_threads_bounded(threads);
+            join_threads_bounded(threads, DEFAULT_THREAD_JOIN_TIMEOUT);
         }
         self.started = false;
         Ok(())
@@ -332,7 +337,7 @@ impl Drop for LinuxCaptureAdapter {
         #[cfg(target_os = "linux")]
         {
             let threads = std::mem::take(&mut self.threads);
-            platform::join_threads_bounded(threads);
+            join_threads_bounded(threads, DEFAULT_THREAD_JOIN_TIMEOUT);
         }
     }
 }
@@ -364,5 +369,34 @@ mod tests {
         bytes.extend_from_slice(&0.75_f32.to_ne_bytes());
         bytes.extend_from_slice(&(-0.5_f32).to_ne_bytes());
         assert_eq!(bytes_ne_to_f32(&bytes), vec![0.75, -0.5]);
+    }
+
+    #[test]
+    fn session_handles_do_not_resurrect_previous_session_threads() {
+        let mut adapter = LinuxCaptureAdapter::default();
+        let (run1, sys1, mic1) = adapter.rotate_session_handles();
+        store_level(&sys1, Some(0.5));
+        store_level(&mic1, Some(0.25));
+        assert_eq!(adapter.levels().system_rms, Some(0.5));
+        assert_eq!(adapter.levels().microphone_rms, Some(0.25));
+
+        // Simulate stop() marking session 1 stopped while a detached thread still holds run1/sys1/mic1.
+        adapter.running.store(false, Ordering::Release);
+        assert!(!run1.load(Ordering::Acquire));
+
+        let (run2, sys2, mic2) = adapter.rotate_session_handles();
+        assert!(run2.load(Ordering::Acquire));
+        assert!(
+            !run1.load(Ordering::Acquire),
+            "starting session 2 must never flip session 1's running flag back to true"
+        );
+        assert!(!Arc::ptr_eq(&run1, &run2));
+        assert!(!Arc::ptr_eq(&sys1, &sys2));
+        assert!(!Arc::ptr_eq(&mic1, &mic2));
+
+        // Stale writes to session 1 level slots must not contaminate session 2 levels.
+        store_level(&sys1, Some(0.9));
+        store_level(&mic1, Some(0.8));
+        assert_eq!(adapter.levels(), CaptureLevels::default());
     }
 }

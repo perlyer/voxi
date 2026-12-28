@@ -18,6 +18,7 @@ typedef struct voxi_capture_session voxi_capture_session;
 typedef void (*voxi_capture_event_cb)(void *context, uint32_t kind, uint32_t role, uint64_t timestamp_ns, uint32_t detail, uint32_t channels, uint64_t generation);
 typedef void (*voxi_capture_pcm_cb)(void *context, uint32_t role, const float *samples, uint32_t sample_count, uint64_t timestamp_ns, uint64_t generation);
 
+/* Returns NULL if event_callback or pcm_callback is NULL. */
 voxi_capture_session *voxi_capture_create(void *context, voxi_capture_event_cb event_callback, voxi_capture_pcm_cb pcm_callback);
 void voxi_capture_set_microphone(voxi_capture_session *session, const char *microphone_uid);
 int32_t voxi_capture_start(voxi_capture_session *session);

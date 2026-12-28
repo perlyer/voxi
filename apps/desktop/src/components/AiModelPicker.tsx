@@ -34,7 +34,8 @@ export function AiModelPicker({
   onSelectAi,
   onManageProviders,
 }: AiModelPickerProps) {
-  const s = getStrings(uiLanguage).settings;
+  const strings = getStrings(uiLanguage);
+  const s = strings.settings;
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
@@ -44,6 +45,7 @@ export function AiModelPicker({
     bottom?: number;
     left: number;
     minWidth: number;
+    maxHeight: number;
   } | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -67,36 +69,71 @@ export function AiModelPicker({
   );
 
   useEffect(() => {
-    if (open) {
-      setActiveTabKey(currentProvider?.key ?? "");
-      setSearch("");
-      setHighlightedIndex(0);
-      window.setTimeout(() => searchRef.current?.focus(), 0);
-    }
+    if (!open) return;
+    setActiveTabKey(currentProvider?.key ?? "");
+    setSearch("");
+    setHighlightedIndex(0);
+    const timer = window.setTimeout(() => searchRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
   }, [open, currentProvider?.key]);
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current) return;
-    const updatePosition = () => {
-      const rect = triggerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const menuWidth = Math.max(rect.width, 280);
+    const isDetached = (el: HTMLElement): boolean => {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return true;
+      if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) {
+        return true;
+      }
+      let p = el.parentElement;
+      while (p && p !== document.body && p !== document.documentElement) {
+        const cs = window.getComputedStyle(p);
+        const clipsY =
+          cs.overflowY === "auto" ||
+          cs.overflowY === "scroll" ||
+          cs.overflowY === "hidden" ||
+          cs.overflowY === "clip";
+        if (clipsY) {
+          const pr = p.getBoundingClientRect();
+          if (r.top < pr.top - 2 || r.bottom > pr.bottom + 2) return true;
+        }
+        p = p.parentElement;
+      }
+      return false;
+    };
+    const updatePosition = (closeIfDetached = false) => {
+      const el = triggerRef.current;
+      if (!el) return;
+      if (closeIfDetached && isDetached(el)) {
+        setOpen(false);
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const viewportMaxW = Math.max(200, window.innerWidth - 24);
+      const menuWidth = Math.min(viewportMaxW, Math.max(rect.width, 280));
       const maxLeft = Math.max(12, window.innerWidth - menuWidth - 12);
       const rawLeft = align === "right" ? rect.right - menuWidth : rect.left;
       const clampedLeft = Math.min(Math.max(12, rawLeft), maxLeft);
+      const spaceAbove = Math.max(0, rect.top - 12);
+      const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
       const preferUp =
-        openUpward || window.innerHeight - rect.bottom < 280;
+        (openUpward && (spaceAbove >= 220 || spaceAbove >= spaceBelow)) ||
+        (!openUpward && spaceBelow < 260 && spaceAbove > spaceBelow);
+      const availSpace = preferUp ? spaceAbove : spaceBelow;
+      const maxHeight = Math.min(340, Math.max(120, availSpace));
       if (preferUp) {
         setCoords({
           bottom: window.innerHeight - rect.top + 6,
           left: clampedLeft,
           minWidth: menuWidth,
+          maxHeight,
         });
       } else {
         setCoords({
           top: rect.bottom + 6,
           left: clampedLeft,
           minWidth: menuWidth,
+          maxHeight,
         });
       }
     };
@@ -104,13 +141,14 @@ export function AiModelPicker({
       if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) {
         return;
       }
-      updatePosition();
+      updatePosition(true);
     };
-    updatePosition();
-    window.addEventListener("resize", updatePosition);
+    const handleResize = () => updatePosition(true);
+    updatePosition(false);
+    window.addEventListener("resize", handleResize);
     window.addEventListener("scroll", handleScroll, true);
     return () => {
-      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("resize", handleResize);
       window.removeEventListener("scroll", handleScroll, true);
     };
   }, [open, align, openUpward]);
@@ -140,6 +178,7 @@ export function AiModelPicker({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
@@ -151,6 +190,14 @@ export function AiModelPicker({
           (prev) => (prev + delta + filteredModels.length) % filteredModels.length,
         );
       } else if (e.key === "Enter" && selectedProvider && filteredModels.length > 0) {
+        const targetEl = e.target instanceof Element ? e.target : null;
+        if (
+          targetEl?.closest(
+            ".ai-model-picker-provider-tab, .ai-model-picker-manage-btn",
+          )
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         const modelId = filteredModels[highlightedIndex] ?? filteredModels[0];
@@ -224,6 +271,7 @@ export function AiModelPicker({
               bottom: coords.bottom,
               left: coords.left,
               minWidth: coords.minWidth,
+              maxHeight: coords.maxHeight,
             }}
           >
             {providers.length > 1 && (
@@ -260,6 +308,7 @@ export function AiModelPicker({
                 <input
                   ref={searchRef}
                   type="text"
+                  aria-label={s.aiModelSearchPlaceholder}
                   placeholder={s.aiModelSearchPlaceholder}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
@@ -270,7 +319,7 @@ export function AiModelPicker({
             <div className="ai-model-picker-list" role="listbox">
               {selectedProvider && filteredModels.length === 0 && (
                 <div className="select-menu__empty" role="status">
-                  {uiLanguage === "en" ? "No results" : "Ничего не найдено"}
+                  {strings.noSearchResultsShort}
                 </div>
               )}
               {selectedProvider &&
@@ -295,6 +344,7 @@ export function AiModelPicker({
                           applyAiProviderAndModel(ai, selectedProvider, modelId),
                         );
                         setOpen(false);
+                        triggerRef.current?.focus();
                       }}
                     >
                       <span className="ai-model-picker-option__label">

@@ -3,6 +3,25 @@ use std::io::Cursor;
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, Rgba, RgbaImage};
 use voxi_domain::{AnnotationItem, AnnotationsV1, RedactStyle};
 
+const MAX_STROKE_PX: i32 = 256;
+const MAX_POLYLINE_POINTS: usize = 10_000;
+
+fn clamp_norm(v: f64) -> Option<f64> {
+    v.is_finite().then(|| v.clamp(-0.5, 1.5))
+}
+
+fn clamp_stroke_px(norm: f64, max_dim: u32, min_px: i32, factor: f64) -> Option<i32> {
+    if !norm.is_finite() || norm < 0.0 {
+        return None;
+    }
+    let cap = ((max_dim / 10) as i32).clamp(min_px.max(1), MAX_STROKE_PX);
+    let raw = (norm * f64::from(max_dim) * factor).round();
+    if !raw.is_finite() {
+        return Some(cap);
+    }
+    Some((raw as i32).clamp(min_px.max(1), cap))
+}
+
 pub fn flatten_annotated_image(
     src_image_bytes: &[u8],
     annotations: &AnnotationsV1,
@@ -43,11 +62,14 @@ pub fn flatten_annotated_image(
             ..
         } = item
         {
-            apply_redact(&mut img, *x, *y, *rw, *rh, *style);
+            if x.is_finite() && y.is_finite() && rw.is_finite() && rh.is_finite() {
+                apply_redact(&mut img, *x, *y, *rw, *rh, *style);
+            }
         }
     }
 
-    // 2. Render vector markup layers.
+    // 2. Render vector markup layers with strict finite/range clamping.
+    let max_dim = w.max(h);
     for item in &annotations.items {
         match item {
             AnnotationItem::Highlight {
@@ -56,8 +78,10 @@ pub fn flatten_annotated_image(
                 stroke_width,
                 ..
             } => {
+                let Some(radius) = clamp_stroke_px(*stroke_width, max_dim, 4, 1.0) else {
+                    continue;
+                };
                 let c = parse_hex_color(color, 95);
-                let radius = ((stroke_width * f64::from(w.max(h))).round() as i32).max(4);
                 draw_highlight_polyline(&mut img, points, c, radius);
             }
             AnnotationItem::Pen {
@@ -66,8 +90,10 @@ pub fn flatten_annotated_image(
                 stroke_width,
                 ..
             } => {
+                let Some(radius) = clamp_stroke_px(*stroke_width, max_dim, 1, 0.5) else {
+                    continue;
+                };
                 let c = parse_hex_color(color, 255);
-                let radius = ((stroke_width * f64::from(w.max(h)) * 0.5).round() as i32).max(1);
                 draw_polyline(&mut img, points, c, radius, false);
             }
             AnnotationItem::Rect {
@@ -79,8 +105,13 @@ pub fn flatten_annotated_image(
                 stroke_width,
                 ..
             } => {
+                if !(x.is_finite() && y.is_finite() && rw.is_finite() && rh.is_finite()) {
+                    continue;
+                }
+                let Some(thickness) = clamp_stroke_px(*stroke_width, max_dim, 2, 1.0) else {
+                    continue;
+                };
                 let c = parse_hex_color(color, 255);
-                let thickness = ((stroke_width * f64::from(w.max(h))).round() as i32).max(2);
                 draw_rect_outline(&mut img, *x, *y, *rw, *rh, c, thickness);
             }
             AnnotationItem::Arrow {
@@ -92,9 +123,19 @@ pub fn flatten_annotated_image(
                 stroke_width,
                 ..
             } => {
+                let (Some(cx1), Some(cy1), Some(cx2), Some(cy2)) = (
+                    clamp_norm(*x1),
+                    clamp_norm(*y1),
+                    clamp_norm(*x2),
+                    clamp_norm(*y2),
+                ) else {
+                    continue;
+                };
+                let Some(radius) = clamp_stroke_px(*stroke_width, max_dim, 2, 0.5) else {
+                    continue;
+                };
                 let c = parse_hex_color(color, 255);
-                let radius = ((stroke_width * f64::from(w.max(h)) * 0.5).round() as i32).max(2);
-                draw_arrow(&mut img, *x1, *y1, *x2, *y2, c, radius);
+                draw_arrow(&mut img, cx1, cy1, cx2, cy2, c, radius);
             }
             AnnotationItem::Text {
                 x,
@@ -104,8 +145,14 @@ pub fn flatten_annotated_image(
                 font_size,
                 ..
             } => {
+                let (Some(cx), Some(cy)) = (clamp_norm(*x), clamp_norm(*y)) else {
+                    continue;
+                };
+                if !font_size.is_finite() || *font_size < 0.0 {
+                    continue;
+                }
                 let c = parse_hex_color(color, 255);
-                draw_text_badge(&mut img, *x, *y, text, c, *font_size);
+                draw_text_badge(&mut img, cx, cy, text, c, *font_size);
             }
             AnnotationItem::Redact { .. } => {}
         }
@@ -135,6 +182,9 @@ pub fn flatten_annotated_jpeg(
 }
 
 fn norm_rect_to_px(img_w: u32, img_h: u32, x: f64, y: f64, w: f64, h: f64) -> (i32, i32, i32, i32) {
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return (0, 0, 0, 0);
+    }
     let raw_x0 = x.min(x + w);
     let raw_x1 = x.max(x + w);
     let raw_y0 = y.min(y + h);
@@ -245,11 +295,14 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>) {
 }
 
 fn draw_disc(img: &mut RgbaImage, cx: i32, cy: i32, radius: i32, color: Rgba<u8>) {
-    let r2 = radius * radius;
+    let radius = radius.clamp(1, MAX_STROKE_PX);
+    let r2 = i64::from(radius) * i64::from(radius);
     for dy in -radius..=radius {
+        let dy64 = i64::from(dy);
         for dx in -radius..=radius {
-            if dx * dx + dy * dy <= r2 {
-                blend_pixel(img, cx + dx, cy + dy, color);
+            let dx64 = i64::from(dx);
+            if dx64 * dx64 + dy64 * dy64 <= r2 {
+                blend_pixel(img, cx.saturating_add(dx), cy.saturating_add(dy), color);
             }
         }
     }
@@ -264,9 +317,11 @@ fn draw_segment(
     radius: i32,
     color: Rgba<u8>,
 ) {
-    let dx = (x1 - x0) as f64;
-    let dy = (y1 - y0) as f64;
-    let steps = dx.hypot(dy).ceil().max(1.0) as i32;
+    let (w, h) = img.dimensions();
+    let max_steps = (w.max(h) as i32).saturating_mul(2).max(1);
+    let dx = (i64::from(x1) - i64::from(x0)) as f64;
+    let dy = (i64::from(y1) - i64::from(y0)) as f64;
+    let steps = (dx.hypot(dy).ceil().clamp(1.0, f64::from(max_steps))) as i32;
     for i in 0..=steps {
         let t = f64::from(i) / f64::from(steps);
         let px = (f64::from(x0) + dx * t).round() as i32;
@@ -276,21 +331,25 @@ fn draw_segment(
 }
 
 fn draw_highlight_polyline(img: &mut RgbaImage, points: &[[f64; 2]], color: Rgba<u8>, radius: i32) {
-    if points.is_empty() {
-        return;
-    }
+    let radius = radius.clamp(1, MAX_STROKE_PX);
     let (w, h) = img.dimensions();
     let iw = w as i32;
     let ih = h as i32;
     let px_pts: Vec<(i32, i32)> = points
         .iter()
-        .map(|p| {
-            (
-                (p[0] * f64::from(w)).round() as i32,
-                (p[1] * f64::from(h)).round() as i32,
-            )
+        .take(MAX_POLYLINE_POINTS)
+        .filter_map(|p| {
+            let cx = clamp_norm(p[0])?;
+            let cy = clamp_norm(p[1])?;
+            Some((
+                (cx * f64::from(w)).round() as i32,
+                (cy * f64::from(h)).round() as i32,
+            ))
         })
         .collect();
+    if px_pts.is_empty() {
+        return;
+    }
 
     let min_x = px_pts
         .iter()
@@ -327,18 +386,21 @@ fn draw_highlight_polyline(img: &mut RgbaImage, points: &[[f64; 2]], color: Rgba
     // Build a single coverage mask so overlapping discs blend onto the image only once.
     let bw = (max_x - min_x + 1) as usize;
     let bh = (max_y - min_y + 1) as usize;
-    let mut mask = vec![0_u8; bw * bh];
-    let r2 = radius * radius;
+    let Some(mask_len) = bw.checked_mul(bh) else {
+        return;
+    };
+    let mut mask = vec![0_u8; mask_len];
+    let r2 = i64::from(radius) * i64::from(radius);
     let mark_disc = |mask: &mut [u8], cx: i32, cy: i32| {
-        let x0 = (cx - radius).max(min_x);
-        let x1 = (cx + radius).min(max_x);
-        let y0 = (cy - radius).max(min_y);
-        let y1 = (cy + radius).min(max_y);
+        let x0 = cx.saturating_sub(radius).max(min_x);
+        let x1 = cx.saturating_add(radius).min(max_x);
+        let y0 = cy.saturating_sub(radius).max(min_y);
+        let y1 = cy.saturating_add(radius).min(max_y);
         for py in y0..=y1 {
-            let dy = py - cy;
+            let dy = i64::from(py) - i64::from(cy);
             let row = (py - min_y) as usize * bw;
             for px in x0..=x1 {
-                let dx = px - cx;
+                let dx = i64::from(px) - i64::from(cx);
                 if dx * dx + dy * dy <= r2 {
                     mask[row + (px - min_x) as usize] = 1;
                 }
@@ -346,15 +408,16 @@ fn draw_highlight_polyline(img: &mut RgbaImage, points: &[[f64; 2]], color: Rgba
         }
     };
 
+    let max_steps = (w.max(h) as i32).saturating_mul(2).max(1);
     if px_pts.len() == 1 {
         mark_disc(&mut mask, px_pts[0].0, px_pts[0].1);
     } else {
         for pair in px_pts.windows(2) {
             let (x0, y0) = pair[0];
             let (x1, y1) = pair[1];
-            let dx = (x1 - x0) as f64;
-            let dy = (y1 - y0) as f64;
-            let steps = dx.hypot(dy).ceil().max(1.0) as i32;
+            let dx = (i64::from(x1) - i64::from(x0)) as f64;
+            let dy = (i64::from(y1) - i64::from(y0)) as f64;
+            let steps = (dx.hypot(dy).ceil().clamp(1.0, f64::from(max_steps))) as i32;
             for i in 0..=steps {
                 let t = f64::from(i) / f64::from(steps);
                 mark_disc(
@@ -384,22 +447,30 @@ fn draw_polyline(
     radius: i32,
     _flat_alpha: bool,
 ) {
-    if points.is_empty() {
-        return;
-    }
     let (w, h) = img.dimensions();
-    if points.len() == 1 {
-        let px = (points[0][0] * f64::from(w)).round() as i32;
-        let py = (points[0][1] * f64::from(h)).round() as i32;
-        draw_disc(img, px, py, radius, color);
+    let px_pts: Vec<(i32, i32)> = points
+        .iter()
+        .take(MAX_POLYLINE_POINTS)
+        .filter_map(|p| {
+            let cx = clamp_norm(p[0])?;
+            let cy = clamp_norm(p[1])?;
+            Some((
+                (cx * f64::from(w)).round() as i32,
+                (cy * f64::from(h)).round() as i32,
+            ))
+        })
+        .collect();
+    if px_pts.is_empty() {
         return;
     }
-    for pair in points.windows(2) {
-        let x0 = (pair[0][0] * f64::from(w)).round() as i32;
-        let y0 = (pair[0][1] * f64::from(h)).round() as i32;
-        let x1 = (pair[1][0] * f64::from(w)).round() as i32;
-        let y1 = (pair[1][1] * f64::from(h)).round() as i32;
-        draw_segment(img, x0, y0, x1, y1, radius, color);
+    if px_pts.len() == 1 {
+        draw_disc(img, px_pts[0].0, px_pts[0].1, radius, color);
+        return;
+    }
+    for pair in px_pts.windows(2) {
+        draw_segment(
+            img, pair[0].0, pair[0].1, pair[1].0, pair[1].1, radius, color,
+        );
     }
 }
 
@@ -437,8 +508,8 @@ fn draw_arrow(
     let py2 = (y2 * f64::from(h)).round() as i32;
     draw_segment(img, px1, py1, px2, py2, radius, color);
 
-    let dx = f64::from(px2 - px1);
-    let dy = f64::from(py2 - py1);
+    let dx = (i64::from(px2) - i64::from(px1)) as f64;
+    let dy = (i64::from(py2) - i64::from(py1)) as f64;
     let len = dx.hypot(dy);
     if len < 4.0 {
         return;
@@ -709,5 +780,63 @@ mod tests {
             px[0] > 80 && px[0] < 115,
             "expected translucent red, got {px:?}"
         );
+    }
+
+    #[test]
+    fn flatten_survives_adversarial_non_finite_and_extreme_annotations() {
+        let src_rgba = vec![200u8; 120 * 80 * 4];
+        let jpg = encode_rgba_to_jpeg(&src_rgba, 120, 80, 85).unwrap();
+        let annotations = AnnotationsV1 {
+            schema_version: 1,
+            items: vec![
+                AnnotationItem::Highlight {
+                    id: "h_inf".to_owned(),
+                    points: vec![[f64::NAN, 0.5], [1e12, -1e12], [0.2, 0.5]],
+                    color: "#ff6b00".to_owned(),
+                    stroke_width: f64::INFINITY,
+                },
+                AnnotationItem::Highlight {
+                    id: "h_huge".to_owned(),
+                    points: vec![[-1e9, -1e9], [1e9, 1e9]],
+                    color: "#ff6b00".to_owned(),
+                    stroke_width: 1e12,
+                },
+                AnnotationItem::Pen {
+                    id: "p_huge".to_owned(),
+                    points: vec![[-1e10, 0.5], [1e10, 0.5]],
+                    color: "#ffffff".to_owned(),
+                    stroke_width: 1e9,
+                },
+                AnnotationItem::Arrow {
+                    id: "a_huge".to_owned(),
+                    x1: -1e9,
+                    y1: -1e9,
+                    x2: 1e9,
+                    y2: 1e9,
+                    color: "#ff0000".to_owned(),
+                    stroke_width: 1e9,
+                },
+                AnnotationItem::Rect {
+                    id: "r_nan".to_owned(),
+                    x: f64::NAN,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                    color: "#00ff00".to_owned(),
+                    stroke_width: 1e6,
+                },
+                AnnotationItem::Text {
+                    id: "t_huge".to_owned(),
+                    x: 1e8,
+                    y: -1e8,
+                    text: "Extreme".to_owned(),
+                    color: "#ffffff".to_owned(),
+                    font_size: 1e8,
+                },
+            ],
+        };
+        let (w, h, out) = flatten_annotated_image(&jpg, &annotations, None).unwrap();
+        assert_eq!((w, h), (120, 80));
+        assert_eq!(out.len(), 120 * 80 * 4);
     }
 }

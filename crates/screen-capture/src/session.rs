@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{BufWriter, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -92,6 +92,7 @@ pub struct ScreenCaptureSession {
     settings: ScreenCaptureSettings,
     started_at: Instant,
     shared: Arc<Mutex<SharedSessionState>>,
+    event_log_lock: Arc<Mutex<()>>,
     paused_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerCommand>,
@@ -118,6 +119,7 @@ impl ScreenCaptureSession {
             last_error: None,
             next_seq: 1,
         }));
+        let event_log_lock = Arc::new(Mutex::new(()));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
@@ -125,6 +127,7 @@ impl ScreenCaptureSession {
         let started_at = Instant::now();
         let w_settings = settings.clone();
         let w_shared = Arc::clone(&shared);
+        let w_event_lock = Arc::clone(&event_log_lock);
         let w_paused = Arc::clone(&paused_flag);
         let w_stop = Arc::clone(&stop_flag);
         let w_spool = spool_dir.clone();
@@ -139,6 +142,7 @@ impl ScreenCaptureSession {
                     provider,
                     started_at,
                     w_shared,
+                    w_event_lock,
                     w_paused,
                     w_stop,
                     cmd_rx,
@@ -151,6 +155,7 @@ impl ScreenCaptureSession {
             settings,
             started_at,
             shared,
+            event_log_lock,
             paused_flag,
             stop_flag,
             cmd_tx,
@@ -175,13 +180,16 @@ impl ScreenCaptureSession {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused = paused;
         self.paused_flag.store(paused, Ordering::Release);
-        self.shared.lock().unwrap().paused = paused;
     }
 
     pub fn toggle_paused(&self) -> bool {
-        let next = !self.paused_flag.load(Ordering::Acquire);
-        self.set_paused(next);
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let next = !guard.paused;
+        guard.paused = next;
+        self.paused_flag.store(next, Ordering::Release);
         next
     }
 
@@ -191,7 +199,7 @@ impl ScreenCaptureSession {
         annotations: AnnotationsV1,
         caption: Option<String>,
     ) -> Result<SpoolVisualFrame, String> {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Some(frame) = guard.frames.iter_mut().find(|f| f.id == frame_id) else {
             return Err("Screenshot not found in active session".to_owned());
         };
@@ -203,6 +211,7 @@ impl ScreenCaptureSession {
 
         let _ = append_event_line(
             &self.spool_dir.join("events.jsonl"),
+            &self.event_log_lock,
             &SpoolEventLine::Annotate {
                 id: frame_id.to_owned(),
                 caption,
@@ -213,7 +222,7 @@ impl ScreenCaptureSession {
     }
 
     pub fn record_vad_speech(&self, role: TrackRole, elapsed_ms: u64) {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = guard.vad_markers.last() {
             if last.role == role && elapsed_ms.saturating_sub(last.timestamp_ms) < 700 {
                 return;
@@ -226,7 +235,7 @@ impl ScreenCaptureSession {
     }
 
     pub fn status(&self) -> RecordingScreenStatus {
-        let guard = self.shared.lock().unwrap();
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         RecordingScreenStatus {
             mode: self.settings.mode,
             paused: guard.paused,
@@ -238,16 +247,20 @@ impl ScreenCaptureSession {
     }
 
     pub fn frames_snapshot(&self) -> Vec<SpoolVisualFrame> {
-        self.shared.lock().unwrap().frames.clone()
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .clone()
     }
 
     pub fn stop(&self) -> CapturedVisualSession {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Stop);
-        if let Some(handle) = self.worker.lock().unwrap().take() {
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
-        let guard = self.shared.lock().unwrap();
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let mut frames = guard.frames.clone();
         let active_id = guard.active_frame_id.as_deref();
         let total_ms = self.started_at.elapsed().as_millis() as u64;
@@ -264,7 +277,7 @@ impl Drop for ScreenCaptureSession {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Stop);
-        if let Some(handle) = self.worker.lock().unwrap().take() {
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
     }
@@ -278,6 +291,7 @@ fn run_worker(
     mut provider: Box<dyn ScreenFrameProvider>,
     started_at: Instant,
     shared: Arc<Mutex<SharedSessionState>>,
+    event_log_lock: Arc<Mutex<()>>,
     paused_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
@@ -311,6 +325,7 @@ fn run_worker(
                     provider.as_mut(),
                     &mut detector,
                     &shared,
+                    &event_log_lock,
                     elapsed_ms,
                 );
                 let _ = reply.send(res);
@@ -330,16 +345,22 @@ fn run_worker(
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
         if let Some(free) = available_disk_bytes(&spool_dir) {
             if DiskBudget::new(free).state() == DiskBudgetState::Stop {
-                paused_flag.store(true, Ordering::Release);
-                let mut guard = shared.lock().unwrap();
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.paused = true;
+                paused_flag.store(true, Ordering::Release);
                 guard.last_error = Some("Low disk space: screen capture paused".to_owned());
                 continue;
             }
         }
 
         let frame_cap = max_frames_for_elapsed(elapsed_ms);
-        if shared.lock().unwrap().frames.len() >= frame_cap {
+        if shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .len()
+            >= frame_cap
+        {
             continue;
         }
 
@@ -350,7 +371,7 @@ fn run_worker(
         ) {
             Ok(raw) => {
                 {
-                    let mut guard = shared.lock().unwrap();
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     guard.excluded_app_active = false;
                     guard.last_error = None;
                 }
@@ -374,49 +395,57 @@ fn run_worker(
                             ScreenshotTrigger::Auto,
                             false,
                             &shared,
+                            &event_log_lock,
                         ) {
                             detector.register_committed_frame(saved.id, dhash64);
                         }
                     }
                     DiffAction::RevisitExisting { frame_id, .. } => {
-                        let mut guard = shared.lock().unwrap();
-                        if let Some(existing) = guard.frames.iter_mut().find(|f| f.id == frame_id) {
-                            existing.end_timestamp_ms = existing.end_timestamp_ms.max(elapsed_ms);
-                            existing.intervals.push(ScreenshotInterval {
-                                start_ms: elapsed_ms,
-                                end_ms: elapsed_ms,
-                            });
-                            let _ = append_event_line(
-                                &events_path,
-                                &SpoolEventLine::Revisit {
-                                    id: frame_id.clone(),
+                        let revisit_event = {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(existing) =
+                                guard.frames.iter_mut().find(|f| f.id == frame_id)
+                            {
+                                existing.end_timestamp_ms =
+                                    existing.end_timestamp_ms.max(elapsed_ms);
+                                existing.intervals.push(ScreenshotInterval {
                                     start_ms: elapsed_ms,
                                     end_ms: elapsed_ms,
-                                },
-                            );
-                            guard.active_frame_id = Some(frame_id);
+                                });
+                                guard.active_frame_id = Some(frame_id.clone());
+                                Some(SpoolEventLine::Revisit {
+                                    id: frame_id,
+                                    start_ms: elapsed_ms,
+                                    end_ms: elapsed_ms,
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(event) = revisit_event {
+                            let _ = append_event_line(&events_path, &event_log_lock, &event);
                         }
                     }
                     DiffAction::Settling => {}
                     DiffAction::Unchanged => {
-                        let mut guard = shared.lock().unwrap();
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                         let active_id = guard.active_frame_id.clone();
                         extend_active_frame(&mut guard.frames, active_id.as_deref(), elapsed_ms);
                     }
                 }
             }
             Err(CaptureFrameError::ExcludedApp) => {
-                let mut guard = shared.lock().unwrap();
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.excluded_app_active = true;
             }
             Err(CaptureFrameError::PermissionDenied) => {
-                paused_flag.store(true, Ordering::Release);
-                let mut guard = shared.lock().unwrap();
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.paused = true;
+                paused_flag.store(true, Ordering::Release);
                 guard.last_error = Some("Screen Recording permission required".to_owned());
             }
             Err(CaptureFrameError::Unavailable(msg)) => {
-                let mut guard = shared.lock().unwrap();
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.last_error = Some(msg);
             }
         }
@@ -442,6 +471,7 @@ fn extend_active_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_manual_capture(
     frames_dir: &Path,
     events_path: &Path,
@@ -449,6 +479,7 @@ fn handle_manual_capture(
     provider: &mut dyn ScreenFrameProvider,
     detector: &mut ChangeDetector,
     shared: &Arc<Mutex<SharedSessionState>>,
+    event_log_lock: &Arc<Mutex<()>>,
     elapsed_ms: u64,
 ) -> Result<SpoolVisualFrame, String> {
     let raw = match provider.capture(
@@ -478,6 +509,7 @@ fn handle_manual_capture(
         ScreenshotTrigger::Manual,
         true,
         shared,
+        event_log_lock,
     )?;
     detector.register_committed_frame_with_luma(saved.id.clone(), dhash64, luma);
     Ok(saved)
@@ -494,9 +526,10 @@ fn persist_frame(
     trigger: ScreenshotTrigger,
     pinned: bool,
     shared: &Arc<Mutex<SharedSessionState>>,
+    event_log_lock: &Arc<Mutex<()>>,
 ) -> Result<SpoolVisualFrame, String> {
     let seq = {
-        let mut guard = shared.lock().unwrap();
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let s = guard.next_seq;
         guard.next_seq += 1;
         s
@@ -529,9 +562,13 @@ fn persist_frame(
         annotations: AnnotationsV1::default(),
     };
 
-    let _ = append_event_line(events_path, &SpoolEventLine::Frame(frame.clone()));
+    let _ = append_event_line(
+        events_path,
+        event_log_lock,
+        &SpoolEventLine::Frame(frame.clone()),
+    );
     {
-        let mut guard = shared.lock().unwrap();
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.last_capture_ms = Some(elapsed_ms);
         guard.excluded_app_active = false;
         guard.last_error = None;
@@ -550,11 +587,19 @@ pub fn encode_rgba_to_jpeg(
     if width == 0 || height == 0 {
         return Err("Empty frame dimensions".to_owned());
     }
-    let expected = (width as usize) * (height as usize) * 4;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "Frame dimensions overflow".to_owned())?;
+    let expected = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "RGBA buffer size overflow".to_owned())?;
     if rgba.len() < expected {
         return Err("Truncated RGBA buffer".to_owned());
     }
-    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    let rgb_len = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| "RGB buffer size overflow".to_owned())?;
+    let mut rgb = Vec::with_capacity(rgb_len);
     for px in rgba[..expected].chunks_exact(4) {
         rgb.push(px[0]);
         rgb.push(px[1]);
@@ -567,16 +612,23 @@ pub fn encode_rgba_to_jpeg(
     Ok(out)
 }
 
-fn append_event_line(path: &Path, line: &SpoolEventLine) -> Result<(), String> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, line).map_err(|e| e.to_string())?;
-    writer.write_all(b"\n").map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())
+fn append_event_line(
+    path: &Path,
+    event_log_lock: &Mutex<()>,
+    line: &SpoolEventLine,
+) -> Result<(), String> {
+    let mut payload = serde_json::to_vec(line).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    let _guard = event_log_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    file.write_all(&payload).map_err(|e| e.to_string())
 }
 
 fn max_frames_for_elapsed(elapsed_ms: u64) -> usize {
@@ -727,5 +779,45 @@ mod tests {
         assert_eq!(frames[0].intervals.last().unwrap().end_ms, 15_000);
         assert_eq!(frames[1].end_timestamp_ms, 5_000);
         assert_eq!(frames[1].intervals.last().unwrap().end_ms, 5_000);
+    }
+
+    #[test]
+    fn encode_rgba_to_jpeg_rejects_dimension_overflow() {
+        assert!(encode_rgba_to_jpeg(&[], u32::MAX, u32::MAX, 85).is_err());
+    }
+
+    #[test]
+    fn concurrent_event_log_appends_produce_valid_jsonl_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join("events.jsonl"));
+        let lock = Arc::new(Mutex::new(()));
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let p = Arc::clone(&path);
+            let l = Arc::clone(&lock);
+            handles.push(thread::spawn(move || {
+                for i in 0..20 {
+                    append_event_line(
+                        &p,
+                        &l,
+                        &SpoolEventLine::Revisit {
+                            id: format!("f_{tid}_{i}"),
+                            start_ms: i,
+                            end_ms: i,
+                        },
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = fs::read_to_string(path.as_ref()).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 80);
+        for line in lines {
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
     }
 }

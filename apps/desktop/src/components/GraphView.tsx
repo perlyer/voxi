@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import * as api from "../api";
 import { getStrings } from "../i18n";
@@ -312,6 +312,7 @@ export function GraphView({
     Record<string, { x: number; y: number }>
   >({});
 
+  const [hudHeight, setHudHeight] = useState(44);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const hudRef = useRef<HTMLElement>(null);
@@ -789,9 +790,23 @@ export function GraphView({
   // Mount-only ResizeObserver avoids recreating the observer on every pan/zoom frame.
   useEffect(() => {
     const wrap = wrapRef.current;
-    if (!wrap || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => renderCanvasRef.current());
-    observer.observe(wrap);
+    const hud = hudRef.current;
+    const updateHudHeight = () => {
+      if (hudRef.current) {
+        const nextH = Math.ceil(hudRef.current.offsetHeight);
+        if (nextH > 0) {
+          setHudHeight((prev) => (prev === nextH ? prev : nextH));
+        }
+      }
+    };
+    updateHudHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      updateHudHeight();
+      renderCanvasRef.current();
+    });
+    if (wrap) observer.observe(wrap);
+    if (hud) observer.observe(hud);
     return () => observer.disconnect();
   }, []);
 
@@ -1013,7 +1028,11 @@ export function GraphView({
     (quickEntityHits.length > 0 || quickCallHits.length > 0);
 
   return (
-    <section className="screen screen--graph" aria-label={s.screenLabel}>
+    <section
+      className="screen screen--graph"
+      aria-label={s.screenLabel}
+      style={{ "--graph-hud-offset": `${hudHeight}px` } as CSSProperties}
+    >
       <div className="graph-canvas-wrap" ref={wrapRef}>
         {isEmpty && !loading ? (
           <div className="graph-empty">
@@ -1041,6 +1060,7 @@ export function GraphView({
             <input
               type="search"
               className="graph-search__input"
+              aria-label={s.searchPlaceholder}
               placeholder={s.searchPlaceholder}
               value={searchInput}
               onFocus={() => setSearchOpen(true)}
@@ -1180,7 +1200,7 @@ export function GraphView({
             <button
               type="button"
               className="pill-btn pill-btn--sm graph-batch-btn"
-              onClick={aiConfigured ? onBatchAnalyze : onOpenSettings}
+              onClick={() => (aiConfigured ? onBatchAnalyze() : onOpenSettings?.())}
             >
               <IconSparkles />
               <span>{s.batchAnalyzeBtn(unanalyzedCount)}</span>

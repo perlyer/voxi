@@ -84,6 +84,50 @@ private final class CoreAudioPropertyListenerRegistrar: AudioPropertyListenerReg
 
 private enum CaptureStreamFactoryError: Error { case noDisplay }
 
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.withLock { value }
+    }
+
+    func set(_ newValue: Value) {
+        lock.withLock { value = newValue }
+    }
+}
+
+private final class OnceContinuation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    init(_ continuation: CheckedContinuation<Void, Error>?) {
+        self.continuation = continuation
+    }
+
+    func resume() {
+        let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume()
+    }
+
+    func resume(throwing error: any Error) {
+        let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume(throwing: error)
+    }
+}
+
 enum CaptureSessionEvent: Equatable {
     case deviceChanged(role: CaptureOutputType, endpointID: AudioObjectID)
     case gap(role: CaptureOutputType, timestamp: UInt64)
@@ -111,9 +155,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let context: UnsafeMutableRawPointer?
     private let eventCallback: VoxiCaptureEventCallback
     private let pcmCallback: VoxiCapturePcmCallback
-    private var stream: (any CaptureStream)?
     private let streamFactory: CaptureStreamFactory
     private let listenerRegistrar: AudioPropertyListenerRegistrar
+    private let lifecycleTimeout: DispatchTimeInterval
+    private let microphoneAccessCheck: @Sendable () async -> Bool
+    private let resolveMicrophoneID: @Sendable (String?) -> String?
     private var lastTimestamp = [UInt32: UInt64]()
     private var lastFormat = [UInt32: (sampleRate: UInt32, channels: UInt32)]()
     private var _generation: UInt64 = 0
@@ -130,61 +176,100 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             _generation = newValue
         }
     }
-    private var activeMicrophoneID: String?
     private var microphonePcmArmed = false
     private var activeOutputStream: ObjectIdentifier?
-    // One serial queue owns timestamp/format state for both ScreenCaptureKit outputs.
+    private var terminatedOutputStreams = Set<ObjectIdentifier>()
+    // One serial queue owns timestamp/format/output-stream state for both ScreenCaptureKit outputs.
     private let outputStateQueue = DispatchQueue(label: "dev.voxi.capture.output-state")
-    // This queue is the single lifecycle owner: it serializes start, stop, rebind,
-    // and observer transitions while asynchronous ScreenCaptureKit calls complete.
+    // This queue serializes synchronous FFI lifecycle calls and device observer reactions.
     private let lifecycleQueue = DispatchQueue(label: "dev.voxi.capture.lifecycle")
     private let deviceObserverQueue = DispatchQueue(label: "dev.voxi.capture.device-observer")
+    // Protects shared lifecycle state, active stream pointer, and in-flight Tasks across
+    // lifecycleQueue and Swift cooperative pool Tasks. Lock order: lifecycleQueue -> outputStateQueue -> stateLock.
+    private let stateLock = NSLock()
+    private let lifecycleTaskGroup = DispatchGroup()
+    private var _stream: (any CaptureStream)?
+    private var _activeMicrophoneID: String?
+    private var _preferredMicrophoneID: String?
+    private var _lifecycleState: LifecycleState = .stopped
+    private var _lifecycleGeneration: UInt64 = 0
+    private var _inFlightTaskIDs = Set<UUID>()
+    private var _activeTasks = [UUID: Task<Void, Never>]()
+    private var _events = [CaptureSessionEvent]()
     private var inputDeviceObserverInstalled = false
     private var inputDeviceObserver: AudioObjectPropertyListenerBlock?
     private var outputDeviceObserver: AudioObjectPropertyListenerBlock?
     private var deviceChangeState = DeviceChangeState(inputEndpoint: kAudioObjectUnknown, outputEndpoint: kAudioObjectUnknown)
-    private var lifecycleState: LifecycleState = .stopped
-    private var preferredMicrophoneID: String?
-    private(set) var events = [CaptureSessionEvent]()
 
-    init(context: UnsafeMutableRawPointer?, eventCallback: @escaping VoxiCaptureEventCallback, pcmCallback: @escaping VoxiCapturePcmCallback, streamFactory: CaptureStreamFactory = SystemCaptureStreamFactory(), listenerRegistrar: AudioPropertyListenerRegistrar = CoreAudioPropertyListenerRegistrar()) {
+    var events: [CaptureSessionEvent] {
+        stateLock.withLock { _events }
+    }
+
+    init(
+        context: UnsafeMutableRawPointer?,
+        eventCallback: @escaping VoxiCaptureEventCallback,
+        pcmCallback: @escaping VoxiCapturePcmCallback,
+        streamFactory: CaptureStreamFactory = SystemCaptureStreamFactory(),
+        listenerRegistrar: AudioPropertyListenerRegistrar = CoreAudioPropertyListenerRegistrar(),
+        lifecycleTimeout: DispatchTimeInterval = .seconds(8),
+        microphoneAccessCheck: @escaping @Sendable () async -> Bool = { await CaptureSession.defaultMicrophoneAccessIsGranted() },
+        resolveMicrophoneID: @escaping @Sendable (String?) -> String? = { CaptureSession.defaultResolveMicrophoneID($0) }
+    ) {
         self.context = context
         self.eventCallback = eventCallback
         self.pcmCallback = pcmCallback
         self.streamFactory = streamFactory
         self.listenerRegistrar = listenerRegistrar
+        self.lifecycleTimeout = lifecycleTimeout
+        self.microphoneAccessCheck = microphoneAccessCheck
+        self.resolveMicrophoneID = resolveMicrophoneID
     }
 
     static func forTesting(
         factory: CaptureStreamFactory,
         initialInputID: String,
         callbacks: (any CaptureSessionCallbacks)? = nil,
-        listenerRegistrar: AudioPropertyListenerRegistrar = CoreAudioPropertyListenerRegistrar()
+        listenerRegistrar: AudioPropertyListenerRegistrar = CoreAudioPropertyListenerRegistrar(),
+        lifecycleTimeout: DispatchTimeInterval = .seconds(8),
+        microphoneAccessCheck: @escaping @Sendable () async -> Bool = { true },
+        resolveMicrophoneID: @escaping @Sendable (String?) -> String? = { $0 ?? "test-mic" }
     ) async -> CaptureSession {
         let session = CaptureSession(
             context: callbacks?.context,
             eventCallback: callbacks?.eventCallback ?? { _, _, _, _, _, _, _ in },
             pcmCallback: callbacks?.pcmCallback ?? { _, _, _, _, _, _ in },
             streamFactory: factory,
-            listenerRegistrar: listenerRegistrar
+            listenerRegistrar: listenerRegistrar,
+            lifecycleTimeout: lifecycleTimeout,
+            microphoneAccessCheck: microphoneAccessCheck,
+            resolveMicrophoneID: resolveMicrophoneID
         )
         guard let stream = factory.initialStream(microphoneID: initialInputID) else { return session }
-        session.stream = stream
+        session.stateLock.withLock {
+            session._stream = stream
+        }
         session.outputStateQueue.sync {
             session.generation = 1
             session.microphonePcmArmed = true
             session.activeOutputStream = ObjectIdentifier(stream)
+            session.terminatedOutputStreams.removeAll()
         }
         do {
             try await stream.startCapture()
-            session.lifecycleState = .running
+            session.stateLock.withLock {
+                session._lifecycleState = .running
+            }
         } catch {
             do {
                 try await session.stopAndQuiesce(stream)
-                session.stream = nil
-                session.lifecycleState = .stopped
+                session.stateLock.withLock {
+                    session._stream = nil
+                    session._lifecycleState = .stopped
+                }
             } catch {
-                session.lifecycleState = .stopFailed
+                session.stateLock.withLock {
+                    session._lifecycleState = .stopFailed
+                }
             }
         }
         return session
@@ -193,7 +278,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func setPreferredMicrophoneID(_ uid: String?) {
         lifecycleQueue.sync {
             let trimmed = uid?.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.preferredMicrophoneID = (trimmed?.isEmpty == false) ? trimmed : nil
+            stateLock.withLock {
+                _preferredMicrophoneID = (trimmed?.isEmpty == false) ? trimmed : nil
+            }
         }
     }
 
@@ -206,142 +293,281 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     var hasActiveStreamForTesting: Bool {
-        lifecycleQueue.sync { stream != nil }
+        lifecycleQueue.sync { stateLock.withLock { _stream != nil } }
+    }
+
+    var hasInFlightLifecycleTasksForTesting: Bool {
+        stateLock.withLock { !_inFlightTaskIDs.isEmpty }
+    }
+
+    private func invalidateLifecycleTasks() -> UInt64 {
+        let (nextGeneration, tasksToCancel): (UInt64, [Task<Void, Never>]) = stateLock.withLock {
+            _lifecycleGeneration &+= 1
+            return (_lifecycleGeneration, Array(_activeTasks.values))
+        }
+        for task in tasksToCancel {
+            task.cancel()
+        }
+        return nextGeneration
+    }
+
+    private func isOperationCancelled(_ opGeneration: UInt64) -> Bool {
+        Task.isCancelled || stateLock.withLock { _lifecycleGeneration != opGeneration }
+    }
+
+    private func spawnLifecycleTask(
+        opGeneration: UInt64,
+        onFinished: (@Sendable () -> Void)? = nil,
+        operation: @escaping @Sendable () async -> Void
+    ) {
+        let taskID = UUID()
+        lifecycleTaskGroup.enter()
+        stateLock.withLock {
+            _ = _inFlightTaskIDs.insert(taskID)
+        }
+        let task = Task.detached(priority: .userInitiated) { [self] in
+            defer {
+                stateLock.withLock {
+                    _inFlightTaskIDs.remove(taskID)
+                    _activeTasks.removeValue(forKey: taskID)
+                }
+                lifecycleTaskGroup.leave()
+                onFinished?()
+            }
+            await operation()
+        }
+        let shouldCancelImmediately: Bool = stateLock.withLock {
+            if _inFlightTaskIDs.contains(taskID) {
+                _activeTasks[taskID] = task
+                return _lifecycleGeneration != opGeneration
+            }
+            return false
+        }
+        if shouldCancelImmediately {
+            task.cancel()
+        }
+    }
+
+    private func waitForInFlightLifecycleTasks(timeout: DispatchTimeInterval) -> Bool {
+        if stateLock.withLock({ _inFlightTaskIDs.isEmpty }) {
+            return true
+        }
+        _ = lifecycleTaskGroup.wait(timeout: .now() + timeout)
+        return stateLock.withLock { _inFlightTaskIDs.isEmpty }
     }
 
     private func startCaptureSynchronously() -> Int32 {
-        guard stream == nil, lifecycleState == .stopped else { return -3 }
-        lifecycleState = .starting
-        let finished = DispatchSemaphore(value: 0)
-        var result: Int32 = -2
-        Task { [self] in
-            result = await startCapture()
-            finished.signal()
+        let canStart = stateLock.withLock {
+            _stream == nil && _lifecycleState == .stopped && _inFlightTaskIDs.isEmpty
         }
-        if finished.wait(timeout: .now() + .seconds(8)) == .timedOut {
-            lifecycleState = .stopped
+        guard canStart else { return -3 }
+        let (opGeneration, preferredMic): (UInt64, String?) = stateLock.withLock {
+            _lifecycleState = .starting
+            _lifecycleGeneration &+= 1
+            return (_lifecycleGeneration, _preferredMicrophoneID)
+        }
+        let finished = DispatchSemaphore(value: 0)
+        let resultBox = LockedBox<Int32>(-2)
+        spawnLifecycleTask(opGeneration: opGeneration, onFinished: {
+            finished.signal()
+        }) { [self] in
+            let status = await startCapture(opGeneration: opGeneration, preferredMicrophoneID: preferredMic)
+            resultBox.set(status)
+        }
+        if finished.wait(timeout: .now() + lifecycleTimeout) == .timedOut {
+            _ = invalidateLifecycleTasks()
+            stateLock.withLock {
+                _lifecycleState = .stopFailed
+            }
             return -2
         }
-        return result
-    }
-
-    private func stopCaptureSynchronously() -> Int32 {
-        guard let stream else {
-            removeDeviceObserver()
-            lifecycleState = .stopped
-            return 0
-        }
-        lifecycleState = .stopping
-        let stopped = DispatchSemaphore(value: 0)
-        var result: Int32 = -20
-        Task { [self] in
-            do {
-                try await stopAndQuiesce(stream)
-                result = 0
-            } catch {
-                result = -20
-            }
-            stopped.signal()
-        }
-        if stopped.wait(timeout: .now() + .seconds(8)) == .timedOut {
-            result = -20
-        }
+        let result = resultBox.get()
         guard result == 0 else {
-            lifecycleState = .stopFailed
             return result
         }
-        self.stream = nil
-        self.activeMicrophoneID = nil
-        removeDeviceObserver()
-        lifecycleState = .stopped
-        return 0
-    }
-
-    private func startCapture() async -> Int32 {
-        guard await microphoneAccessIsGranted() else {
-            emit(.permissionDenied, role: 0, timestamp: 0)
-            lifecycleState = .stopped
-            return -10
-        }
-        let resolvedMicID: String? = {
-            if let preferred = self.preferredMicrophoneID {
-                let discovery = AVCaptureDevice.DiscoverySession(
-                    deviceTypes: [.microphone, .external],
-                    mediaType: .audio,
-                    position: .unspecified
-                )
-                if let matched = discovery.devices.first(where: {
-                    $0.uniqueID == preferred || $0.localizedName == preferred
-                }) {
-                    return matched.uniqueID
-                }
-            }
-            return AVCaptureDevice.default(for: .audio)?.uniqueID
-        }()
-        guard let microphoneID = resolvedMicID else {
-            emit(.fatal, role: 0, timestamp: 0, detail: 1)
-            lifecycleState = .stopped
-            return -11
-        }
-        let stream: any CaptureStream
-        do {
-            stream = try await streamFactory.make(microphoneID: microphoneID, output: self, queue: outputStateQueue)
-        } catch {
-            let nsErr = error as NSError
-            if nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue {
-                emit(.permissionDenied, role: 0, timestamp: 0)
-                lifecycleState = .stopped
-                return -10
-            }
-            emit(.fatal, role: 0, timestamp: 0, detail: 2)
-            lifecycleState = .stopped
-            return -12
-        }
-        self.stream = stream
-        self.activeMicrophoneID = microphoneID
-        outputStateQueue.sync {
-            self.lastTimestamp.removeAll()
-            self.lastFormat.removeAll()
-            self.generation = 1
-            self.microphonePcmArmed = true
-            self.activeOutputStream = ObjectIdentifier(stream)
-        }
-        do {
-            try await stream.startCapture()
-        } catch {
-            let nsErr = error as NSError
-            if nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue {
-                emit(.permissionDenied, role: 0, timestamp: 0)
-            } else {
-                emit(.fatal, role: 0, timestamp: 0, detail: 2)
-            }
-            do {
-                try await stopAndQuiesce(stream)
-                self.stream = nil
-                self.activeMicrophoneID = nil
-                lifecycleState = .stopped
-            } catch {
-                lifecycleState = .stopFailed
-            }
-            return nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue ? -10 : -12
-        }
         guard installDeviceObserver() else {
-            do {
-                try await stopAndQuiesce(stream)
-                self.stream = nil
-                lifecycleState = .stopped
-            } catch {
-                lifecycleState = .stopFailed
+            let stopResult = stopCaptureSynchronously()
+            if stopResult != 0 {
+                stateLock.withLock { _lifecycleState = .stopFailed }
             }
             return -13
         }
-        lifecycleState = .running
+        stateLock.withLock {
+            _lifecycleState = .running
+        }
         return 0
     }
 
-    private func microphoneAccessIsGranted() async -> Bool {
+    private func stopCaptureSynchronously() -> Int32 {
+        let stopGeneration = invalidateLifecycleTasks()
+        guard waitForInFlightLifecycleTasks(timeout: lifecycleTimeout) else {
+            stateLock.withLock { _lifecycleState = .stopFailed }
+            return -20
+        }
+        let activeStream = stateLock.withLock { _stream }
+        guard let stream = activeStream else {
+            outputStateQueue.sync {
+                microphonePcmArmed = false
+                activeOutputStream = nil
+            }
+            removeDeviceObserver()
+            stateLock.withLock { _lifecycleState = .stopped }
+            return 0
+        }
+        stateLock.withLock { _lifecycleState = .stopping }
+        let stopped = DispatchSemaphore(value: 0)
+        let resultBox = LockedBox<Int32>(-20)
+        spawnLifecycleTask(opGeneration: stopGeneration, onFinished: {
+            stopped.signal()
+        }) { [self] in
+            do {
+                try await stopAndQuiesce(stream)
+                stateLock.withLock {
+                    if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(stream) {
+                        _stream = nil
+                        _activeMicrophoneID = nil
+                    }
+                }
+                resultBox.set(0)
+            } catch {
+                resultBox.set(-20)
+            }
+        }
+        if stopped.wait(timeout: .now() + lifecycleTimeout) == .timedOut {
+            _ = invalidateLifecycleTasks()
+            resultBox.set(-20)
+        }
+        let result = resultBox.get()
+        guard result == 0, stateLock.withLock({ _inFlightTaskIDs.isEmpty }) else {
+            stateLock.withLock { _lifecycleState = .stopFailed }
+            return -20
+        }
+        stateLock.withLock {
+            _stream = nil
+            _activeMicrophoneID = nil
+            _lifecycleState = .stopped
+        }
+        removeDeviceObserver()
+        return 0
+    }
+
+    private func startCapture(opGeneration: UInt64, preferredMicrophoneID: String?) async -> Int32 {
+        let micGranted = await microphoneAccessCheck()
+        guard !isOperationCancelled(opGeneration) else { return -2 }
+        guard micGranted else {
+            emitIfActive(.permissionDenied, opGeneration: opGeneration, role: 0, timestamp: 0)
+            stateLock.withLock { _lifecycleState = .stopped }
+            return -10
+        }
+        guard let microphoneID = resolveMicrophoneID(preferredMicrophoneID) else {
+            guard !isOperationCancelled(opGeneration) else { return -2 }
+            emitIfActive(.fatal, opGeneration: opGeneration, role: 0, timestamp: 0, detail: 1)
+            stateLock.withLock { _lifecycleState = .stopped }
+            return -11
+        }
+        let createdStream: any CaptureStream
+        do {
+            createdStream = try await streamFactory.make(microphoneID: microphoneID, output: self, queue: outputStateQueue)
+        } catch {
+            guard !isOperationCancelled(opGeneration) else { return -2 }
+            let nsErr = error as NSError
+            if nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue {
+                emitIfActive(.permissionDenied, opGeneration: opGeneration, role: 0, timestamp: 0)
+                stateLock.withLock { _lifecycleState = .stopped }
+                return -10
+            }
+            emitIfActive(.fatal, opGeneration: opGeneration, role: 0, timestamp: 0, detail: 2)
+            stateLock.withLock { _lifecycleState = .stopped }
+            return -12
+        }
+        guard !isOperationCancelled(opGeneration) else {
+            if let scStream = createdStream as? SCStream {
+                try? scStream.removeStreamOutput(self, type: .audio)
+                try? scStream.removeStreamOutput(self, type: .microphone)
+            }
+            return -2
+        }
+        stateLock.withLock {
+            _stream = createdStream
+            _activeMicrophoneID = microphoneID
+        }
+        outputStateQueue.sync {
+            self.lastTimestamp.removeAll()
+            self.lastFormat.removeAll()
+            self.terminatedOutputStreams.removeAll()
+            self.generation = 1
+            self.microphonePcmArmed = true
+            self.activeOutputStream = ObjectIdentifier(createdStream)
+        }
+        do {
+            try await createdStream.startCapture()
+        } catch {
+            let cancelled = isOperationCancelled(opGeneration)
+            if cancelled {
+                disarmOutputStream(createdStream)
+            } else {
+                let nsErr = error as NSError
+                if nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue {
+                    emitIfActive(.permissionDenied, opGeneration: opGeneration, role: 0, timestamp: 0)
+                } else {
+                    emitIfActive(.fatal, opGeneration: opGeneration, role: 0, timestamp: 0, detail: 2)
+                }
+            }
+            do {
+                try await stopAndQuiesce(createdStream)
+                stateLock.withLock {
+                    if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(createdStream) {
+                        _stream = nil
+                        _activeMicrophoneID = nil
+                    }
+                    if !cancelled {
+                        _lifecycleState = .stopped
+                    }
+                }
+            } catch {
+                stateLock.withLock { _lifecycleState = .stopFailed }
+            }
+            if cancelled { return -2 }
+            let nsErr = error as NSError
+            return nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue ? -10 : -12
+        }
+        if isOperationCancelled(opGeneration) {
+            disarmOutputStream(createdStream)
+            do {
+                try await stopAndQuiesce(createdStream)
+                stateLock.withLock {
+                    if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(createdStream) {
+                        _stream = nil
+                        _activeMicrophoneID = nil
+                    }
+                }
+            } catch {
+                stateLock.withLock { _lifecycleState = .stopFailed }
+            }
+            return -2
+        }
+        return 0
+    }
+
+    private static func defaultMicrophoneAccessIsGranted() async -> Bool {
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { return true }
         return await AVCaptureDevice.requestAccess(for: .audio)
+    }
+
+    private static func defaultResolveMicrophoneID(_ preferred: String?) -> String? {
+        if let preferred {
+            let discovery = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.microphone, .external],
+                mediaType: .audio,
+                position: .unspecified
+            )
+            if let matched = discovery.devices.first(where: {
+                $0.uniqueID == preferred || $0.localizedName == preferred
+            }) {
+                return matched.uniqueID
+            }
+        }
+        return AVCaptureDevice.default(for: .audio)?.uniqueID
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
@@ -364,15 +590,25 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         } else {
             timestamp = lastTimestamp[outputRole] ?? 0
         }
-        if let previous = lastTimestamp[outputRole], timestamp > previous + 1_000_000_000 { emit(.gap, role: outputRole, timestamp: timestamp) }
+        if let previous = lastTimestamp[outputRole], timestamp > previous && (timestamp - previous) > 1_000_000_000 {
+            emit(.gap, role: outputRole, timestamp: timestamp)
+        }
         lastTimestamp[outputRole] = timestamp
         emitFormatIfChanged(sampleBuffer, role: outputRole, timestamp: timestamp)
         copyPcm(sampleBuffer, role: outputRole, timestamp: timestamp)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        let source = ObjectIdentifier(stream)
+        handleStreamDidStopWithError(source: ObjectIdentifier(stream))
+    }
+
+    func simulateStreamDidStopWithErrorForTesting(_ stream: any CaptureStream) {
+        handleStreamDidStopWithError(source: ObjectIdentifier(stream))
+    }
+
+    private func handleStreamDidStopWithError(source: ObjectIdentifier) {
         outputStateQueue.sync {
+            terminatedOutputStreams.insert(source)
             guard activeOutputStream == source else { return }
             microphonePcmArmed = false
             activeOutputStream = nil
@@ -391,12 +627,17 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let canonicalChannels = role == CaptureOutputType.audio.rawValue ? 2 : 1
         let converted = PcmConverter.convertInterleaved(native, inputChannels: channels, outputChannels: canonicalChannels)
         let resampled = PcmConverter.resample(converted, channels: canonicalChannels, inputRate: format.pointee.mSampleRate, outputRate: 48_000)
-        resampled.withUnsafeBufferPointer { pcmCallback(context, role, $0.baseAddress, UInt32($0.count), timestamp, generation) }
+        guard !resampled.isEmpty, let sampleCount = UInt32(exactly: resampled.count) else { return }
+        resampled.withUnsafeBufferPointer { pcmCallback(context, role, $0.baseAddress, sampleCount, timestamp, generation) }
     }
 
     private func emitFormatIfChanged(_ sampleBuffer: CMSampleBuffer, role: UInt32, timestamp: UInt64) {
-        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer), let format = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { return }
-        let value = (UInt32(format.pointee.mSampleRate), format.pointee.mChannelsPerFrame)
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let format = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { return }
+        let sampleRate = format.pointee.mSampleRate
+        guard sampleRate.isFinite, sampleRate >= 1_000, sampleRate <= 768_000,
+              let roundedRate = UInt32(exactly: sampleRate.rounded()) else { return }
+        let value = (roundedRate, format.pointee.mChannelsPerFrame)
         guard lastFormat[role]?.sampleRate != value.0 || lastFormat[role]?.channels != value.1 else { return }
         lastFormat[role] = value
         emit(.formatChanged, role: role, timestamp: timestamp, detail: value.0, channels: value.1)
@@ -409,7 +650,19 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard activeOutputStream == source else { return false }
         return role != CaptureOutputType.microphone.rawValue || microphonePcmArmed
     }
+    private func disarmOutputStream(_ stream: any CaptureStream) {
+        let source = ObjectIdentifier(stream)
+        outputStateQueue.sync {
+            guard activeOutputStream == source else { return }
+            microphonePcmArmed = false
+            activeOutputStream = nil
+        }
+    }
     private func emit(_ kind: CaptureEventKind, role: UInt32, timestamp: UInt64, detail: UInt32 = 0, channels: UInt32 = 0) { eventCallback(context, kind.rawValue, role, timestamp, detail, channels, generation) }
+    private func emitIfActive(_ kind: CaptureEventKind, opGeneration: UInt64, role: UInt32, timestamp: UInt64, detail: UInt32 = 0, channels: UInt32 = 0) {
+        guard !isOperationCancelled(opGeneration) else { return }
+        emit(kind, role: role, timestamp: timestamp, detail: detail, channels: channels)
+    }
 
     private func installDeviceObserver() -> Bool {
         guard !inputDeviceObserverInstalled else { return true }
@@ -464,37 +717,25 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func observeInputDeviceChange() {
-        guard lifecycleState == .running else { return }
+        let (isRunning, preferredMic, activeMic): (Bool, String?, String?) = stateLock.withLock {
+            (_lifecycleState == .running && _inFlightTaskIDs.isEmpty, _preferredMicrophoneID, _activeMicrophoneID)
+        }
+        guard isRunning else { return }
         let endpointID = Self.defaultInputDeviceID()
         emit(.deviceObserved, role: CaptureOutputType.microphone.rawValue, timestamp: 0, detail: endpointID)
         guard deviceChangeState.observe(role: .microphone, endpointID: endpointID) == .rebindMicrophone else { return }
-        let resolvedMicID: String? = {
-            if let preferred = self.preferredMicrophoneID {
-                let discovery = AVCaptureDevice.DiscoverySession(
-                    deviceTypes: [.microphone, .external],
-                    mediaType: .audio,
-                    position: .unspecified
-                )
-                if let matched = discovery.devices.first(where: {
-                    $0.uniqueID == preferred || $0.localizedName == preferred
-                }) {
-                    return matched.uniqueID
-                }
-            }
-            return AVCaptureDevice.default(for: .audio)?.uniqueID
-        }()
-        guard let microphoneID = resolvedMicID else {
+        guard let microphoneID = resolveMicrophoneID(preferredMic) else {
             microphoneUnavailable()
             return
         }
-        if self.preferredMicrophoneID != nil, self.activeMicrophoneID == microphoneID {
+        if preferredMic != nil, activeMic == microphoneID {
             return
         }
         rebindMicrophone(microphoneID: microphoneID, endpointID: endpointID)
     }
 
     private func observeOutputDeviceChange() {
-        guard lifecycleState == .running else { return }
+        guard stateLock.withLock({ _lifecycleState == .running && _inFlightTaskIDs.isEmpty }) else { return }
         let endpointID = Self.defaultOutputDeviceID()
         emit(.deviceObserved, role: CaptureOutputType.audio.rawValue, timestamp: 0, detail: endpointID)
         guard deviceChangeState.observe(role: .audio, endpointID: endpointID) == .boundaryOnly else { return }
@@ -503,10 +744,12 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func recordEvent(_ event: CaptureSessionEvent) {
-        if events.count >= 256 {
-            events.removeFirst(events.count - 255)
+        stateLock.withLock {
+            if _events.count >= 256 {
+                _events.removeFirst(_events.count - 255)
+            }
+            _events.append(event)
         }
-        events.append(event)
     }
 
     func rebindMicrophoneForTesting(to microphoneID: String, endpointID: AudioObjectID) async throws {
@@ -532,58 +775,133 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func rebindMicrophone(microphoneID: String, endpointID: AudioObjectID, completion: CheckedContinuation<Void, Error>?) {
-        guard lifecycleState == .running else { completion?.resume(); return }
-        guard let oldStream = stream else { completion?.resume(); return }
+        let onceCompletion = OnceContinuation(completion)
+        let setup: (oldStream: any CaptureStream, opGeneration: UInt64)? = stateLock.withLock {
+            guard _lifecycleState == .running, _inFlightTaskIDs.isEmpty, let oldStream = _stream else {
+                return nil
+            }
+            _lifecycleGeneration &+= 1
+            return (oldStream, _lifecycleGeneration)
+        }
+        guard let setup else {
+            onceCompletion.resume()
+            return
+        }
+        let oldStream = setup.oldStream
+        let opGeneration = setup.opGeneration
         let finished = DispatchSemaphore(value: 0)
-        Task { [self] in
-            defer { finished.signal() }
+        spawnLifecycleTask(opGeneration: opGeneration, onFinished: {
+            finished.signal()
+        }) { [self] in
             var replacement: (any CaptureStream)?
             do {
                 try await stopAndQuiesce(oldStream)
             } catch {
-                lifecycleState = .stopFailed
-                emit(.fatal, role: 0, timestamp: 0, detail: 9)
-                completion?.resume(throwing: error)
+                stateLock.withLock { _lifecycleState = .stopFailed }
+                emitIfActive(.fatal, opGeneration: opGeneration, role: 0, timestamp: 0, detail: 9)
+                onceCompletion.resume(throwing: error)
                 return
             }
-            self.stream = nil
+            stateLock.withLock {
+                if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(oldStream) {
+                    _stream = nil
+                }
+            }
+            guard !isOperationCancelled(opGeneration) else {
+                onceCompletion.resume(throwing: CancellationError())
+                return
+            }
             do {
                 let newStream = try await streamFactory.make(microphoneID: microphoneID, output: self, queue: outputStateQueue)
+                guard !isOperationCancelled(opGeneration) else {
+                    if let scStream = newStream as? SCStream {
+                        try? scStream.removeStreamOutput(self, type: .audio)
+                        try? scStream.removeStreamOutput(self, type: .microphone)
+                    }
+                    onceCompletion.resume(throwing: CancellationError())
+                    return
+                }
                 replacement = newStream
-                self.stream = newStream
+                stateLock.withLock { _stream = newStream }
                 outputStateQueue.sync {
                     self.microphonePcmArmed = false
                     self.activeOutputStream = ObjectIdentifier(newStream)
                 }
                 try await newStream.startCapture()
+                if isOperationCancelled(opGeneration) {
+                    disarmOutputStream(newStream)
+                    do {
+                        try await stopAndQuiesce(newStream)
+                        stateLock.withLock {
+                            if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(newStream) {
+                                _stream = nil
+                            }
+                        }
+                    } catch {
+                        stateLock.withLock { _lifecycleState = .stopFailed }
+                    }
+                    onceCompletion.resume(throwing: CancellationError())
+                    return
+                }
                 let timestamp = DispatchTime.now().uptimeNanoseconds
-                outputStateQueue.sync {
+                let committed: Bool = outputStateQueue.sync {
+                    guard !isOperationCancelled(opGeneration) else { return false }
                     self.generation += 1
                     emit(.deviceChanged, role: CaptureOutputType.microphone.rawValue, timestamp: 0, detail: endpointID)
                     emit(.gap, role: CaptureOutputType.microphone.rawValue, timestamp: timestamp, detail: endpointID)
                     self.microphonePcmArmed = true
+                    return true
                 }
-                self.activeMicrophoneID = microphoneID
+                guard committed else {
+                    disarmOutputStream(newStream)
+                    do {
+                        try await stopAndQuiesce(newStream)
+                        stateLock.withLock {
+                            if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(newStream) {
+                                _stream = nil
+                            }
+                        }
+                    } catch {
+                        stateLock.withLock { _lifecycleState = .stopFailed }
+                    }
+                    onceCompletion.resume(throwing: CancellationError())
+                    return
+                }
+                stateLock.withLock { _activeMicrophoneID = microphoneID }
                 recordEvent(.deviceChanged(role: .microphone, endpointID: endpointID))
                 recordEvent(.gap(role: .microphone, timestamp: timestamp))
-                completion?.resume()
+                onceCompletion.resume()
             } catch {
+                let cancelled = isOperationCancelled(opGeneration)
                 if let replacement {
+                    if cancelled {
+                        disarmOutputStream(replacement)
+                    }
                     do {
                         try await stopAndQuiesce(replacement)
-                        self.stream = nil
-                        lifecycleState = .stopped
+                        stateLock.withLock {
+                            if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(replacement) {
+                                _stream = nil
+                            }
+                            if !cancelled {
+                                _lifecycleState = .stopped
+                            }
+                        }
                     } catch {
-                        lifecycleState = .stopFailed
+                        stateLock.withLock { _lifecycleState = .stopFailed }
                     }
-                } else {
-                    lifecycleState = .stopped
+                } else if !cancelled {
+                    stateLock.withLock { _lifecycleState = .stopped }
                 }
-                emit(.fatal, role: 0, timestamp: 0, detail: 9)
-                completion?.resume(throwing: error)
+                emitIfActive(.fatal, opGeneration: opGeneration, role: 0, timestamp: 0, detail: 9)
+                onceCompletion.resume(throwing: cancelled ? CancellationError() : error)
             }
         }
-        _ = finished.wait(timeout: .now() + .seconds(8))
+        if finished.wait(timeout: .now() + lifecycleTimeout) == .timedOut {
+            _ = invalidateLifecycleTasks()
+            stateLock.withLock { _lifecycleState = .stopFailed }
+            onceCompletion.resume(throwing: CancellationError())
+        }
     }
 
     // The test stream fixture reaches the same ownership and arming decision as the native
@@ -597,32 +915,48 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func microphoneUnavailable() {
-        guard let oldStream = stream else {
-            lifecycleState = .stopped
+        let setup: (oldStream: any CaptureStream, opGeneration: UInt64)? = stateLock.withLock {
+            guard let oldStream = _stream else {
+                _lifecycleState = .stopped
+                return nil
+            }
+            _lifecycleGeneration &+= 1
+            return (oldStream, _lifecycleGeneration)
+        }
+        guard let setup else {
             emit(.fatal, role: 0, timestamp: 0, detail: 8)
             return
         }
+        let oldStream = setup.oldStream
+        let opGeneration = setup.opGeneration
         let finished = DispatchSemaphore(value: 0)
-        var stopped = false
-        Task { [self] in
+        let stoppedBox = LockedBox<Bool>(false)
+        spawnLifecycleTask(opGeneration: opGeneration, onFinished: {
+            finished.signal()
+        }) { [self] in
             do {
                 try await stopAndQuiesce(oldStream)
-                stopped = true
+                stateLock.withLock {
+                    if let current = _stream, ObjectIdentifier(current) == ObjectIdentifier(oldStream) {
+                        _stream = nil
+                        _activeMicrophoneID = nil
+                    }
+                }
+                stoppedBox.set(true)
             } catch {
-                stopped = false
+                stoppedBox.set(false)
             }
-            finished.signal()
         }
-        if finished.wait(timeout: .now() + .seconds(8)) == .timedOut {
-            stopped = false
+        if finished.wait(timeout: .now() + lifecycleTimeout) == .timedOut {
+            _ = invalidateLifecycleTasks()
+            stoppedBox.set(false)
         }
-        guard stopped else {
-            lifecycleState = .stopFailed
+        guard stoppedBox.get(), stateLock.withLock({ _inFlightTaskIDs.isEmpty }) else {
+            stateLock.withLock { _lifecycleState = .stopFailed }
             emit(.fatal, role: 0, timestamp: 0, detail: 8)
             return
         }
-        stream = nil
-        lifecycleState = .stopped
+        stateLock.withLock { _lifecycleState = .stopped }
         emit(.fatal, role: 0, timestamp: 0, detail: 8)
     }
 
@@ -634,9 +968,27 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             try? scStream.removeStreamOutput(self, type: .audio)
             try? scStream.removeStreamOutput(self, type: .microphone)
         }
-        try await stream.stopCapture()
         let source = ObjectIdentifier(stream)
+        let alreadyTerminatedBeforeStop = outputStateQueue.sync {
+            terminatedOutputStreams.contains(source)
+        }
+        if !alreadyTerminatedBeforeStop {
+            do {
+                try await stream.stopCapture()
+            } catch {
+                let terminatedByDelegate = outputStateQueue.sync {
+                    terminatedOutputStreams.contains(source)
+                }
+                let nsErr = error as NSError
+                let isAlreadyStoppedError = nsErr.domain == SCStreamErrorDomain
+                    && nsErr.code == SCStreamError.attemptToStopStreamState.rawValue
+                if !(terminatedByDelegate || isAlreadyStoppedError) {
+                    throw error
+                }
+            }
+        }
         outputStateQueue.sync {
+            terminatedOutputStreams.remove(source)
             guard activeOutputStream == source else { return }
             microphonePcmArmed = false
             activeOutputStream = nil
@@ -673,7 +1025,8 @@ enum AudioBufferListPcmExtractor {
 
         return format.mFormatID == kAudioFormatLinearPCM
             && format.mSampleRate.isFinite
-            && format.mSampleRate > 0
+            && format.mSampleRate >= 1_000
+            && format.mSampleRate <= 768_000
             && format.mBitsPerChannel == 32
             && isFloat
             && isPacked

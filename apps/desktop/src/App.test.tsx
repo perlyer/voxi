@@ -3447,4 +3447,404 @@ describe("App", () => {
     expect(updatedAi.api_key).toBe("sk-gemini");
     expect(updatedAi.profiles["cloud:deepseek"].api_key).toBe("sk-deepseek");
   });
+
+  it("invokes copyTranscript and openResultFolder without forwarding MouseEvent (BUG-003)", async () => {
+    const view = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c1",
+      recording_title: "Design Review",
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Design Review",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 60_000,
+          status: "ready",
+          storage_bytes: 120_000,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      turns: [
+        {
+          start_ms: 0,
+          end_ms: 3_000,
+          speaker: "You",
+          track: "microphone",
+          text: "Checking transcript actions.",
+        },
+      ],
+    });
+    mocks.getState.mockResolvedValue(view);
+    mocks.copyTranscript.mockResolvedValue(undefined);
+    mocks.openResultFolder.mockResolvedValue(undefined);
+
+    render(<App />);
+    const copyBtn = await screen.findByRole("button", { name: "Скопировать диалог" });
+    const folderBtn = screen.getByRole("button", { name: "Открыть папку записи" });
+
+    fireEvent.click(copyBtn);
+    fireEvent.click(folderBtn);
+
+    await waitFor(() => {
+      expect(mocks.copyTranscript).toHaveBeenCalledTimes(1);
+      expect(mocks.openResultFolder).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.copyTranscript).toHaveBeenCalledWith(undefined);
+    expect(mocks.openResultFolder).toHaveBeenCalledWith(undefined);
+  });
+
+  it("invokes batchAnalyzeUnanalyzed from GraphView without forwarding MouseEvent (BUG-004)", async () => {
+    const view = makeView({
+      stage: "ready",
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Unanalyzed Call",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 90_000,
+          status: "ready",
+          storage_bytes: 200_000,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+    });
+    view.settings.ai = {
+      ...view.settings.ai,
+      provider: "cloud",
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      api_key: "sk-test",
+    };
+    mocks.getState.mockResolvedValue(view);
+    mocks.getKnowledgeGraph.mockResolvedValue({
+      entities: [],
+      conversations: [
+        {
+          conversation_id: "c1",
+          title: "Unanalyzed Call",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 90_000,
+          summary: null,
+          has_analysis: false,
+          entity_ids: [],
+        },
+      ],
+      links: [],
+    });
+    mocks.batchAnalyzeUnanalyzed.mockResolvedValue(view);
+
+    render(<App />);
+    const graphBtn = await screen.findByRole("tab", { name: /Граф/ });
+    fireEvent.click(graphBtn);
+
+    const batchBtn = await screen.findByRole("button", { name: /Разобрать все \(1\)/ });
+    fireEvent.click(batchBtn);
+
+    await waitFor(() => {
+      expect(mocks.batchAnalyzeUnanalyzed).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.batchAnalyzeUnanalyzed).toHaveBeenCalledWith(undefined);
+  });
+
+  it("opens SettingsModal on a valid speech tab when triggered from FailureView (BUG-005)", async () => {
+    const failedView = makeView({
+      stage: "error",
+      error_message: "Audio device disconnected",
+    });
+    mocks.getState.mockResolvedValue(failedView);
+
+    render(<App />);
+    const openSettingsBtn = await screen.findByRole("button", {
+      name: "Настройки",
+    });
+    // FailureView renders its own Settings CTA inside .screen--center
+    const failureSettingsBtns = screen.getAllByRole("button", {
+      name: "Настройки",
+    });
+    const failureCta =
+      failureSettingsBtns.find((el) => el.closest(".screen--center")) ??
+      openSettingsBtn;
+    fireEvent.click(failureCta);
+
+    const speechTab = await screen.findByRole("tab", { name: "Распознавание" });
+    expect(speechTab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  it("keeps ScreenshotAnnotator open and displays an error banner if saving annotations fails (BUG-047)", async () => {
+    const viewWithShot = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "c1",
+      recording_title: "Architecture Demo",
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Architecture Demo",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 60_000,
+          status: "ready",
+          storage_bytes: 120_000,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+      turns: [
+        {
+          start_ms: 0,
+          end_ms: 4_000,
+          speaker: "You",
+          track: "microphone",
+          text: "Here is the architecture diagram.",
+        },
+      ],
+      screenshots: [
+        {
+          id: "shot-1",
+          timestamp_ms: 1_500,
+          end_timestamp_ms: 3_000,
+          intervals: [{ start_ms: 1_500, end_ms: 3_000 }],
+          relative_path: "screenshots/shot-1.jpg",
+          width: 1280,
+          height: 720,
+          trigger: "manual",
+          status: "promoted",
+          score_bps: 1000,
+          pinned: false,
+          caption: "Initial caption",
+          ocr_text: null,
+          annotations: { schema_version: 1, items: [] },
+        },
+      ],
+    });
+    mocks.getState.mockResolvedValue(viewWithShot);
+    mocks.updateScreenshotAnnotations.mockRejectedValue(
+      new Error("Disk full"),
+    );
+
+    render(<App />);
+    const shotsTab = await screen.findByRole("tab", { name: /Экран/ });
+    fireEvent.click(shotsTab);
+
+    const openShotBtn = await screen.findByRole("button", {
+      name: /Initial caption/i,
+    });
+    fireEvent.click(openShotBtn);
+
+    const captionInput = await screen.findByDisplayValue("Initial caption");
+    fireEvent.change(captionInput, { target: { value: "Updated caption" } });
+
+    const saveBtn = screen.getByRole("button", { name: "Сохранить" });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(mocks.updateScreenshotAnnotations).toHaveBeenCalledTimes(1);
+    });
+    expect(document.querySelector(".annotator-error-bar")).toBeTruthy();
+    expect(document.querySelector(".annotator-overlay")).toBeTruthy();
+  });
+
+  it("queues concurrent updateSettings calls and does not resurrect dismissed backend errors (BUG-053)", async () => {
+    const listenerRef: { current: ((state: DesktopViewState) => void) | null } = {
+      current: null,
+    };
+    mocks.subscribeState.mockImplementation(async (cb) => {
+      listenerRef.current = cb;
+      return () => {
+        listenerRef.current = null;
+      };
+    });
+
+    const initial = makeView({
+      revision: 1,
+      stage: "ready",
+      error_message: "Mic unavailable",
+      settings: {
+        ...makeView().settings,
+        ui_language: "ru",
+      },
+    });
+    mocks.getState.mockResolvedValue(initial);
+
+    let resolveFirst!: (val: DesktopViewState) => void;
+    let callCount = 0;
+    mocks.updateSettings.mockImplementation((nextSettings) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<DesktopViewState>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        ...initial,
+        revision: 3,
+        settings: nextSettings,
+      });
+    });
+
+    render(<App />);
+    // Backend error toast renders once
+    expect(await screen.findByText("Mic unavailable")).toBeTruthy();
+    // Dismiss error toast
+    const closeToastBtn = screen.getByRole("button", {
+      name: "Закрыть уведомление",
+    });
+    fireEvent.click(closeToastBtn);
+    await waitFor(() => {
+      expect(screen.queryByText("Mic unavailable")).toBeNull();
+    });
+    // Subsequent state push with identical backend error_message must NOT resurrect toast
+    listenerRef.current?.({ ...initial, revision: 2 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText("Mic unavailable")).toBeNull();
+
+    // Queue two concurrent updateSettings calls via quick ASR model switching while first is in flight
+    const viewWithModels = makeView({
+      revision: 3,
+      stage: "ready",
+      engine: {
+        ...initial.engine,
+        installed_models: ["base", "small"],
+      },
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Call 1",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 10_000,
+          status: "ready",
+          storage_bytes: 50_000,
+          has_transcript: true,
+          has_analysis: false,
+          error_message: null,
+        },
+      ],
+    });
+    listenerRef.current?.(viewWithModels);
+
+    const asrPill = await screen.findByRole("button", {
+      name: "Выбор модели распознавания",
+    });
+    fireEvent.click(asrPill);
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /Small/i }));
+
+    // Reopen quick menu while first updateSettings is still unresolved and select Base
+    fireEvent.click(asrPill);
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /Base/i }));
+
+    expect(mocks.updateSettings).toHaveBeenCalledTimes(1);
+    expect(mocks.updateSettings.mock.calls[0][0].model_id).toBe("small");
+    resolveFirst({
+      ...viewWithModels,
+      revision: 4,
+      settings: { ...viewWithModels.settings, model_id: "small" },
+    });
+
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledTimes(2);
+    });
+    expect(mocks.updateSettings.mock.calls[1][0].model_id).toBe("base");
+  });
+
+  it("does not falsely mark Settings dirty after auto-probe and guards Ctrl+, with unsaved bar (BUG-054)", async () => {
+    const initial = makeView({
+      stage: "ready",
+    });
+    initial.settings.ai = {
+      ...initial.settings.ai,
+      provider: "local",
+      base_url: "http://127.0.0.1:11434/v1",
+      model: "",
+      api_key: "",
+    };
+    mocks.getState.mockResolvedValue(initial);
+    mocks.probeLocalAiServers.mockResolvedValue([
+      {
+        kind: "ollama",
+        label: "Ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        models: ["qwen3:8b", "llama3.2:3b"],
+      },
+    ]);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    const aiTab = await screen.findByRole("tab", { name: "ИИ-разбор" });
+    fireEvent.click(aiTab);
+
+    await waitFor(() => {
+      expect(mocks.probeLocalAiServers).toHaveBeenCalled();
+    });
+    // Wait a tick for probe state sync to settle
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Pressing Escape without manual edits must close cleanly without unsaved bar
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(document.querySelector(".settings-unsaved-bar")).toBeNull();
+
+    // Reopen, edit a field, then press Ctrl+, -> must show unsaved confirm bar
+    fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
+    const generalTab = await screen.findByRole("tab", { name: "Интерфейс" });
+    fireEvent.click(generalTab);
+    fireEvent.click(await screen.findByRole("button", { name: "English" }));
+
+    fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(document.querySelector(".settings-unsaved-bar")).toBeTruthy();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  it("removes failed AskView message before resending on Retry without duplicating user bubble (BUG-077)", async () => {
+    const view = makeView({
+      stage: "ready",
+      recordings: [
+        {
+          conversation_id: "c1",
+          title: "Budget Sync",
+          created_at_ms: 1_700_000_000_000,
+          duration_ms: 60_000,
+          status: "ready",
+          storage_bytes: 100_000,
+          has_transcript: true,
+          has_analysis: true,
+          error_message: null,
+        },
+      ],
+    });
+    view.settings.ai = {
+      ...view.settings.ai,
+      provider: "cloud",
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      api_key: "sk-test",
+    };
+    mocks.getState.mockResolvedValue(view);
+    mocks.askVoxi
+      .mockRejectedValueOnce(new Error("Upstream 503"))
+      .mockResolvedValueOnce({
+        answer: "The Q3 budget is approved.",
+        citations: [],
+      });
+
+    render(<App />);
+    const askBtn = await screen.findByRole("button", { name: /Спроси Voxi/ });
+    fireEvent.click(askBtn);
+
+    const textarea = await screen.findByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "What happened to Q3 budget?" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    const retryBtn = await screen.findByRole("button", { name: "Повторить" });
+    fireEvent.click(retryBtn);
+
+    expect(await screen.findByText("The Q3 budget is approved.")).toBeTruthy();
+    expect(screen.getAllByText("What happened to Q3 budget?")).toHaveLength(1);
+  });
 });

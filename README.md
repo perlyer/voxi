@@ -34,7 +34,7 @@
 ## What's inside (v0.5.2)
 
 - **Built-in Universal GGUF speech engine (zero external binaries).** Ships with `transcribe-cpp` (Apple Metal on Apple Silicon, CPU everywhere) and 15 curated SHA-256 verified models (`Parakeet TDT v3 / Ultra`, `GigaAM v4 / v3`, `Qwen3-ASR 0.6B / 1.7B`, `Canary 1B v2`, `Whisper Small / Medium / Large v3 Turbo`, `Cohere Transcribe 2 / Nano`, `SenseVoice Small`, `Moonshine Base`), plus custom `.gguf` file support and automatic idle RAM/VRAM unloading. Legacy `whisper.cpp` and `sherpa-onnx` remain available.
-- **Audio &amp; video file import.** Import and transcribe existing recordings (`.mp3`, `.m4a`, `.mp4`, `.wav`, `.flac`, `.ogg`, `.aiff`, `.aac`, `.mov`, `.webm`, `.opus`) via the **Import Audio** button or drag-and-drop into the window.
+- **Audio &amp; video file import.** Import and transcribe existing recordings (`.mp3`, `.m4a`, `.mp4`, `.wav`, `.flac`, `.ogg`, `.aiff`, `.aac`, `.mov`, plus `.webm`/`.opus` via local `ffmpeg` when installed) via the **Import Audio** button or drag-and-drop into the window.
 - **Native bot-free capture &amp; microphone selection across 3 OSes.** ScreenCaptureKit on macOS, WASAPI loopback on Windows (no virtual audio cables), and PipeWire / PulseAudio monitor on Linux, backed by a crash-safe append-only FLAC spool. Pick a preferred microphone, a dedicated macOS clamshell-lid microphone, and get a quality warning when using Bluetooth/AirPods headsets.
 - **Smart low-memory screen capture &amp; post-call alignment (opt-in).** Instead of recording gigabytes of video, Voxi computes a lightweight visual diff (`~58 KB` per check) at `0.5–1 Hz`, deduplicates revisited tabs/slides, and waits until transcription completes to match frames against spoken cues (*"look at this slide"*, *"here is the chart"*, *"на экране"*), speech activity, and native OS **OCR** (`Apple Vision` / `Tesseract`)—configurable right inside the 5-step first-run onboarding wizard.
 - **Screenshot gallery, zoom &amp; annotation HUD.** Browse screenshots with a filmstrip slider, zoom (`100%–500%`) and pan, mark up with arrows, boxes, pen, highlighter, text callouts, and destructive **pixelate / solid redaction** before copying PNGs, exporting, or sending to an optional Vision LLM. Privacy guardrails automatically skip password managers, private windows, and your excluded apps list.
@@ -77,12 +77,12 @@ Download the installer for your OS from [Releases](https://github.com/perlyer/vo
 
 | Platform | Package | Speech Engines |
 |---|---|---|
-| **macOS** (Apple Silicon) | `.dmg` | Built-in **Universal GGUF** (Apple Metal) + optional `sherpa-onnx` / `whisper-cpp` |
+| **macOS 15.0+** (Apple Silicon) | `.dmg` | Built-in **Universal GGUF** (Apple Metal) + optional `sherpa-onnx` / `whisper-cpp` |
 | **Windows** (x64) | `.exe` / `.msi` | Built-in **Universal GGUF** + 1-click `whisper.cpp` (CPU/CUDA) &amp; `sherpa-onnx` |
 | **Linux** (x64) | `.AppImage` | Built-in **Universal GGUF** + 1-click `sherpa-onnx` &amp; optional `whisper-server` |
 
 <a name="macos"></a>
-### macOS (Apple Silicon)
+### macOS 15.0+ (Apple Silicon)
 1. Open the `.dmg`, drag **Voxi.app** to **Applications**, and on first launch (ad-hoc signed open-source build) either click **System Settings → Privacy &amp; Security → Open Anyway** or run:
    ```bash
    xattr -dr com.apple.quarantine /Applications/Voxi.app
@@ -115,7 +115,7 @@ Download the installer for your OS from [Releases](https://github.com/perlyer/vo
 | **SenseVoice Small / Moonshine Base** | Built-in GGUF | 253 MB / 159 MB | Lightweight CJK/multilingual &amp; fast English |
 | **Custom `.gguf`** | Built-in GGUF | Any | Load any compatible local GGUF ASR model |
 
-All downloadable models are verified against pinned **SHA-256** checksums.
+All downloadable speech and managed local LLM GGUF models are verified against pinned **SHA-256** checksums.
 
 ## FAQ
 
@@ -126,7 +126,7 @@ All downloadable models are verified against pinned **SHA-256** checksums.
 - **How are passwords and private windows protected during screen capture?**  
   Screen capture is opt-in (`Off` by default), ignores Voxi itself, pauses in 1 click or via `⌘⇧7`, automatically skips password managers (`1Password`, `Bitwarden`, `KeePassXC`), banking/private browser windows (`Incognito`, `InPrivate`, `Private Browsing`), and lets you bake destructive solid/pixelated redaction boxes directly onto saved images.
 - **Can Voxi run 100% offline without cloud API keys?**  
-  Yes. Transcription (`whisper.cpp` and `GigaAM v3`), visual OCR (`Apple Vision` / `Tesseract`), full-text search (SQLite FTS5), and AI summaries (built-in `llama-server`, Ollama, or LM Studio) all run locally on your machine.
+  Yes. Transcription (built-in Universal GGUF engine — Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo — plus legacy `whisper.cpp` and `sherpa-onnx`), visual OCR (`Apple Vision` / `Tesseract`), full-text search (SQLite FTS5), and AI summaries (Apple Intelligence on macOS 26+, built-in `llama-server`, Ollama, or LM Studio) all run locally on your machine.
 - **How does Obsidian export work?**  
   Voxi exports structured Markdown notes with summaries, action items, speaker transcripts, `[MM:SS]` timestamps, embedded annotated call screenshots, and entity links directly into your Obsidian vault.
 - **Why do macOS or Windows show a security prompt on first launch?**  
@@ -149,6 +149,7 @@ npm --prefix apps/desktop run build
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+swift test --package-path native/macos-capture  # macOS
 
 npm --prefix apps/desktop run tauri dev
 ```

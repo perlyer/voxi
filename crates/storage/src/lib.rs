@@ -6,7 +6,9 @@ mod recovery;
 mod seal;
 mod segment;
 
-pub use disk_budget::{DiskBudget, DiskBudgetState, FreeSpaceProvider, GIB, MIB};
+pub use disk_budget::{
+    DiskBudget, DiskBudgetState, FreeSpaceProvider, SystemFreeSpaceProvider, GIB, MIB,
+};
 pub use recovery::{recover_all, seal_recovered, RecoveredConversation, RecoveryState};
 pub use seal::SealedConversation;
 pub use segment::{

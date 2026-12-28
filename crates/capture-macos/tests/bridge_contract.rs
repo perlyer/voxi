@@ -4,7 +4,7 @@ use std::{
     future::Future,
     pin::pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     task::{Context, Poll, Wake, Waker},
@@ -555,6 +555,151 @@ fn failed_start_with_unquiescent_stop_exposes_live_loss_metrics_until_retry() {
     sink.release();
     assert!(block_on(adapter.stop()).is_ok());
     assert_eq!(dropped_system_frames, 44);
+}
+
+#[test]
+fn system_device_changes_and_post_rebind_runtime_gaps_do_not_overflow_barrier_lane() {
+    let mut state = blocked_test_callback_state(64, 1);
+    // Establish a legitimate generation-2 microphone rebind barrier (detail != 0).
+    state.enqueue_test_event(2, 2, 0, 11, 0, 2);
+    state.enqueue_test_event(4, 2, 19, 11, 0, 2);
+
+    // Flood >16 system output DeviceChanged events and >16 post-rebind runtime mic Gap events
+    // (detail == 0) while the worker is stalled in the sink.
+    for i in 0..24_u64 {
+        state.enqueue_test_event(2, 1, 100 + i, 50 + i as u32, 0, 2);
+        state.enqueue_test_event(4, 2, 200 + i, 0, 0, 2);
+    }
+    state.enqueue_test_pcm(2, &[2.0], 300, 2);
+    state.release_and_shutdown();
+
+    assert_eq!(
+        state.fatal_count(),
+        0,
+        "routine runtime gaps and system device changes must not latch barrier overflow"
+    );
+    assert!(
+        state.recorded_order().contains(&"pcm:2".to_string()),
+        "microphone capture must remain open after routine post-rebind gaps"
+    );
+}
+
+#[test]
+fn macos_capture_adapter_updates_rms_levels_for_system_and_microphone() {
+    let sink = Arc::new(RecordingSink::default());
+    let bridge = FakeNativeBridge::with_stop_results([0, 0]);
+    let mut adapter = MacOsCaptureAdapter::with_bridge(Box::new(bridge));
+
+    assert_eq!(adapter.levels(), voxi_capture_api::CaptureLevels::default());
+
+    block_on(adapter.start(sink.clone())).unwrap();
+    adapter.invoke_test_pcm(1, &[0.5, -0.5, f32::NAN], 1);
+    adapter.invoke_test_pcm(2, &[0.25, -0.25, f32::INFINITY], 2);
+    block_on(adapter.stop()).unwrap();
+
+    let levels = adapter.levels();
+    let sys_rms = levels.system_rms.expect("system rms updated");
+    let mic_rms = levels.microphone_rms.expect("microphone rms updated");
+    assert!(
+        (sys_rms - 0.5).abs() < 1e-6,
+        "unexpected sys_rms: {sys_rms}"
+    );
+    assert!(
+        (mic_rms - 0.25).abs() < 1e-6,
+        "unexpected mic_rms: {mic_rms}"
+    );
+
+    // A fresh session resets levels until new PCM arrives.
+    block_on(adapter.start(sink)).unwrap();
+    assert_eq!(adapter.levels(), voxi_capture_api::CaptureLevels::default());
+    block_on(adapter.stop()).unwrap();
+}
+
+struct ConcurrentCallbackBridge {
+    context: usize,
+    event_callback: unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u64),
+    pcm_callback: unsafe extern "C" fn(*mut c_void, u32, *const f32, u32, u64, u64),
+    running: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ConcurrentCallbackBridge {
+    fn new() -> Self {
+        Self {
+            context: 0,
+            event_callback: ignored_event_callback,
+            pcm_callback: ignored_pcm_callback,
+            running: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+}
+
+impl NativeCaptureBridge for ConcurrentCallbackBridge {
+    fn create(
+        &mut self,
+        context: *mut c_void,
+        event_callback: unsafe extern "C" fn(*mut c_void, u32, u32, u64, u32, u32, u64),
+        pcm_callback: unsafe extern "C" fn(*mut c_void, u32, *const f32, u32, u64, u64),
+    ) -> *mut c_void {
+        self.context = context as usize;
+        self.event_callback = event_callback;
+        self.pcm_callback = pcm_callback;
+        std::ptr::NonNull::<u8>::dangling().as_ptr().cast()
+    }
+
+    fn start(&mut self, _session: *mut c_void) -> i32 {
+        self.running.store(true, Ordering::Release);
+        let running = Arc::clone(&self.running);
+        let context = self.context;
+        let pcm_cb = self.pcm_callback;
+        let event_cb = self.event_callback;
+        let started = Arc::new(AtomicBool::new(false));
+        let started_worker = Arc::clone(&started);
+        self.worker = Some(thread::spawn(move || {
+            let sample = [0.5_f32];
+            let mut ts = 1_u64;
+            started_worker.store(true, Ordering::Release);
+            while running.load(Ordering::Acquire) {
+                unsafe {
+                    (pcm_cb)(context as *mut c_void, 2, sample.as_ptr(), 1, ts, 1);
+                    (event_cb)(context as *mut c_void, 6, 2, ts, 42, 0, 1);
+                }
+                ts += 1;
+                thread::yield_now();
+            }
+        }));
+        while !started.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        0
+    }
+
+    fn stop(&mut self, _session: *mut c_void) -> i32 {
+        self.running.store(false, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        0
+    }
+
+    fn destroy(&mut self, _session: *mut c_void) {}
+}
+
+#[test]
+fn concurrent_native_callbacks_during_start_return_preserve_context_pointer_stability() {
+    let sink = Arc::new(RecordingSink::default());
+    let mut adapter = MacOsCaptureAdapter::with_bridge(Box::new(ConcurrentCallbackBridge::new()));
+
+    block_on(adapter.start(sink.clone())).unwrap();
+    thread::sleep(Duration::from_millis(15));
+    block_on(adapter.stop()).unwrap();
+
+    assert!(
+        !sink.pcm_samples().is_empty(),
+        "concurrent native callbacks should deliver PCM cleanly"
+    );
+    assert!(adapter.levels().microphone_rms.is_some());
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {

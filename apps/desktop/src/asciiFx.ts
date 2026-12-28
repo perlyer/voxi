@@ -146,7 +146,9 @@ export function installScrambleHover(root: Document): () => void {
       control.style.maxWidth = lockedW;
       control.style.height = lockedH;
       control.style.maxHeight = lockedH;
-      control.style.overflow = "hidden";
+      if (!control.hasAttribute("data-tooltip")) {
+        control.style.overflow = "hidden";
+      }
       control.style.whiteSpace = "nowrap";
     }
     control.classList.add("is-ax-hovered");
@@ -215,6 +217,7 @@ export function installScrambleHover(root: Document): () => void {
     if (!(event.target instanceof Element)) return;
     const control = event.target.closest(INTERACTIVE_SELECTOR);
     if (control instanceof HTMLElement) {
+      hoveredControls.delete(control);
       cancel(control, true);
     }
   };

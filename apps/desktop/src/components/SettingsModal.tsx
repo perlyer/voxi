@@ -1,4 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 
 import {
   checkUpdates,
@@ -7,7 +14,6 @@ import {
   getMcpConfigSnippet,
   getStorageUsage,
   installUpdate,
-  listAudioInputs,
   openExternalUrl,
   pickCustomGgufModel,
   pickExportFolder,
@@ -30,13 +36,14 @@ import { getStrings } from "../i18n";
 import {
   APP_VERSION,
   ASR_MODELS,
-  DEFAULT_SCREEN_CAPTURE_SETTINGS,
+  DEFAULT_EXCLUDED_APPS,
   DEFAULT_SHORTCUTS_SETTINGS,
   defaultAiTemplatesForLang,
   defaultModelForEngine,
+  defaultScreenCaptureSettings,
   formatShortcutKeys,
   formatStorageSize,
-  modelsForEngine,
+  isActiveEngineFound,
   type AiConfigProposal,
   type AiConnectionCheck,
   type AiProjectRule,
@@ -46,7 +53,6 @@ import {
   type AiTemplate,
   type AppSettings,
   type AsrEngine,
-  type AudioInputDevice,
   type BackendMode,
   type CaptureScope,
   type DesktopViewState,
@@ -87,7 +93,15 @@ import {
 } from "./icons";
 import { AiModelPicker } from "./AiModelPicker";
 import { SelectMenu } from "./SelectMenu";
-import { MicSelectors, sherpaEstimatedSizeMb } from "./settingsShared";
+import {
+  computeDownloadPercent,
+  filterVisibleAsrModels,
+  MicSelectors,
+  resolveActiveMicInfo,
+  sherpaEstimatedSizeMb,
+  useAudioInputs,
+  type AsrModelFilter,
+} from "./settingsShared";
 
 export type SettingsCategory =
   | "speech"
@@ -98,6 +112,23 @@ export type SettingsCategory =
   | "shortcuts"
   | "general"
   | "system";
+
+const VALID_SETTINGS_CATEGORIES: ReadonlySet<string> = new Set<SettingsCategory>([
+  "speech",
+  "screen",
+  "ai",
+  "templates",
+  "assistant",
+  "shortcuts",
+  "general",
+  "system",
+]);
+
+function normalizeSettingsCategory(value: unknown): SettingsCategory {
+  return typeof value === "string" && VALID_SETTINGS_CATEGORIES.has(value)
+    ? (value as SettingsCategory)
+    : "speech";
+}
 
 const MAC_KEY_SYMBOLS = new Set(["⌘", "⇧", "⌥", "⌃", "←", "→"]);
 
@@ -168,6 +199,7 @@ export interface SettingsModalProps {
   initialUpdateInfo?: UpdateCheckResult | null;
   onUpdateChecked?: (info: UpdateCheckResult) => void;
   onClose: () => void;
+  requestCloseRef?: MutableRefObject<(() => void) | null>;
   onSaveSettings: (settings: AppSettings) => Promise<boolean | void>;
   onDownloadModel: (modelId: ModelId) => void;
   onDownloadEngine: (kind: WindowsEngineKind) => void;
@@ -189,6 +221,7 @@ export function SettingsModal({
   initialUpdateInfo = null,
   onUpdateChecked,
   onClose,
+  requestCloseRef,
   onSaveSettings,
   onDownloadModel,
   onDownloadEngine,
@@ -202,16 +235,19 @@ export function SettingsModal({
   onStopLlamaServer,
   onDownloadLlamaModel,
 }: SettingsModalProps) {
-  const [category, setCategory] = useState<SettingsCategory>(initialCategory);
+  const defaultScreen = defaultScreenCaptureSettings(view.engine.platform);
+  const [category, setCategory] = useState<SettingsCategory>(() =>
+    normalizeSettingsCategory(initialCategory),
+  );
 
   useEffect(() => {
-    setCategory(initialCategory);
+    setCategory(normalizeSettingsCategory(initialCategory));
   }, [initialCategory]);
   const [draft, setDraft] = useState<AppSettings>(() => ({
     ...view.settings,
     asr_engine: view.settings.asr_engine ?? "universal",
     screen_capture: {
-      ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+      ...defaultScreen,
       ...(view.settings.screen_capture ?? {}),
     },
   }));
@@ -220,8 +256,7 @@ export function SettingsModal({
   );
   const [excludedApps, setExcludedApps] = useState<string[]>(
     () =>
-      view.settings.screen_capture?.excluded_apps ??
-      DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
+      view.settings.screen_capture?.excluded_apps ?? [...DEFAULT_EXCLUDED_APPS],
   );
   const [excludedAppInput, setExcludedAppInput] = useState("");
   const [diskBudgetText, setDiskBudgetText] = useState(() =>
@@ -249,8 +284,15 @@ export function SettingsModal({
   const [customAiModelMode, setCustomAiModelMode] = useState(false);
   const [localProbes, setLocalProbes] = useState<LocalAiProbe[]>([]);
   const [autoPickedModel, setAutoPickedModel] = useState<string | null>(null);
-  const [modelFilter, setModelFilter] = useState<"recommended" | "ru" | "all">("recommended");
-  const [audioInputs, setAudioInputs] = useState<AudioInputDevice[]>([]);
+  const [modelFilter, setModelFilter] = useState<AsrModelFilter>("recommended");
+  const audioInputs = useAudioInputs();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [recordingShortcutKey, setRecordingShortcutKey] = useState<
     keyof ShortcutsSettings | null
   >(null);
@@ -326,11 +368,15 @@ export function SettingsModal({
     setAiConfigAppliedNote(null);
     try {
       const proposal = await proposeAiConfig(text, draft.ai);
+      if (!mountedRef.current) return;
       setAiConfigProposal(proposal);
     } catch (err) {
+      if (!mountedRef.current) return;
       setAiConfigError(err instanceof Error ? err.message : String(err));
     } finally {
-      setAiConfigBusy(false);
+      if (mountedRef.current) {
+        setAiConfigBusy(false);
+      }
     }
   }
 
@@ -358,8 +404,7 @@ export function SettingsModal({
     setDraft(next);
     setVocabText(next.custom_vocabulary.join(", "));
     setExcludedApps(
-      next.screen_capture?.excluded_apps ??
-        DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
+      next.screen_capture?.excluded_apps ?? [...DEFAULT_EXCLUDED_APPS],
     );
     setDiskBudgetText(String(next.screen_capture?.disk_budget_mb ?? 500));
     setRetentionDaysText(
@@ -400,20 +445,6 @@ export function SettingsModal({
       // Clipboard write may fail in headless tests
     }
   }
-
-  useEffect(() => {
-    let active = true;
-    void listAudioInputs()
-      .then((list) => {
-        if (active && Array.isArray(list)) {
-          setAudioInputs(list);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (!recordingShortcutKey) return;
@@ -488,6 +519,9 @@ export function SettingsModal({
       asr_engine: nextEngine,
       managed_gguf_path: view.settings.ai.managed_gguf_path,
     };
+    if (!hasChangesRef.current) {
+      rebaseBaselinePendingRef.current = true;
+    }
     setDraft((current) => ({
       ...current,
       ...(modelChanged ? { model_id: view.settings.model_id } : {}),
@@ -614,7 +648,7 @@ export function SettingsModal({
     }));
   };
 
-  const executeAiCheck = async (targetAi: AiSettings) => {
+  const executeAiCheck = async (targetAi: AiSettings, background = false) => {
     if (autoFetchTimerRef.current !== null) {
       window.clearTimeout(autoFetchTimerRef.current);
       autoFetchTimerRef.current = null;
@@ -624,8 +658,11 @@ export function SettingsModal({
     setAiCheck(null);
     try {
       const res = await Promise.resolve(testAiConnection(targetAi));
-      if (!res || seq !== aiTestSeqRef.current) return;
+      if (!mountedRef.current || !res || seq !== aiTestSeqRef.current) return;
       setAiCheck(res);
+      if (background && !hasChangesRef.current) {
+        rebaseBaselinePendingRef.current = true;
+      }
       if (res.ok && res.models.length > 0) {
         const curAi = draftAiRef.current;
         const shouldAutoPick =
@@ -743,6 +780,9 @@ export function SettingsModal({
           }
         }
 
+        if (!hasChangesRef.current) {
+          rebaseBaselinePendingRef.current = true;
+        }
         setDraft((prev) => {
           const nextProfiles: Record<string, AiProviderProfile> = {
             ...(prev.ai.profiles ?? {}),
@@ -798,7 +838,7 @@ export function SettingsModal({
     const delayMs = provider === "local" ? 450 : 650;
     autoFetchTimerRef.current = window.setTimeout(() => {
       autoFetchTimerRef.current = null;
-      void executeAiCheck(draftAiRef.current);
+      void executeAiCheck(draftAiRef.current, true);
     }, delayMs);
     return () => {
       if (autoFetchTimerRef.current !== null) {
@@ -821,6 +861,7 @@ export function SettingsModal({
     const nextBaseUrl = llamaStatus?.base_url ?? "http://127.0.0.1:8080/v1";
     try {
       const ok = await onStartLlamaServer(effectiveGgufPath);
+      if (!mountedRef.current) return;
       if (ok !== false) {
         probedLocalUrlsRef.current.delete(
           nextBaseUrl.replace(/\/+$/, "").toLowerCase(),
@@ -837,7 +878,9 @@ export function SettingsModal({
     } catch {
       // Errors are surfaced by parent state actionError.
     } finally {
-      setStartingLlama(false);
+      if (mountedRef.current) {
+        setStartingLlama(false);
+      }
     }
   };
 
@@ -846,12 +889,16 @@ export function SettingsModal({
     setUpdateError(null);
     try {
       const res = await checkUpdates();
+      if (!mountedRef.current) return;
       setUpdateInfo(res);
       onUpdateChecked?.(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       setUpdateError(err instanceof Error ? err.message : String(err));
     } finally {
-      setCheckingUpdates(false);
+      if (mountedRef.current) {
+        setCheckingUpdates(false);
+      }
     }
   };
 
@@ -876,11 +923,15 @@ export function SettingsModal({
         updateInfo.asset_name,
         updateInfo.sha256_url ?? null,
       );
+      if (!mountedRef.current) return;
       setUpdateRestarting(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       setUpdateError(err instanceof Error ? err.message : String(err));
     } finally {
-      setInstallingUpdate(false);
+      if (mountedRef.current) {
+        setInstallingUpdate(false);
+      }
     }
   };
 
@@ -892,11 +943,15 @@ export function SettingsModal({
     setSelectedCleanupIds([]);
     try {
       const items = await getStorageUsage();
+      if (!mountedRef.current) return;
       setStorageItems(items);
     } catch (err) {
+      if (!mountedRef.current) return;
       setCleanupError(err instanceof Error ? err.message : String(err));
     } finally {
-      setCleanupLoading(false);
+      if (mountedRef.current) {
+        setCleanupLoading(false);
+      }
     }
   };
 
@@ -919,18 +974,24 @@ export function SettingsModal({
     setDeletingStorage(true);
     setCleanupError(null);
     try {
+      let ok = true;
       if (onDeleteStorageItems) {
-        await onDeleteStorageItems(selectedCleanupIds);
+        const res = await onDeleteStorageItems(selectedCleanupIds);
+        ok = res !== false;
       } else {
         await deleteStorageItems(selectedCleanupIds);
       }
+      if (!mountedRef.current || !ok) return;
       setCleanupOpen(false);
       setConfirmingDelete(false);
       setSelectedCleanupIds([]);
     } catch (err) {
+      if (!mountedRef.current) return;
       setCleanupError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDeletingStorage(false);
+      if (mountedRef.current) {
+        setDeletingStorage(false);
+      }
     }
   };
 
@@ -947,13 +1008,7 @@ export function SettingsModal({
   ];
 
   const download = view.engine.download_progress;
-  const downloadPercent =
-    download && download.total_bytes > 0
-      ? Math.min(
-          100,
-          Math.round((download.received_bytes / download.total_bytes) * 100),
-        )
-      : 0;
+  const downloadPercent = computeDownloadPercent(download);
 
   const parseExcludedTokens = (raw: string): string[] =>
     raw
@@ -999,26 +1054,8 @@ export function SettingsModal({
       .filter((k) => k.length > 0);
 
   const initialSnapshotRef = useRef<string | null>(null);
-  if (initialSnapshotRef.current === null) {
-    initialSnapshotRef.current = JSON.stringify({
-      draft,
-      vocabText: view.settings.custom_vocabulary.join(", "),
-      excludedApps:
-        view.settings.screen_capture?.excluded_apps ??
-        DEFAULT_SCREEN_CAPTURE_SETTINGS.excluded_apps,
-      excludedAppInput: "",
-      diskBudgetText: String(view.settings.screen_capture?.disk_budget_mb ?? 500),
-      retentionDaysText: String(
-        view.settings.screen_capture?.filmstrip_retention_days ?? 14,
-      ),
-      ruleKeywordsText: Object.fromEntries(
-        (view.settings.ai.project_rules ?? []).map((r) => [
-          r.id,
-          r.match_keywords.join(", "),
-        ]),
-      ),
-    });
-  }
+  const rebaseBaselinePendingRef = useRef(false);
+  const hasChangesRef = useRef(false);
 
   const currentSnapshot = JSON.stringify({
     draft,
@@ -1029,15 +1066,43 @@ export function SettingsModal({
     retentionDaysText,
     ruleKeywordsText,
   });
+
+  if (initialSnapshotRef.current === null || rebaseBaselinePendingRef.current) {
+    initialSnapshotRef.current = currentSnapshot;
+    rebaseBaselinePendingRef.current = false;
+  }
+
   const hasChanges = currentSnapshot !== initialSnapshotRef.current;
+  hasChangesRef.current = hasChanges;
 
   const requestClose = () => {
-    if (hasChanges) {
+    if (hasChangesRef.current) {
       setConfirmDiscardOpen(true);
       return;
     }
     onClose();
   };
+
+  useEffect(() => {
+    if (!requestCloseRef) return;
+    requestCloseRef.current = () => {
+      if (cleanupOpen) {
+        if (!deletingStorage) {
+          setCleanupOpen(false);
+          setConfirmingDelete(false);
+        }
+        return;
+      }
+      if (hasChangesRef.current) {
+        setConfirmDiscardOpen(true);
+        return;
+      }
+      onClose();
+    };
+    return () => {
+      requestCloseRef.current = null;
+    };
+  }, [requestCloseRef, cleanupOpen, deletingStorage, onClose]);
 
   const saveAndClose = async () => {
     const custom_vocabulary = vocabText
@@ -1062,7 +1127,7 @@ export function SettingsModal({
           : (draft.ai.recent_models ?? []),
     };
     const finalScreen: ScreenCaptureSettings = {
-      ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+      ...defaultScreen,
       ...(draft.screen_capture ?? {}),
       excluded_apps,
       disk_budget_mb: clampInt(diskBudgetText, 50, 10000, 500),
@@ -1136,6 +1201,13 @@ export function SettingsModal({
         return;
       }
       if (event.key === "Tab") {
+        const activeEl = document.activeElement;
+        if (
+          activeEl instanceof Element &&
+          activeEl.closest(".select-menu__popover, .ai-model-picker-popover") !== null
+        ) {
+          return;
+        }
         const container = cleanupOpen ? cleanupDialogRef.current : dialogRef.current;
         if (!container) return;
         const focusables = Array.from(
@@ -1178,37 +1250,25 @@ export function SettingsModal({
   const activeEngine: AsrEngine = draft.asr_engine ?? "universal";
   const isUniversal = activeEngine === "universal";
   const isGigaAm = activeEngine === "giga_am";
-  const activeEngineReady = isUniversal
-    ? (view.engine.universal_found ?? true)
-    : isGigaAm
-      ? view.engine.sherpa_found
-      : view.engine.whisper_found;
+  const activeEngineReady = isActiveEngineFound({
+    ...view,
+    settings: draft,
+  });
   const activeEnginePath = isUniversal
     ? "transcribe-cpp"
     : isGigaAm
       ? view.engine.sherpa_path
       : view.engine.whisper_path;
-  const allEngineModels = modelsForEngine(activeEngine);
-  const visibleModels = isUniversal
-    ? allEngineModels.filter((m) => {
-        if (modelFilter === "all") return true;
-        if (modelFilter === "ru") return Boolean(m.supportsRu);
-        return (
-          Boolean(m.recommended) ||
-          m.id === draft.model_id ||
-          view.engine.installed_models.includes(m.id)
-        );
-      })
-    : allEngineModels;
-
-  const selectedMicDevice = audioInputs.find(
-    (d) =>
-      draft.preferred_microphone &&
-      (d.id === draft.preferred_microphone || d.name === draft.preferred_microphone),
+  const visibleModels = filterVisibleAsrModels(
+    activeEngine,
+    modelFilter,
+    draft.model_id,
+    view.engine.installed_models,
   );
-  const defaultMicDevice = audioInputs.find((d) => d.is_default);
-  const activeMicIsBluetooth = Boolean(
-    (selectedMicDevice ?? defaultMicDevice)?.is_bluetooth,
+
+  const { isBluetooth: activeMicIsBluetooth } = resolveActiveMicInfo(
+    audioInputs,
+    draft.preferred_microphone,
   );
 
   const activeAiPresets =
@@ -2330,7 +2390,7 @@ export function SettingsModal({
                               <div key={item.id} className="llama-catalog-row">
                                 <div className="llama-catalog-row__info">
                                   <strong>{item.name}</strong>
-                                  <small>{item.summary}</small>
+                                  <small>{s.llamaCatalogSummaries[item.id] ?? item.summary}</small>
                                 </div>
                                 {isInstalled ? (
                                   <span className="model-active-badge">
@@ -2439,22 +2499,38 @@ export function SettingsModal({
                           aria-label={s.aiTemplatesImportBtn}
                           data-tooltip={s.aiTemplatesImportBtn}
                           onClick={() => {
-                            void pickTemplateMarkdown().then((file) => {
-                              if (!file) return;
-                              const id = `tpl_${Date.now().toString(36)}`;
-                              const created: AiTemplate = {
-                                id,
-                                name: file.name,
-                                filename: file.filename,
-                                prompt:
-                                  draft.ui_language === "en"
-                                    ? `Produce a Markdown document following this exact structure and style:\n\n${file.content}`
-                                    : `Сформируй Markdown-документ строго по этой структуре и стилю:\n\n${file.content}`,
-                                run_by_default: false,
-                              };
-                              updateTemplates([...templates, created]);
-                              setSelectedTemplateId(id);
-                            });
+                            void pickTemplateMarkdown()
+                              .then((file) => {
+                                if (!mountedRef.current || !file) return;
+                                const id = `tpl_${Date.now().toString(36)}`;
+                                const created: AiTemplate = {
+                                  id,
+                                  name: file.name,
+                                  filename: file.filename,
+                                  prompt:
+                                    draft.ui_language === "en"
+                                      ? `Produce a Markdown document following this exact structure and style:\n\n${file.content}`
+                                      : `Сформируй Markdown-документ строго по этой структуре и стилю:\n\n${file.content}`,
+                                  run_by_default: false,
+                                };
+                                setDraft((prev) => {
+                                  const cur =
+                                    prev.ai.templates && prev.ai.templates.length > 0
+                                      ? prev.ai.templates
+                                      : defaultAiTemplatesForLang(prev.ui_language).map((t) => ({
+                                          ...t,
+                                        }));
+                                  return {
+                                    ...prev,
+                                    ai: {
+                                      ...prev.ai,
+                                      templates: [...cur, created],
+                                    },
+                                  };
+                                });
+                                setSelectedTemplateId(id);
+                              })
+                              .catch(() => {});
                           }}
                         >
                           <IconUpload />
@@ -2954,6 +3030,7 @@ export function SettingsModal({
                       <textarea
                         className="ai-config-assistant__input"
                         rows={3}
+                        aria-label={s.aiConfigTitle}
                         placeholder={s.aiConfigPlaceholder}
                         value={aiConfigInput}
                         disabled={aiConfigBusy}
@@ -3085,7 +3162,7 @@ export function SettingsModal({
                             setDraft((prev) => ({
                               ...prev,
                               screen_capture: {
-                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...defaultScreen,
                                 ...(prev.screen_capture ?? {}),
                                 mode,
                               },
@@ -3119,7 +3196,7 @@ export function SettingsModal({
                                     setDraft((prev) => ({
                                       ...prev,
                                       screen_capture: {
-                                        ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                        ...defaultScreen,
                                         ...(prev.screen_capture ?? {}),
                                         scope,
                                       },
@@ -3149,7 +3226,7 @@ export function SettingsModal({
                                   setDraft((prev) => ({
                                     ...prev,
                                     screen_capture: {
-                                      ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                      ...defaultScreen,
                                       ...(prev.screen_capture ?? {}),
                                       max_dimension: dim,
                                     },
@@ -3174,12 +3251,15 @@ export function SettingsModal({
                           <input
                             type="checkbox"
                             className="settings-switch"
-                            checked={draft.screen_capture?.ocr_enabled ?? true}
+                            checked={
+                              draft.screen_capture?.ocr_enabled ??
+                              defaultScreen.ocr_enabled
+                            }
                             onChange={(e) =>
                               setDraft((prev) => ({
                                 ...prev,
                                 screen_capture: {
-                                  ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                  ...defaultScreen,
                                   ...(prev.screen_capture ?? {}),
                                   ocr_enabled: e.target.checked,
                                 },
@@ -3201,7 +3281,7 @@ export function SettingsModal({
                               setDraft((prev) => ({
                                 ...prev,
                                 screen_capture: {
-                                  ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                  ...defaultScreen,
                                   ...(prev.screen_capture ?? {}),
                                   auto_link_ai: e.target.checked,
                                 },
@@ -3278,7 +3358,7 @@ export function SettingsModal({
                             setDraft((prev) => ({
                               ...prev,
                               screen_capture: {
-                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...defaultScreen,
                                 ...(prev.screen_capture ?? {}),
                                 disk_budget_mb: next,
                               },
@@ -3300,7 +3380,7 @@ export function SettingsModal({
                             setDraft((prev) => ({
                               ...prev,
                               screen_capture: {
-                                ...DEFAULT_SCREEN_CAPTURE_SETTINGS,
+                                ...defaultScreen,
                                 ...(prev.screen_capture ?? {}),
                                 filmstrip_retention_days: next,
                               },

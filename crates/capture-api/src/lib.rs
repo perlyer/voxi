@@ -3,7 +3,8 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc,
     },
-    time::Instant,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -11,6 +12,29 @@ use voxi_domain::{TimestampNs, TrackRole};
 
 /// Bit pattern used to represent "no level reported yet" (`None`) without colliding with `0.0`.
 pub const LEVEL_NONE_BITS: u32 = u32::MAX;
+
+/// Default bounded wait before detaching blocked capture worker threads during stop/drop.
+pub const DEFAULT_THREAD_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Joins worker threads within `timeout`, detaching any still-blocked thread onto a reaper
+/// so `stop()` / `Drop` never hangs indefinitely on a stalled audio backend.
+pub fn join_threads_bounded(threads: Vec<JoinHandle<()>>, timeout: Duration) {
+    let started = Instant::now();
+    for handle in threads {
+        while !handle.is_finished() && started.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            let _ = thread::Builder::new()
+                .name("voxi-capture-reaper".to_owned())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
+        }
+    }
+}
 
 /// Computes RMS over finite samples only (ignoring NaN/Inf).
 pub fn rms_f32(samples: &[f32]) -> Option<f32> {
@@ -151,5 +175,48 @@ pub trait CaptureAdapter: Send {
     fn levels(&self) -> CaptureLevels;
     fn metrics(&self) -> CaptureMetrics {
         CaptureMetrics::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex,
+    };
+
+    use super::*;
+
+    #[test]
+    fn join_threads_bounded_joins_prompt_workers() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            flag.store(true, Ordering::Release);
+        });
+        join_threads_bounded(vec![handle], Duration::from_millis(500));
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn join_threads_bounded_detaches_stalled_workers_without_hanging() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_for_worker = Arc::clone(&gate);
+        let handle = thread::spawn(move || {
+            let (lock, cvar) = &*gate_for_worker;
+            let mut released = lock.lock().expect("gate lock");
+            while !*released {
+                released = cvar.wait(released).expect("gate wait");
+            }
+        });
+
+        let start = Instant::now();
+        join_threads_bounded(vec![handle], Duration::from_millis(60));
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // Release the background thread so it exits cleanly before process teardown.
+        let (lock, cvar) = &*gate;
+        *lock.lock().expect("gate lock") = true;
+        cvar.notify_all();
     }
 }

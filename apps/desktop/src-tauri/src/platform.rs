@@ -145,21 +145,30 @@ impl Drop for KeepAwakeGuard {
     }
 }
 
+fn macos_notification_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 9] {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e",
+        "end run",
+        "--",
+        body,
+        title,
+    ]
+}
+
+fn linux_notification_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 3] {
+    ["--", title, body]
+}
+
 /// Fires a non-blocking native OS notification (best-effort) and reaps the child.
 pub fn send_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
         if let Ok(mut child) = Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 1 of argv) with title (item 2 of argv)",
-                "-e",
-                "end run",
-                body,
-                title,
-            ])
+            .args(macos_notification_args(title, body))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -173,7 +182,7 @@ pub fn send_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(mut child) = Command::new("notify-send")
-            .args([title, body])
+            .args(linux_notification_args(title, body))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -188,6 +197,10 @@ pub fn send_os_notification(title: &str, body: &str) {
     {
         let _ = (title, body);
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = macos_notification_args;
+    #[cfg(not(target_os = "linux"))]
+    let _ = linux_notification_args;
 }
 
 pub fn open_permission_settings(kind: &str) -> Result<(), String> {
@@ -586,10 +599,29 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
     {
         let target_app = current_macos_app_bundle()
             .ok_or_else(|| "Self-update is only supported from a bundled Voxi.app".to_owned())?;
+        let target_parent = target_app
+            .parent()
+            .ok_or_else(|| "Invalid Voxi.app parent directory".to_owned())?;
+        let pid = std::process::id();
+        let probe_path = target_parent.join(format!(".voxi-update-probe-{pid}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path)
+        {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe_path);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Cannot self-update because {} is not writable ({err}); move Voxi.app to a writable folder or install manually",
+                    target_parent.display()
+                ));
+            }
+        }
         let parent_dir = staged_file
             .parent()
             .ok_or_else(|| "Invalid staged update path".to_owned())?;
-        let pid = std::process::id();
         let mount_dir = parent_dir.join(format!("mnt-{pid}"));
         let staged_dir = parent_dir.join(format!("staged-{pid}"));
         let _ = std::fs::remove_dir_all(&mount_dir);
@@ -684,6 +716,10 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
             "open -n \"$2\"; ",
             "rm -rf \"$4\" \"$5\""
         );
+        let updater_log = parent_dir.join("updater.log");
+        let stderr_cfg = std::fs::File::create(&updater_log)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(script)
@@ -695,7 +731,7 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
             .arg(&staged_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_cfg);
         cmd.process_group(0);
         cmd.spawn()
             .map_err(|e| format!("Failed to spawn macOS updater helper: {e}"))?;
@@ -714,16 +750,14 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
             .unwrap_or_default();
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+        let pid = std::process::id().to_string();
+        let wait_parent = "$p = Get-Process -Id ([int]$env:VOXI_UPDATE_PID) -ErrorAction SilentlyContinue; if ($p) { $p.WaitForExit(30000) | Out-Null }; Start-Sleep -Milliseconds 300; ";
         let ps_script = match ext.as_str() {
-            "exe" => concat!(
-                "Start-Sleep -Seconds 2; ",
-                "Start-Process -FilePath $env:VOXI_UPDATE_SRC -ArgumentList '/S' -Wait; ",
-                "Start-Process -FilePath $env:VOXI_UPDATE_DST"
+            "exe" => format!(
+                "{wait_parent}Start-Process -FilePath $env:VOXI_UPDATE_SRC -ArgumentList '/S' -Wait; Start-Process -FilePath $env:VOXI_UPDATE_DST"
             ),
-            "msi" => concat!(
-                "Start-Sleep -Seconds 2; ",
-                "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $env:VOXI_UPDATE_SRC, '/passive') -Wait; ",
-                "Start-Process -FilePath $env:VOXI_UPDATE_DST"
+            "msi" => format!(
+                "{wait_parent}Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $env:VOXI_UPDATE_SRC, '/passive') -Wait; Start-Process -FilePath $env:VOXI_UPDATE_DST"
             ),
             _ => return Err(format!("Unsupported Windows installer extension: .{ext}")),
         };
@@ -734,8 +768,9 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                ps_script,
+                ps_script.as_str(),
             ])
+            .env("VOXI_UPDATE_PID", &pid)
             .env("VOXI_UPDATE_SRC", staged_file)
             .env("VOXI_UPDATE_DST", &current_exe)
             .creation_flags(CREATE_NO_WINDOW)
@@ -961,7 +996,11 @@ pub fn run_post_transcription_hook(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(err) => return Err(format!("Failed waiting for hook: {err}")),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for hook: {err}"));
+            }
         }
     }
 }
@@ -1103,20 +1142,26 @@ fn list_macos_audio_inputs() -> Vec<AudioInputDevice> {
         return Vec::new();
     }
     let count = (data_size as usize) / std::mem::size_of::<u32>();
+    if count == 0 {
+        return Vec::new();
+    }
     let mut ids = vec![0_u32; count];
+    let mut io_data_size = (count * std::mem::size_of::<u32>()) as u32;
     let list_status = unsafe {
         AudioObjectGetPropertyData(
             K_SYS,
             &dev_addr,
             0,
             std::ptr::null(),
-            &mut data_size,
+            &mut io_data_size,
             ids.as_mut_ptr().cast(),
         )
     };
     if list_status != 0 {
         return Vec::new();
     }
+    let actual_count = ((io_data_size as usize) / std::mem::size_of::<u32>()).min(ids.len());
+    ids.truncate(actual_count);
 
     let mut out = Vec::new();
     for id in ids {
@@ -1132,21 +1177,26 @@ fn list_macos_audio_inputs() -> Vec<AudioInputDevice> {
         if ok_size != 0 || (cfg_size as usize) < std::mem::size_of::<AudioBufferListHeader>() {
             continue;
         }
-        let mut cfg_buf = vec![0_u8; cfg_size as usize];
+        // Allocate an 8-byte aligned buffer for C AudioBufferList (which contains pointer fields).
+        let words = (cfg_size as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut cfg_buf = vec![0_u64; words];
+        let mut io_cfg_size = (words * std::mem::size_of::<u64>()) as u32;
         let ok_cfg = unsafe {
             AudioObjectGetPropertyData(
                 id,
                 &cfg_addr,
                 0,
                 std::ptr::null(),
-                &mut cfg_size,
+                &mut io_cfg_size,
                 cfg_buf.as_mut_ptr().cast(),
             )
         };
-        if ok_cfg != 0 {
+        if ok_cfg != 0 || (io_cfg_size as usize) < std::mem::size_of::<u32>() {
             continue;
         }
-        let num_buffers = u32::from_ne_bytes([cfg_buf[0], cfg_buf[1], cfg_buf[2], cfg_buf[3]]);
+        let first_word = cfg_buf[0].to_ne_bytes();
+        let num_buffers =
+            u32::from_ne_bytes([first_word[0], first_word[1], first_word[2], first_word[3]]);
         if num_buffers == 0 {
             continue;
         }
@@ -1322,5 +1372,16 @@ mod tests {
 
         let lin = select_release_asset(&assets, "linux", "x86_64").unwrap();
         assert_eq!(lin.1, "Voxi_0.3.0_amd64.AppImage");
+    }
+
+    #[test]
+    fn notification_args_separate_options_from_untrusted_text() {
+        let mac = macos_notification_args("Voxi", "-e");
+        assert_eq!(mac[6], "--");
+        assert_eq!(mac[7], "-e");
+        assert_eq!(mac[8], "Voxi");
+
+        let lin = linux_notification_args("-u", "body");
+        assert_eq!(lin, ["--", "-u", "body"]);
     }
 }

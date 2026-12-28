@@ -60,11 +60,26 @@ pub trait DurableFs {
     fn atomic_rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Creates or truncates a private staging file with the given contents.
     fn write_file(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
-        fs::write(path, contents)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(contents)
     }
     /// The journal entry is appended only after the final file and its parent directory are durable.
     fn append_journal(&self, path: &Path, line: &[u8]) -> io::Result<()> {
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
         file.write_all(line)
     }
 }
@@ -157,6 +172,11 @@ struct PartWriter {
 enum PartState {
     /// Accepting PCM appends.
     Staging(PartWriter),
+    /// The staging writer has been closed and rotation is in progress before
+    /// `<file>.flac.tmp` has been written; a pre-encode failure stays pending
+    /// so `rotation_retry_frames` throttles retries instead of re-encoding on
+    /// every capture callback.
+    Rotating,
     /// The encoded FLAC stream is in `<file>.flac.tmp` and the PCM part is kept;
     /// a retried rotation must not re-encode it.
     Encoded { bytes: u64 },
@@ -177,6 +197,8 @@ pub struct SpoolStore<F: DurableFs> {
     published: HashSet<String>,
     /// Journal length before an append that failed and may have left a torn line.
     journal_repair_len: Option<u64>,
+    /// Whether `self.root` has been synced after `journal.ndjson` was created.
+    journal_dir_synced: bool,
     disk_warnings: Vec<String>,
     stopped: bool,
     /// Refused PCM frames are retried at most once per this many refused
@@ -235,10 +257,12 @@ impl<F: DurableFs> SpoolStore<F> {
         fs: F,
         segment_frames: u64,
     ) -> Result<Self, StorageError> {
-        let root = root.into().join(conversation_id.to_string());
-        fs::create_dir_all(&root)?;
+        let spool_root = root.into();
+        let conv_root = spool_root.join(conversation_id.to_string());
+        create_private_spool_dir(&spool_root, &conv_root)?;
+        fs.sync_dir(&spool_root)?;
         Ok(Self {
-            root,
+            root: conv_root,
             conversation_id,
             fs,
             segment_frames: if segment_frames == 0 {
@@ -250,6 +274,7 @@ impl<F: DurableFs> SpoolStore<F> {
             parts: HashMap::new(),
             published: HashSet::new(),
             journal_repair_len: None,
+            journal_dir_synced: false,
             disk_warnings: Vec::new(),
             stopped: false,
             rotation_retry_frames: Self::ROTATION_RETRY_FRAMES,
@@ -261,6 +286,10 @@ impl<F: DurableFs> SpoolStore<F> {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Stages PCM for the track, rotating whenever a segment is full.
@@ -322,7 +351,7 @@ impl<F: DurableFs> SpoolStore<F> {
     fn rotation_pending(&self, role: TrackRole) -> bool {
         matches!(
             self.parts.get(&role),
-            Some(PartState::Encoded { .. } | PartState::Renamed { .. })
+            Some(PartState::Rotating | PartState::Encoded { .. } | PartState::Renamed { .. })
         )
     }
 
@@ -401,12 +430,16 @@ impl<F: DurableFs> SpoolStore<F> {
                     .map_err(|error| (error, staged(cursor)))?;
                 continue;
             }
-            let available_samples = (available_frames as usize) * channels;
+            let available_samples = usize::try_from(available_frames)
+                .ok()
+                .and_then(|frames| frames.checked_mul(channels))
+                .unwrap_or(usize::MAX);
             let take_samples = available_samples.min(buffer.samples.len() - cursor);
             self.append_staged(role, &buffer.samples[cursor..cursor + take_samples])
                 .map_err(|error| (error, staged(cursor)))?;
             cursor += take_samples;
-            let outcome = if staged_frames + (take_samples / channels) as u64 == self.segment_frames
+            let outcome = if staged_frames.saturating_add((take_samples / channels) as u64)
+                >= self.segment_frames
             {
                 // Rotation syncs the part itself before reading it.
                 self.rotate(role, zero_boundary())
@@ -423,6 +456,7 @@ impl<F: DurableFs> SpoolStore<F> {
     /// already replaced by silence, and no buffer was rejected for its format.
     pub fn gaps_recovered(&self) -> bool {
         !self.format_rejected
+            && !self.stopped
             && [TrackRole::Microphone, TrackRole::System]
                 .into_iter()
                 .all(|role| !self.rotation_pending(role))
@@ -448,22 +482,37 @@ impl<F: DurableFs> SpoolStore<F> {
         let state = DiskBudget::new(provider.free_bytes()?).state();
         match state {
             DiskBudgetState::Healthy => {}
-            DiskBudgetState::Warning => self
-                .disk_warnings
-                .push("recording disk space is below 5 GiB".into()),
+            DiskBudgetState::Warning => {
+                const MSG: &str = "recording disk space is below 5 GiB";
+                if self.disk_warnings.last().map(String::as_str) != Some(MSG) {
+                    self.disk_warnings.push(MSG.into());
+                }
+            }
             DiskBudgetState::Stop => {
-                self.disk_warnings
-                    .push("recording disk space is below 512 MiB; stopping safely".into());
+                // Latch stopped before rotating so an ENOSPC during rotation
+                // can never allow subsequent appends to keep writing.
+                self.stopped = true;
+                const MSG: &str = "recording disk space is below 512 MiB; stopping safely";
+                if self.disk_warnings.last().map(String::as_str) != Some(MSG) {
+                    self.disk_warnings.push(MSG.into());
+                }
+                let mut first_error = None;
                 for role in [TrackRole::Microphone, TrackRole::System] {
-                    self.rotate(
+                    if let Err(error) = self.rotate(
                         role,
                         SegmentBoundary {
                             start: TimestampNs(0),
                             end: TimestampNs(0),
                         },
-                    )?;
+                    ) {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
                 }
-                self.stopped = true;
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
             }
         }
         Ok(state)
@@ -493,16 +542,35 @@ impl<F: DurableFs> SpoolStore<F> {
         let encoded = self.root.join(format!("{filename}.tmp"));
         let bytes = match self.parts.get(&role) {
             Some(PartState::Encoded { bytes } | PartState::Renamed { bytes, .. }) => *bytes,
-            Some(PartState::Staging(_)) | None => {
-                // Close the staging writer before the part is read. Each append is
-                // written straight through, so nothing is left buffered.
-                self.parts.remove(&role);
-                if !part.exists() {
+            Some(PartState::Staging(_) | PartState::Rotating) | None => {
+                // Close the staging writer before the part is read and mark the
+                // track as `Rotating` so any pre-encode failure stays pending
+                // and obeys `rotation_retry_frames`.
+                self.parts.insert(role, PartState::Rotating);
+                let meta = match fs::metadata(&part) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        self.parts.remove(&role);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                // A 0-sample (header-only 9-byte) or torn (<9-byte) `.part` has
+                // no audio frames; encoding an empty stream produces an invalid
+                // FLAC that bricks sealing and crash recovery.
+                if meta.len() <= PCM_HEADER_LEN as u64 {
+                    let _ = fs::remove_file(&part);
+                    self.parts.remove(&role);
                     return Ok(());
                 }
                 // The staging PCM is durable before it is finalised into a standard FLAC stream.
                 self.fs.sync_file(&part)?;
                 let (sample_rate_hz, channels, samples) = read_staged_pcm(&part)?;
+                if samples.is_empty() {
+                    let _ = fs::remove_file(&part);
+                    self.parts.remove(&role);
+                    return Ok(());
+                }
                 let flac = encode_flac(&samples, sample_rate_hz, channels)?;
                 // The durable PCM part is kept until the commit; the FLAC stream goes
                 // to its own private file. Published files are never opened for writing.
@@ -512,7 +580,8 @@ impl<F: DurableFs> SpoolStore<F> {
                 bytes
             }
         };
-        // Finalize FLAC -> fsync file -> rename -> fsync directory -> journal append+fsync.
+        // Finalize FLAC -> fsync file -> rename -> fsync directory -> journal append+fsync
+        // -> fsync directory if journal.ndjson was newly created.
         if matches!(self.parts.get(&role), Some(PartState::Encoded { .. })) {
             // A rename that took effect but reported an error leaves only the final file.
             if encoded.exists() || !final_path.exists() {
@@ -551,6 +620,10 @@ impl<F: DurableFs> SpoolStore<F> {
             );
         }
         self.fs.sync_file(&journal)?;
+        if !self.journal_dir_synced {
+            self.fs.sync_dir(&self.root)?;
+            self.journal_dir_synced = true;
+        }
         // Committed: the next append for this track opens a fresh writer on the next index.
         self.parts.remove(&role);
         self.published.insert(filename);
@@ -569,11 +642,14 @@ impl<F: DurableFs> SpoolStore<F> {
         let len = match self.journal_repair_len {
             Some(len) => {
                 // Cut exactly to the last complete line; earlier commits are kept.
-                let file = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(journal)?;
+                let mut options = OpenOptions::new();
+                options.create(true).truncate(false).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600);
+                }
+                let file = options.open(journal)?;
                 file.set_len(len)?;
                 file.sync_all()?;
                 self.journal_repair_len = None;
@@ -637,7 +713,7 @@ impl<F: DurableFs> SpoolStore<F> {
         let path = self.part_path(role);
         match self.parts.get(&role) {
             // The segment is being published; PCM would corrupt it or reuse its index.
-            Some(PartState::Encoded { .. } | PartState::Renamed { .. }) => {
+            Some(PartState::Rotating | PartState::Encoded { .. } | PartState::Renamed { .. }) => {
                 return Err(StorageError::InvalidSegment(path.display().to_string()))
             }
             Some(PartState::Staging(writer)) if writer.channels != buffer.channels => {
@@ -697,6 +773,29 @@ impl<F: DurableFs> SpoolStore<F> {
     }
 }
 
+fn create_private_spool_dir(spool_root: &Path, conv_root: &Path) -> io::Result<()> {
+    fs::create_dir_all(spool_root)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    match builder.create(conv_root) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(conv_root, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Opens the staging part for appends. A new part gets the `PCM0` header; a
 /// part left by an earlier failed rotation is resumed only if its header
 /// matches the buffer format and it holds whole frames.
@@ -705,9 +804,20 @@ fn open_part(path: &Path, buffer: &CanonicalPcmBuffer) -> Result<PartWriter, Sto
     header.extend_from_slice(b"PCM0");
     header.extend_from_slice(&buffer.sample_rate_hz.to_le_bytes());
     header.push(buffer.channels);
-    match OpenOptions::new().append(true).create_new(true).open(path) {
+    let mut create_options = OpenOptions::new();
+    create_options.append(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        create_options.mode(0o600);
+    }
+    match create_options.open(path) {
         Ok(mut file) => {
-            file.write_all(&header)?;
+            if let Err(error) = file.write_all(&header) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(error.into());
+            }
             Ok(PartWriter {
                 file,
                 channels: buffer.channels,
@@ -762,15 +872,15 @@ fn validate_format(role: TrackRole, buffer: &CanonicalPcmBuffer) -> Result<(), S
 
 fn read_staged_pcm(path: &Path) -> Result<(u32, u8, Vec<i16>), StorageError> {
     let bytes = fs::read(path)?;
-    if bytes.len() < 9 || &bytes[..4] != b"PCM0" {
+    if bytes.len() < PCM_HEADER_LEN || &bytes[..4] != b"PCM0" {
         return Err(StorageError::InvalidSegment(path.display().to_string()));
     }
     let sample_rate_hz = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let channels = bytes[8];
-    if channels == 0 || (bytes.len() - 9) % 2 != 0 {
+    if channels == 0 || (bytes.len() - PCM_HEADER_LEN) % (2 * usize::from(channels)) != 0 {
         return Err(StorageError::InvalidSegment(path.display().to_string()));
     }
-    let samples = bytes[9..]
+    let samples = bytes[PCM_HEADER_LEN..]
         .chunks_exact(2)
         .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
         .collect();
@@ -782,6 +892,11 @@ fn encode_flac(
     sample_rate_hz: u32,
     channels: u8,
 ) -> Result<Vec<u8>, StorageError> {
+    if channels == 0 || samples.is_empty() {
+        return Err(StorageError::Encode(
+            "cannot encode empty PCM stream".into(),
+        ));
+    }
     if samples.len() % usize::from(channels) != 0 {
         return Err(StorageError::Encode(
             "sample count is not interleaved by channel".into(),

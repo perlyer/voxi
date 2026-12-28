@@ -86,6 +86,18 @@
       overflow-x: hidden;
     }
     a { color: inherit; }
+    a:focus-visible, button:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
     code, pre { font-family: var(--font-mono); }
     .wrap { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 24px; }
 
@@ -476,7 +488,7 @@
           <div class="dl-card">
             <img class="dl-icon" src="./assets/os-macos.svg" width="42" height="42" alt="macOS Apple Silicon" />
             <h3>macOS</h3>
-            <div class="dl-arch">Apple Silicon (M1–M4)</div>
+            <div class="dl-arch">Apple Silicon (M1–M4) · macOS 15+</div>
             <a class="dl-main" href="https://github.com/perlyer/voxi/releases/download/v0.5.2/Voxi_0.5.2_aarch64.dmg">.dmg (aarch64)</a>
             <div class="dl-alts" data-i18n="dl_mac_note">Built-in Metal GGUF engine + optional Apple Intelligence (macOS 26+)</div>
           </div>
@@ -567,7 +579,6 @@
     (function () {
       var slides = {
         hero: {
-          src: "./assets/hero.png",
           altEn: "Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription",
           altRu: "Приложение Voxi с двухдорожечной волной, фильтрами спикеров и локальной транскрибацией",
           titleEn: "Transcript & Playback",
@@ -576,7 +587,6 @@
           descRu: "Синхронное воспроизведение FLAC-дорожек You / Other, цветная волна спикеров, скорость 1×–2×, метки скриншотов на шкале и фильтры спикеров в один клик."
         },
         recording: {
-          src: "./assets/recording.png",
           altEn: "Voxi dual-track live recording view with quick screenshot and annotation controls",
           altRu: "Живая запись звонка в Voxi с двумя волнами и панелью быстрых скриншотов",
           titleEn: "Live Call Capture",
@@ -585,7 +595,6 @@
           descRu: "Отказоустойчивая запись FLAC в реальном времени с двумя волнами, живым транскриптом и мгновенными кнопками скриншота и аннотации."
         },
         visuals: {
-          src: "./assets/visuals.png",
           altEn: "Voxi Screen tab showing annotated screenshots aligned to transcript timestamps and filmstrip",
           altRu: "Вкладка Screen в Voxi со скриншотами, привязанными к таймкодам транскрипта",
           titleEn: "Screen Tab & Annotations",
@@ -594,7 +603,6 @@
           descRu: "Ключевые слайды, привязанные к репликам и OCR, с лентой миниатюр, зумом (100%–500%), стрелками, заметками и необратимым размытием."
         },
         settings: {
-          src: "./assets/settings.png",
           altEn: "Voxi Universal GGUF Speech Engine settings with 15 curated models and RAM auto-unload",
           altRu: "Настройки встроенного движка Universal GGUF в Voxi с 15 моделями и автовыгрузкой из ОЗУ",
           titleEn: "Universal GGUF Engine",
@@ -603,7 +611,6 @@
           descRu: "15 проверенных по SHA-256 моделей (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo), загрузка своих .gguf и автовыгрузка из RAM/VRAM."
         },
         graph: {
-          src: "./assets/graph.png",
           altEn: "Interactive Knowledge Graph connecting calls, projects, people, and topics",
           altRu: "Интерактивный граф знаний, связывающий звонки, проекты, людей и темы",
           titleEn: "Knowledge Graph & Batch AI",

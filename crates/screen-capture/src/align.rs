@@ -1,8 +1,9 @@
 use std::{
     collections::HashSet,
     fs,
-    io::Cursor,
-    path::Path,
+    io::{Cursor, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -12,9 +13,10 @@ use voxi_domain::{
     ScreenshotsV1, TranscriptTurn,
 };
 
+#[cfg(test)]
+use crate::session::CapturedVisualSession;
 use crate::{
-    ocr::recognize_text_from_jpeg,
-    session::{CapturedVisualSession, SpoolVisualFrame},
+    ocr::recognize_text_from_jpeg, render::flatten_annotated_jpeg, session::SpoolVisualFrame,
     ScreenCaptureSettings, VadSpeechMarker,
 };
 
@@ -222,6 +224,7 @@ struct ScoredCandidate {
 }
 
 /// Stage 2 post-call alignment, scoring, NMS promotion, optional OCR, and filmstrip generation.
+#[cfg(test)]
 pub fn finalize_visual_session(
     conversation_id: ConversationId,
     session: &CapturedVisualSession,
@@ -343,6 +346,63 @@ pub fn finalize_visual_session(
     })
 }
 
+fn safe_visual_file_name(entry: &ScreenshotEntry) -> String {
+    let fallback = || format!("{}.jpg", entry.id);
+    let mut comps = Path::new(&entry.relative_path).components();
+    let (Some(Component::Normal(dir)), Some(Component::Normal(file)), None) =
+        (comps.next(), comps.next(), comps.next())
+    else {
+        return fallback();
+    };
+    if dir != "screenshots" && dir != "filmstrip" {
+        return fallback();
+    }
+    let name = file.to_string_lossy();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return fallback();
+    }
+    name.into_owned()
+}
+
+/// Resolves a `ScreenshotEntry::relative_path` strictly under `recording_dir/{screenshots,filmstrip}/<file>`,
+/// rejecting traversal components, unexpected subdirs, and symlinks on either the directory or file.
+fn resolve_confined_visual_file(recording_dir: &Path, relative_path: &str) -> Option<PathBuf> {
+    let mut comps = Path::new(relative_path).components();
+    let (Some(Component::Normal(dir)), Some(Component::Normal(file)), None) =
+        (comps.next(), comps.next(), comps.next())
+    else {
+        return None;
+    };
+    if dir != "screenshots" && dir != "filmstrip" {
+        return None;
+    }
+    let sub_dir = recording_dir.join(dir);
+    let dir_meta = fs::symlink_metadata(&sub_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    let full = sub_dir.join(file);
+    let file_meta = fs::symlink_metadata(&full).ok()?;
+    if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+        return None;
+    }
+    Some(full)
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn ocr_bytes_for_entry(entry: &ScreenshotEntry, raw_bytes: &[u8]) -> Option<Vec<u8>> {
+    if entry.annotations.has_redaction() {
+        flatten_annotated_jpeg(raw_bytes, &entry.annotations, None, 90).ok()
+    } else {
+        Some(raw_bytes.to_vec())
+    }
+}
+
 /// Stage 2 alignment & pruning operating directly on a finalized recording directory's
 /// `screenshots.json`. Runs right after transcription (live finish, post-call, or re-transcribe),
 /// promotes high-signal / deictic / manual / annotated frames into `screenshots/`, downscales
@@ -356,6 +416,9 @@ pub fn align_and_prune_recording_dir(
     settings: &ScreenCaptureSettings,
 ) -> Result<Option<AlignmentResult>, String> {
     let json_path = recording_dir.join("screenshots.json");
+    if is_symlink_path(&json_path) {
+        return Err("Refusing to read symlinked screenshots.json".to_owned());
+    }
     let Ok(raw) = fs::read(&json_path) else {
         return Ok(None);
     };
@@ -379,10 +442,7 @@ pub fn align_and_prune_recording_dir(
             } else {
                 entry.intervals.clone()
             },
-            file_name: Path::new(&entry.relative_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}.jpg", entry.id)),
+            file_name: safe_visual_file_name(entry),
             width: entry.width,
             height: entry.height,
             dhash64: 0,
@@ -398,11 +458,14 @@ pub fn align_and_prune_recording_dir(
 
     let mut candidates = score_frames(&spool_like, turns, vad_markers);
 
-    // Preserve pre-existing OCR or run native OS OCR on top candidates (capped at 30).
+    // Preserve pre-existing OCR only for unredacted entries; redacted entries must never retain
+    // pre-redaction OCR text and must be re-OCR'd from flattened/redacted pixels.
     for (idx, item) in doc.items.iter().enumerate() {
         candidates[idx].dismissed = item.status == ScreenshotStatus::Dismissed;
-        if let Some(existing_ocr) = item.ocr_text.as_deref() {
-            candidates[idx].ocr_text = Some(existing_ocr.to_owned());
+        if !item.annotations.has_redaction() {
+            if let Some(existing_ocr) = item.ocr_text.as_deref() {
+                candidates[idx].ocr_text = Some(existing_ocr.to_owned());
+            }
         }
     }
     if settings.ocr_enabled {
@@ -415,10 +478,16 @@ pub fn align_and_prune_recording_dir(
         });
         for idx in order.into_iter().take(OCR_CANDIDATE_CAP) {
             if candidates[idx].ocr_text.is_none() {
-                let img_path = recording_dir.join(&doc.items[idx].relative_path);
-                if let Ok(bytes) = fs::read(&img_path) {
-                    if let Ok(Some(text)) = recognize_text_from_jpeg(&bytes) {
-                        candidates[idx].ocr_text = Some(text);
+                let entry = &doc.items[idx];
+                if let Some(img_path) =
+                    resolve_confined_visual_file(recording_dir, &entry.relative_path)
+                {
+                    if let Ok(raw_bytes) = fs::read(&img_path) {
+                        if let Some(ocr_bytes) = ocr_bytes_for_entry(entry, &raw_bytes) {
+                            if let Ok(Some(text)) = recognize_text_from_jpeg(&ocr_bytes) {
+                                candidates[idx].ocr_text = Some(text);
+                            }
+                        }
                     }
                 }
             }
@@ -438,6 +507,9 @@ pub fn align_and_prune_recording_dir(
     let promoted_indices = select_promoted_indices(&candidates, turns);
     let screenshots_dir = recording_dir.join("screenshots");
     let filmstrip_dir = recording_dir.join("filmstrip");
+    if is_symlink_path(&screenshots_dir) || is_symlink_path(&filmstrip_dir) {
+        return Err("Refusing to write into symlinked screenshot directory".to_owned());
+    }
     fs::create_dir_all(&screenshots_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&filmstrip_dir).map_err(|e| e.to_string())?;
 
@@ -448,7 +520,7 @@ pub fn align_and_prune_recording_dir(
         let cand = &candidates[idx];
         entry.linked_turn_index = cand.linked_turn_index;
         entry.score_bps = (cand.final_score * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
-        if cand.ocr_text.is_some() {
+        if entry.annotations.has_redaction() || cand.ocr_text.is_some() {
             entry.ocr_text = cand.ocr_text.clone();
         }
         if entry.status == ScreenshotStatus::Dismissed {
@@ -460,45 +532,56 @@ pub fn align_and_prune_recording_dir(
             || !entry.annotations.items.is_empty()
             || promoted_indices.contains(&idx);
 
-        let file_name = Path::new(&entry.relative_path)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("{}.jpg", entry.id));
+        let file_name = safe_visual_file_name(entry);
+        let confined_cur_src = resolve_confined_visual_file(recording_dir, &entry.relative_path);
 
         if is_promoted {
             promoted_count += 1;
             let full_dst = screenshots_dir.join(&file_name);
-            let cur_src = recording_dir.join(&entry.relative_path);
-            if cur_src != full_dst && cur_src.is_file() && !full_dst.is_file() {
-                let _ = fs::copy(&cur_src, &full_dst);
-            }
-            if full_dst.is_file() {
-                entry.relative_path = format!("screenshots/{file_name}");
-                entry.filmstrip_path = None;
+            if !is_symlink_path(&full_dst) {
+                if let Some(cur_src) = confined_cur_src {
+                    if cur_src != full_dst && !full_dst.is_file() {
+                        let _ = fs::copy(&cur_src, &full_dst);
+                    }
+                }
+                if fs::symlink_metadata(&full_dst)
+                    .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                    .unwrap_or(false)
+                {
+                    entry.relative_path = format!("screenshots/{file_name}");
+                    entry.filmstrip_path = None;
+                }
             }
             entry.status = ScreenshotStatus::Promoted;
         } else {
             filmstrip_count += 1;
             let film_dst = filmstrip_dir.join(&file_name);
             let full_src = screenshots_dir.join(&file_name);
-            let cur_src = recording_dir.join(&entry.relative_path);
-            let src_for_thumb = if full_src.is_file() {
-                full_src.clone()
+            let full_src_regular = fs::symlink_metadata(&full_src)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false);
+            let src_for_thumb = if full_src_regular {
+                Some(full_src.clone())
             } else {
-                cur_src
+                confined_cur_src
             };
-            if !film_dst.is_file() && src_for_thumb.is_file() {
-                if let Ok(bytes) = fs::read(&src_for_thumb) {
-                    if let Ok((thumb, tw, th)) = downscale_jpeg_for_filmstrip(&bytes) {
-                        if fs::write(&film_dst, thumb).is_ok() {
-                            entry.width = tw;
-                            entry.height = th;
+            if !is_symlink_path(&film_dst) && !film_dst.is_file() {
+                if let Some(src_path) = src_for_thumb {
+                    if let Ok(bytes) = fs::read(&src_path) {
+                        if let Ok((thumb, tw, th)) = downscale_jpeg_for_filmstrip(&bytes) {
+                            if fs::write(&film_dst, thumb).is_ok() {
+                                entry.width = tw;
+                                entry.height = th;
+                            }
                         }
                     }
                 }
             }
-            if film_dst.is_file() {
-                if full_src.is_file() {
+            if fs::symlink_metadata(&film_dst)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false)
+            {
+                if full_src_regular {
                     let _ = fs::remove_file(&full_src);
                 }
                 let rel = format!("filmstrip/{file_name}");
@@ -515,96 +598,6 @@ pub fn align_and_prune_recording_dir(
         promoted_count,
         filmstrip_count,
     }))
-}
-
-/// Re-aligns existing `ScreenshotsV1` entries when re-transcribing, preserving user pins,
-/// captions, annotations, and OCR text.
-pub fn realign_existing_screenshots(
-    doc: &mut ScreenshotsV1,
-    turns: &[TranscriptTurn],
-    recording_dir: &Path,
-) -> Result<(), String> {
-    if doc.items.is_empty() {
-        return Ok(());
-    }
-
-    let mut spool_like = Vec::with_capacity(doc.items.len());
-    for entry in &doc.items {
-        spool_like.push(SpoolVisualFrame {
-            id: entry.id.clone(),
-            timestamp_ms: entry.timestamp_ms,
-            end_timestamp_ms: entry.end_timestamp_ms,
-            intervals: if entry.intervals.is_empty() {
-                vec![ScreenshotInterval {
-                    start_ms: entry.timestamp_ms,
-                    end_ms: entry.end_timestamp_ms,
-                }]
-            } else {
-                entry.intervals.clone()
-            },
-            file_name: Path::new(&entry.relative_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}.jpg", entry.id)),
-            width: entry.width,
-            height: entry.height,
-            dhash64: 0,
-            dirty_ratio: 0.3,
-            app_name: entry.app_name.clone(),
-            window_title: entry.window_title.clone(),
-            trigger: entry.trigger,
-            pinned: entry.pinned,
-            caption: entry.caption.clone(),
-            annotations: entry.annotations.clone(),
-        });
-    }
-
-    let mut scored = score_frames(&spool_like, turns, &[]);
-    for (idx, item) in doc.items.iter().enumerate() {
-        if let Some(ocr) = item.ocr_text.as_deref() {
-            let matching: Vec<&TranscriptTurn> = turns
-                .iter()
-                .filter(|t| intervals_overlap_turn(&spool_like[idx].intervals, t))
-                .collect();
-            let boost = ocr_lexical_overlap(ocr, &matching);
-            scored[idx].final_score = (scored[idx].base_score + boost).clamp(0.0, 1.0);
-        }
-    }
-
-    let promoted = select_promoted_indices(&scored, turns);
-    let screenshots_dir = recording_dir.join("screenshots");
-    fs::create_dir_all(&screenshots_dir).map_err(|e| e.to_string())?;
-
-    for (idx, entry) in doc.items.iter_mut().enumerate() {
-        entry.linked_turn_index = scored[idx].linked_turn_index;
-        entry.score_bps = (scored[idx].final_score * 10_000.0)
-            .round()
-            .clamp(0.0, 10_000.0) as u16;
-
-        if entry.status == ScreenshotStatus::Dismissed {
-            continue;
-        }
-        let should_promote = entry.pinned
-            || entry.trigger == ScreenshotTrigger::Manual
-            || !entry.annotations.items.is_empty()
-            || promoted.contains(&idx);
-        if should_promote && entry.status != ScreenshotStatus::Promoted {
-            let src = recording_dir.join(&entry.relative_path);
-            let fname = Path::new(&entry.relative_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}.jpg", entry.id));
-            let dst = screenshots_dir.join(&fname);
-            if src.is_file() && !dst.is_file() {
-                let _ = fs::copy(&src, &dst);
-            }
-            if dst.is_file() {
-                entry.relative_path = format!("screenshots/{fname}");
-                entry.status = ScreenshotStatus::Promoted;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn score_frames(
@@ -789,7 +782,8 @@ fn downscale_jpeg_for_filmstrip(src_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32),
 
 /// Prunes expired filmstrip caches (older than `retention_days`) and enforces global
 /// `disk_budget_mb` by deleting oldest filmstrip folders first. Never deletes promoted/pinned
-/// screenshots in `screenshots/`.
+/// screenshots in `screenshots/`. Updates `screenshots.json` atomically when a recording's
+/// `filmstrip/` folder is removed so deleted filmstrip-only entries do not 404 in the UI.
 pub fn prune_filmstrip_storage(
     recordings_root: &Path,
     retention_days: u16,
@@ -802,23 +796,27 @@ pub fn prune_filmstrip_storage(
     let ttl = Duration::from_secs(u64::from(retention_days.max(1)) * 86_400);
     let mut reclaimed = 0u64;
     let mut total_visual_bytes = 0u64;
-    let mut filmstrip_dirs: Vec<(SystemTime, std::path::PathBuf, u64)> = Vec::new();
+    let mut filmstrip_dirs: Vec<(SystemTime, PathBuf, PathBuf, u64)> = Vec::new();
 
     for entry in entries.filter_map(Result::ok) {
         let rec_dir = entry.path();
-        if !rec_dir.is_dir() {
+        let Ok(rec_meta) = fs::symlink_metadata(&rec_dir) else {
+            continue;
+        };
+        if rec_meta.file_type().is_symlink() || !rec_meta.file_type().is_dir() {
             continue;
         }
         total_visual_bytes =
             total_visual_bytes.saturating_add(dir_bytes(&rec_dir.join("screenshots")));
 
         let film_dir = rec_dir.join("filmstrip");
-        if !film_dir.is_dir() {
+        let Ok(film_meta) = fs::symlink_metadata(&film_dir) else {
+            continue;
+        };
+        if film_meta.file_type().is_symlink() || !film_meta.file_type().is_dir() {
             continue;
         }
-        let mtime = fs::metadata(&film_dir)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mtime = film_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let size = dir_bytes(&film_dir);
         let expired = now
             .duration_since(mtime)
@@ -826,22 +824,24 @@ pub fn prune_filmstrip_storage(
             .unwrap_or(false);
         if expired {
             if fs::remove_dir_all(&film_dir).is_ok() {
+                reconcile_pruned_filmstrip_json(&rec_dir);
                 reclaimed = reclaimed.saturating_add(size);
             }
         } else {
             total_visual_bytes = total_visual_bytes.saturating_add(size);
-            filmstrip_dirs.push((mtime, film_dir, size));
+            filmstrip_dirs.push((mtime, rec_dir, film_dir, size));
         }
     }
 
     let budget_bytes = u64::from(disk_budget_mb.max(50)) * 1024 * 1024;
     if total_visual_bytes > budget_bytes {
-        filmstrip_dirs.sort_by_key(|(mtime, _, _)| *mtime);
-        for (_, film_dir, size) in filmstrip_dirs {
+        filmstrip_dirs.sort_by_key(|(mtime, _, _, _)| *mtime);
+        for (_, rec_dir, film_dir, size) in filmstrip_dirs {
             if total_visual_bytes <= budget_bytes {
                 break;
             }
             if fs::remove_dir_all(&film_dir).is_ok() {
+                reconcile_pruned_filmstrip_json(&rec_dir);
                 total_visual_bytes = total_visual_bytes.saturating_sub(size);
                 reclaimed = reclaimed.saturating_add(size);
             }
@@ -851,14 +851,84 @@ pub fn prune_filmstrip_storage(
     reclaimed
 }
 
+fn reconcile_pruned_filmstrip_json(rec_dir: &Path) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let json_path = rec_dir.join("screenshots.json");
+    let Ok(meta) = fs::symlink_metadata(&json_path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read(&json_path) else {
+        return;
+    };
+    let Ok(mut doc) = serde_json::from_slice::<ScreenshotsV1>(&raw) else {
+        return;
+    };
+    let prev_len = doc.items.len();
+    let mut changed = false;
+    doc.items
+        .retain(|item| !item.relative_path.starts_with("filmstrip/"));
+    if doc.items.len() != prev_len {
+        changed = true;
+    }
+    for item in &mut doc.items {
+        if item.filmstrip_path.is_some() {
+            item.filmstrip_path = None;
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    let Ok(serialized) = serde_json::to_string_pretty(&doc) else {
+        return;
+    };
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = rec_dir.join(format!(
+        "screenshots.json.{}.{seq}.part",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &json_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn dir_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
     };
     entries
         .filter_map(Result::ok)
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() || !ft.is_file() {
+                return None;
+            }
+            e.metadata().ok()
+        })
         .map(|m| m.len())
         .sum()
 }
@@ -1047,5 +1117,169 @@ mod tests {
         assert_eq!(reclaimed, 0);
         assert!(conv_dir.join("screenshots/kept.jpg").is_file());
         assert!(conv_dir.join("filmstrip/old.jpg").is_file());
+    }
+
+    #[test]
+    fn align_and_prune_rejects_symlink_and_clears_stale_redacted_ocr() {
+        let rec = tempfile::tempdir().unwrap();
+        let shots = rec.path().join("screenshots");
+        fs::create_dir_all(&shots).unwrap();
+        let rgba = vec![240u8; 64 * 64 * 4];
+        let jpg = encode_rgba_to_jpeg(&rgba, 64, 64, 85).unwrap();
+        fs::write(shots.join("s_1000.jpg"), &jpg).unwrap();
+
+        let outside = rec.path().join("secret.jpg");
+        fs::write(&outside, &jpg).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, shots.join("link.jpg")).unwrap();
+
+        assert!(resolve_confined_visual_file(rec.path(), "screenshots/s_1000.jpg").is_some());
+        assert!(resolve_confined_visual_file(rec.path(), "../secret.jpg").is_none());
+        assert!(resolve_confined_visual_file(rec.path(), "other/s_1000.jpg").is_none());
+        #[cfg(unix)]
+        assert!(resolve_confined_visual_file(rec.path(), "screenshots/link.jpg").is_none());
+
+        let redacted_annotations = AnnotationsV1 {
+            schema_version: 1,
+            items: vec![voxi_domain::AnnotationItem::Redact {
+                id: "r1".to_owned(),
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+                style: voxi_domain::RedactStyle::Solid,
+            }],
+        };
+        let flattened = ocr_bytes_for_entry(
+            &ScreenshotEntry {
+                id: "s_1000".to_owned(),
+                timestamp_ms: 1000,
+                end_timestamp_ms: 2000,
+                intervals: vec![],
+                relative_path: "screenshots/s_1000.jpg".to_owned(),
+                filmstrip_path: None,
+                width: 64,
+                height: 64,
+                app_name: None,
+                window_title: None,
+                trigger: ScreenshotTrigger::Manual,
+                status: ScreenshotStatus::Promoted,
+                score_bps: 0,
+                pinned: true,
+                caption: None,
+                ocr_text: Some("TOP SECRET PASSWORD".to_owned()),
+                linked_turn_index: None,
+                annotations: redacted_annotations.clone(),
+            },
+            &jpg,
+        )
+        .unwrap();
+        let decoded = image::load_from_memory(&flattened).unwrap().to_rgba8();
+        assert!(decoded.get_pixel(32, 32).0[0] < 30);
+
+        let conv_id = ConversationId::new();
+        let doc = ScreenshotsV1::new(
+            conv_id,
+            vec![ScreenshotEntry {
+                id: "s_1000".to_owned(),
+                timestamp_ms: 1000,
+                end_timestamp_ms: 2000,
+                intervals: vec![],
+                relative_path: "screenshots/s_1000.jpg".to_owned(),
+                filmstrip_path: None,
+                width: 64,
+                height: 64,
+                app_name: None,
+                window_title: None,
+                trigger: ScreenshotTrigger::Manual,
+                status: ScreenshotStatus::Promoted,
+                score_bps: 0,
+                pinned: true,
+                caption: None,
+                ocr_text: Some("TOP SECRET PASSWORD".to_owned()),
+                linked_turn_index: None,
+                annotations: redacted_annotations,
+            }],
+        );
+        fs::write(
+            rec.path().join("screenshots.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let settings = ScreenCaptureSettings {
+            ocr_enabled: false,
+            ..Default::default()
+        };
+        let aligned = align_and_prune_recording_dir(conv_id, rec.path(), &[], &[], &settings)
+            .unwrap()
+            .unwrap();
+        assert_eq!(aligned.screenshots.items[0].ocr_text, None);
+    }
+
+    #[test]
+    fn reconcile_pruned_filmstrip_removes_dangling_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let conv_dir = root.path().join("conv-prune");
+        fs::create_dir_all(conv_dir.join("screenshots")).unwrap();
+        fs::create_dir_all(conv_dir.join("filmstrip")).unwrap();
+        let conv_id = ConversationId::new();
+        let doc = ScreenshotsV1::new(
+            conv_id,
+            vec![
+                ScreenshotEntry {
+                    id: "s_keep".to_owned(),
+                    timestamp_ms: 1000,
+                    end_timestamp_ms: 2000,
+                    intervals: vec![],
+                    relative_path: "screenshots/s_keep.jpg".to_owned(),
+                    filmstrip_path: Some("filmstrip/s_keep.jpg".to_owned()),
+                    width: 64,
+                    height: 64,
+                    app_name: None,
+                    window_title: None,
+                    trigger: ScreenshotTrigger::Manual,
+                    status: ScreenshotStatus::Promoted,
+                    score_bps: 1000,
+                    pinned: true,
+                    caption: None,
+                    ocr_text: None,
+                    linked_turn_index: None,
+                    annotations: AnnotationsV1::default(),
+                },
+                ScreenshotEntry {
+                    id: "s_drop".to_owned(),
+                    timestamp_ms: 3000,
+                    end_timestamp_ms: 4000,
+                    intervals: vec![],
+                    relative_path: "filmstrip/s_drop.jpg".to_owned(),
+                    filmstrip_path: Some("filmstrip/s_drop.jpg".to_owned()),
+                    width: 64,
+                    height: 64,
+                    app_name: None,
+                    window_title: None,
+                    trigger: ScreenshotTrigger::Auto,
+                    status: ScreenshotStatus::Filmstrip,
+                    score_bps: 100,
+                    pinned: false,
+                    caption: None,
+                    ocr_text: None,
+                    linked_turn_index: None,
+                    annotations: AnnotationsV1::default(),
+                },
+            ],
+        );
+        fs::write(
+            conv_dir.join("screenshots.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+
+        reconcile_pruned_filmstrip_json(&conv_dir);
+        let updated: ScreenshotsV1 =
+            serde_json::from_slice(&fs::read(conv_dir.join("screenshots.json")).unwrap()).unwrap();
+        assert_eq!(updated.items.len(), 1);
+        assert_eq!(updated.items[0].id, "s_keep");
+        assert_eq!(updated.items[0].filmstrip_path, None);
     }
 }

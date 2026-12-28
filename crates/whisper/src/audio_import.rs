@@ -1,4 +1,11 @@
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 use flacenc::{
     bitsink::ByteSink, component::BitRepr, config::Encoder as FlacConfig, error::Verify,
@@ -10,6 +17,11 @@ use symphonia::core::{
     formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
 };
 
+const MIN_VALID_SAMPLE_RATE: u32 = 4_000;
+const MAX_VALID_SAMPLE_RATE: u32 = 384_000;
+const MAX_FFMPEG_PCM_BYTES: usize = 1024 * 1024 * 1024;
+const FFMPEG_DECODE_TIMEOUT: Duration = Duration::from_secs(180);
+
 #[derive(Clone, Debug)]
 pub struct DecodedAudioImport {
     pub pcm_48k_mono: Vec<f32>,
@@ -17,9 +29,22 @@ pub struct DecodedAudioImport {
     pub duration_ms: u64,
 }
 
-/// Decodes any common audio/video file (`.mp3`, `.m4a`, `.mp4`, `.wav`, `.flac`, `.ogg`, `.aiff`)
-/// into mono 48 kHz (for native Voxi FLAC storage/playback) and mono 16 kHz (for ASR).
+/// Decodes common audio/video files (`.mp3`, `.m4a`, `.mp4`, `.wav`, `.flac`, `.ogg`, `.aiff`,
+/// `.aac`, `.mov`, and `.webm`/`.opus` via local `ffmpeg` fallback) into mono 48 kHz (for native
+/// Voxi FLAC storage/playback) and mono 16 kHz (for ASR).
 pub fn decode_audio_file(path: &Path) -> Result<DecodedAudioImport, String> {
+    match decode_with_symphonia(path) {
+        Ok(decoded) => Ok(decoded),
+        Err(symphonia_err) => {
+            if !path.is_file() {
+                return Err(symphonia_err);
+            }
+            decode_with_ffmpeg(path, &symphonia_err)
+        }
+    }
+}
+
+fn decode_with_symphonia(path: &Path) -> Result<DecodedAudioImport, String> {
     let file = File::open(path).map_err(|e| format!("Open audio file: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -51,6 +76,11 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudioImport, String> {
         .codec_params
         .sample_rate
         .ok_or_else(|| "Unknown sample rate in audio file".to_owned())?;
+    if !(MIN_VALID_SAMPLE_RATE..=MAX_VALID_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(format!(
+            "Unsupported audio sample rate {sample_rate} Hz (expected {MIN_VALID_SAMPLE_RATE}..={MAX_VALID_SAMPLE_RATE} Hz)"
+        ));
+    }
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -116,6 +146,168 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudioImport, String> {
         .collect();
     let duration_ms = ((pcm_48k_mono.len() as u64) * 1_000) / 48_000;
 
+    Ok(DecodedAudioImport {
+        pcm_48k_mono,
+        pcm_16k_i16,
+        duration_ms,
+    })
+}
+
+fn safe_ffmpeg_input_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.to_string_lossy().starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn run_command_stdout_bounded(
+    mut cmd: Command,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, Result<String, io::ErrorKind>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Err(Err(e.kind())),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let overflowed_reader = std::sync::Arc::clone(&overflowed);
+
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let limit = max_stdout_bytes.saturating_add(1) as u64;
+            let _ = (&mut pipe).take(limit).read_to_end(&mut buf);
+            if buf.len() > max_stdout_bytes {
+                overflowed_reader.store(true, std::sync::atomic::Ordering::Release);
+                buf.truncate(max_stdout_bytes);
+            }
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if overflowed.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(Ok(format!(
+                "Decoded audio exceeds maximum allowed size ({} bytes)",
+                max_stdout_bytes
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(Ok(format!(
+                        "ffmpeg decode timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(Ok(format!("ffmpeg wait failed: {e}")));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+
+    if overflowed.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(Ok(format!(
+            "Decoded audio exceeds maximum allowed size ({} bytes)",
+            max_stdout_bytes
+        )));
+    }
+    if !status.success() {
+        let stderr_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        return Err(Ok(if stderr_msg.is_empty() {
+            format!("ffmpeg exited with {status}")
+        } else {
+            format!("ffmpeg decode failed: {stderr_msg}")
+        }));
+    }
+    Ok(stdout_bytes)
+}
+
+fn decode_with_ffmpeg(path: &Path, symphonia_err: &str) -> Result<DecodedAudioImport, String> {
+    let safe_path = safe_ffmpeg_input_path(path);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-v", "error", "-i"])
+        .arg(&safe_path)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let raw_bytes =
+        match run_command_stdout_bounded(cmd, MAX_FFMPEG_PCM_BYTES, FFMPEG_DECODE_TIMEOUT) {
+            Ok(bytes) => bytes,
+            Err(Err(io::ErrorKind::NotFound)) => {
+                let is_webm_opus = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("opus")
+                    });
+                if is_webm_opus {
+                    return Err("WebM/Opus import requires ffmpeg installed on PATH".to_owned());
+                }
+                return Err(symphonia_err.to_owned());
+            }
+            Err(Err(kind)) => {
+                return Err(format!("{symphonia_err} (ffmpeg launch failed: {kind:?})"));
+            }
+            Err(Ok(msg)) => {
+                return Err(msg);
+            }
+        };
+
+    let pcm_48k_mono: Vec<f32> = raw_bytes
+        .chunks_exact(4)
+        .map(|chunk| {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    if pcm_48k_mono.is_empty() {
+        return Err("Audio file contains no decodable samples".to_owned());
+    }
+    let pcm_16k_i16 = crate::vad::downsample_48k_to_16k_mono(&pcm_48k_mono, 1);
+    let duration_ms = ((pcm_48k_mono.len() as u64) * 1_000) / 48_000;
     Ok(DecodedAudioImport {
         pcm_48k_mono,
         pcm_16k_i16,
@@ -200,5 +392,60 @@ mod tests {
         let decoded = decode_audio_file(&flac_path).unwrap();
         assert!(decoded.duration_ms >= 950 && decoded.duration_ms <= 1050);
         assert!(decoded.pcm_16k_i16.len() >= 15_000 && decoded.pcm_16k_i16.len() <= 17_000);
+    }
+
+    #[test]
+    fn safe_ffmpeg_input_path_neutralizes_leading_dash() {
+        assert_eq!(
+            safe_ffmpeg_input_path(Path::new("-evil.opus")),
+            PathBuf::from("./-evil.opus")
+        );
+        assert_eq!(
+            safe_ffmpeg_input_path(Path::new("normal.webm")),
+            PathBuf::from("normal.webm")
+        );
+        assert_eq!(
+            safe_ffmpeg_input_path(Path::new("/abs/-dash.webm")),
+            PathBuf::from("/abs/-dash.webm")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_wav_sample_rate_before_resampling() {
+        let dir = TempDir::new().unwrap();
+        let wav_path = dir.path().join("tiny_rate.wav");
+        // Minimal valid 1-sample RIFF/WAVE with sample_rate = 1 Hz.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&1u32.to_le_bytes()); // 1 Hz (out of range!)
+        wav.extend_from_slice(&2u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&2u32.to_le_bytes());
+        wav.extend_from_slice(&0i16.to_le_bytes());
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let err = decode_with_symphonia(&wav_path).unwrap_err();
+        assert!(err.contains("sample rate"), "unexpected err: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_enforces_byte_cap_and_timeout() {
+        let mut big = Command::new("sh");
+        big.args(["-c", "head -c 2048 /dev/zero"]);
+        let err = run_command_stdout_bounded(big, 128, Duration::from_secs(2)).unwrap_err();
+        assert!(matches!(err, Ok(msg) if msg.contains("maximum allowed size")));
+
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 10"]);
+        let err = run_command_stdout_bounded(slow, 1024, Duration::from_millis(120)).unwrap_err();
+        assert!(matches!(err, Ok(msg) if msg.contains("timed out")));
     }
 }

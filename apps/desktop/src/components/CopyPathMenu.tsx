@@ -91,6 +91,7 @@ export function CopyPathMenu({
   const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       close();
     } else if (event.key === "ArrowDown") {
       event.preventDefault();

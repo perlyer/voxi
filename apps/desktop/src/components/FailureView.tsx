@@ -26,7 +26,7 @@ export function FailureView({
         <button
           type="button"
           className="btn btn--primary"
-          onClick={onNewRecording}
+          onClick={() => onNewRecording()}
           disabled={pending}
         >
           {s.newRecording}
@@ -34,7 +34,7 @@ export function FailureView({
         <button
           type="button"
           className="btn btn--ghost"
-          onClick={onOpenSettings}
+          onClick={() => onOpenSettings()}
         >
           {s.settings}
         </button>

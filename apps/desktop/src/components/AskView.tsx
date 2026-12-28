@@ -67,9 +67,6 @@ export function AskView({
   const [scopeMode, setScopeMode] = useState<"all" | "current">(
     initialScope === "current" && selectedRec ? "current" : "all",
   );
-  useEffect(() => {
-    setScopeMode(initialScope === "current" && selectedRec ? "current" : "all");
-  }, [initialScope, selectedRec?.conversation_id]);
   const [internalMessages, setInternalMessages] = useState<AskChatEntry[]>([]);
   const messages = controlledMessages ?? internalMessages;
   const setMessages = onMessagesChange ?? setInternalMessages;
@@ -79,6 +76,20 @@ export function AskView({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestSeqRef = useRef(0);
+  const scopeKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setScopeMode(initialScope === "current" && selectedRec ? "current" : "all");
+  }, [initialScope, selectedRec?.conversation_id]);
+
+  useEffect(() => {
+    const nextKey = `${scopeMode}:${selectedRec?.conversation_id ?? ""}`;
+    if (scopeKeyRef.current !== null && scopeKeyRef.current !== nextKey) {
+      requestSeqRef.current += 1;
+      setLoading(false);
+    }
+    scopeKeyRef.current = nextKey;
+  }, [scopeMode, selectedRec?.conversation_id]);
 
   useEffect(() => {
     return () => {
@@ -98,13 +109,13 @@ export function AskView({
     }
   }, [messages, loading]);
 
-  const sendQuestion = async (rawText: string) => {
+  const sendQuestion = async (rawText: string, replaceFailedId?: string) => {
     const question = rawText.trim();
     if (!question || loading) return;
 
     const reqSeq = ++requestSeqRef.current;
     const history: AskHistoryTurn[] = messages
-      .filter((m) => !m.failed)
+      .filter((m) => !m.failed && m.id !== replaceFailedId)
       .map((m) => ({
         role: m.role,
         content: m.content,
@@ -115,7 +126,10 @@ export function AskView({
       content: question,
     };
 
-    setMessages((prev) => [...prev, userMsg]);
+    setMessages((prev) => [
+      ...(replaceFailedId ? prev.filter((m) => m.id !== replaceFailedId) : prev),
+      userMsg,
+    ]);
     setDraft("");
     setError(null);
     setLoading(true);
@@ -261,7 +275,19 @@ export function AskView({
                   markdown={msg.content}
                   onJumpTimestamp={
                     msg.citations && msg.citations.length > 0
-                      ? (ms) => onOpenCitation(msg.citations![0].conversation_id, ms)
+                      ? (ms) => {
+                          const cits = msg.citations!;
+                          let best = cits[0];
+                          let bestDiff = Math.abs(cits[0].timestamp_ms - ms);
+                          for (let i = 1; i < cits.length; i += 1) {
+                            const diff = Math.abs(cits[i].timestamp_ms - ms);
+                            if (diff < bestDiff) {
+                              bestDiff = diff;
+                              best = cits[i];
+                            }
+                          }
+                          onOpenCitation(best.conversation_id, ms);
+                        }
                       : undefined
                   }
                 />
@@ -271,16 +297,16 @@ export function AskView({
               {msg.failed && (
                 <div className="ask-msg__failed-row">
                   <span className="ask-msg__failed-badge">
-                    {lang === "en" ? "Failed to send" : "Ошибка отправки"}
+                    {s.failedBadge}
                   </span>
                   <button
                     type="button"
                     className="btn btn--ghost btn--compact"
                     disabled={loading || !aiConfigured}
-                    onClick={() => void sendQuestion(msg.content)}
+                    onClick={() => void sendQuestion(msg.content, msg.id)}
                   >
                     <IconRefresh />
-                    <span>{lang === "en" ? "Retry" : "Повторить"}</span>
+                    <span>{s.retryBtn}</span>
                   </button>
                 </div>
               )}
@@ -342,6 +368,7 @@ export function AskView({
         <textarea
           rows={2}
           className="ask-composer__input"
+          aria-label={s.placeholder}
           placeholder={s.placeholder}
           value={draft}
           disabled={!aiConfigured || loading || view.recordings.length === 0}

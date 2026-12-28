@@ -82,6 +82,9 @@ pub fn downsample_i16_48k_to_16k_mono(samples: &[i16], channels: usize) -> Vec<i
 }
 
 /// Decodes a FLAC file to 16 kHz mono `i16` PCM and returns `(pcm_16k, duration_ms)`.
+const MIN_VALID_SAMPLE_RATE: usize = 4_000;
+const MAX_VALID_SAMPLE_RATE: usize = 384_000;
+
 /// Streams FLAC blocks incrementally so long 1h-3h recordings avoid multi-GB 48 kHz allocations.
 pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error> {
     let file = File::open(path)?;
@@ -90,7 +93,7 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
     let info = reader.streaminfo();
     let channels = info.channels as usize;
     let sample_rate = info.sample_rate as usize;
-    if channels == 0 || sample_rate == 0 {
+    if channels == 0 || !(MIN_VALID_SAMPLE_RATE..=MAX_VALID_SAMPLE_RATE).contains(&sample_rate) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid FLAC stream info",
@@ -114,6 +117,12 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
             .read_next_or_eof(block_buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         {
+            if (block.channels() as usize) < channels {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FLAC block channel count mismatch",
+                ));
+            }
             let frames = block.duration() as usize;
             total_src_frames = total_src_frames.saturating_add(frames as u64);
             for frame_idx in 0..frames {
@@ -153,6 +162,12 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
             .read_next_or_eof(block_buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         {
+            if (block.channels() as usize) < channels {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FLAC block channel count mismatch",
+                ));
+            }
             let frames = block.duration() as usize;
             total_src_frames = total_src_frames.saturating_add(frames as u64);
             for frame_idx in 0..frames {
@@ -181,6 +196,12 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
         .read_next_or_eof(block_buf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     {
+        if (block.channels() as usize) < channels {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FLAC block channel count mismatch",
+            ));
+        }
         let frames = block.duration() as usize;
         total_src_frames = total_src_frames.saturating_add(frames as u64);
         for frame_idx in 0..frames {
@@ -233,7 +254,10 @@ fn resample_linear_i16_to_16k_mono(samples: &[i16], channels: usize, src_rate: u
 
 /// Encodes 16 kHz mono `i16` PCM into a standard 44-byte RIFF/WAVE payload.
 pub fn encode_wav_16k_mono(pcm: &[i16]) -> Vec<u8> {
-    let data_bytes = (pcm.len() * 2) as u32;
+    const MAX_WAV_DATA_BYTES: u32 = (u32::MAX - 36) & !1;
+    let max_samples = (MAX_WAV_DATA_BYTES / 2) as usize;
+    let clamped_pcm = &pcm[..pcm.len().min(max_samples)];
+    let data_bytes = (clamped_pcm.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
@@ -248,7 +272,7 @@ pub fn encode_wav_16k_mono(pcm: &[i16]) -> Vec<u8> {
     out.extend_from_slice(&16_u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
-    for &sample in pcm {
+    for &sample in clamped_pcm {
         out.extend_from_slice(&sample.to_le_bytes());
     }
     out
@@ -303,6 +327,8 @@ pub fn segment_speech(pcm_16k: &[i16], config: VadConfig) -> Vec<SpeechSegment> 
                 in_speech = true;
                 speech_start = idx;
                 silence_run = 0;
+            } else {
+                continued_from_cut = false;
             }
         } else if is_active {
             silence_run = 0;
@@ -361,6 +387,7 @@ pub struct LiveVadTracker {
     carry_48k: Vec<f32>,
     pending_pcm: Vec<i16>,
     processed_frames: usize,
+    dropped_48k_frames_rem: usize,
     pre_roll: std::collections::VecDeque<Vec<i16>>,
     utterance_frames: Vec<i16>,
     utterance_start_frame: usize,
@@ -376,6 +403,7 @@ impl LiveVadTracker {
             carry_48k: Vec::new(),
             pending_pcm: Vec::new(),
             processed_frames: 0,
+            dropped_48k_frames_rem: 0,
             pre_roll: std::collections::VecDeque::new(),
             utterance_frames: Vec::new(),
             utterance_start_frame: 0,
@@ -383,6 +411,30 @@ impl LiveVadTracker {
             in_speech: false,
             silence_frames: 0,
         }
+    }
+
+    /// Advances the internal timeline by `dropped_samples` interleaved 48 kHz samples that were
+    /// dropped due to backpressure, flushing any active partial utterance so subsequent turn
+    /// timestamps remain anchored to real recording time.
+    pub fn advance_dropped_48k_pcm(
+        &mut self,
+        dropped_samples: usize,
+        channels: usize,
+    ) -> Option<SpeechSegment> {
+        if channels == 0 || dropped_samples == 0 {
+            return None;
+        }
+        let flushed = self.flush();
+        self.pre_roll.clear();
+        let total_48k_frames = self
+            .dropped_48k_frames_rem
+            .saturating_add(dropped_samples / channels);
+        // 1 VAD frame = 20ms = 960 frames @ 48 kHz.
+        const VAD_FRAME_48K: usize = CAPTURE_SAMPLE_RATE / (1_000 / FRAME_MS as usize);
+        let skipped_vad_frames = total_48k_frames / VAD_FRAME_48K;
+        self.dropped_48k_frames_rem = total_48k_frames % VAD_FRAME_48K;
+        self.processed_frames = self.processed_frames.saturating_add(skipped_vad_frames);
+        flushed
     }
 
     pub fn push_48k_pcm(&mut self, samples: &[f32], channels: usize) -> Vec<SpeechSegment> {
@@ -555,5 +607,54 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert!(tracker.push_16k_pcm(&vec![9_000_i16; 6_400]).is_empty());
         assert!(tracker.flush().is_some());
+    }
+
+    #[test]
+    fn segment_speech_clears_continued_from_cut_after_silence() {
+        let cfg = VadConfig {
+            min_speech_ms: 200,
+            min_silence_ms: 200,
+            pad_ms: 100,
+            max_segment_ms: 400,
+            rms_threshold: 0.01,
+        };
+        let mut pcm = Vec::new();
+        // Exactly 400ms active speech -> triggers max_segment_frames cut.
+        pcm.extend(vec![10_000_i16; 16_000 * 400 / 1000]);
+        // Followed immediately by 400ms silence -> must clear continued_from_cut.
+        pcm.extend(vec![0_i16; 16_000 * 400 / 1000]);
+        // Followed by a tiny 40ms transient (< min_speech_ms 200ms) -> must be ignored!
+        pcm.extend(vec![10_000_i16; 16_000 * 40 / 1000]);
+        pcm.extend(vec![0_i16; 16_000 * 400 / 1000]);
+        // Followed by real 300ms speech -> must receive 100ms pre-roll padding (start <= 1140ms).
+        pcm.extend(vec![10_000_i16; 16_000 * 300 / 1000]);
+        pcm.extend(vec![0_i16; 16_000 * 400 / 1000]);
+
+        let segments = segment_speech(&pcm, cfg);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].start_ms, 0);
+        assert_eq!(segments[0].end_ms, 400);
+        // Second real speech starts at 1240ms; with 100ms pre-roll padding -> 1140ms.
+        assert_eq!(segments[1].start_ms, 1140);
+    }
+
+    #[test]
+    fn live_vad_preserves_timestamps_across_dropped_48k_chunks() {
+        let mut tracker = LiveVadTracker::new(VadConfig {
+            min_silence_ms: 400,
+            max_segment_ms: 15_000,
+            ..VadConfig::default()
+        });
+        // Drop 5 seconds of stereo 48 kHz audio (5 * 48_000 * 2 samples).
+        assert!(tracker.advance_dropped_48k_pcm(5 * 48_000 * 2, 2).is_none());
+        // Push 0.5s active speech + 0.6s silence.
+        assert!(tracker.push_16k_pcm(&vec![10_000_i16; 8_000]).is_empty());
+        let emitted = tracker.push_16k_pcm(&vec![0_i16; 9_600]);
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            emitted[0].start_ms >= 5_000,
+            "expected start_ms >= 5000 after 5s drop, got {}",
+            emitted[0].start_ms
+        );
     }
 }

@@ -12,11 +12,15 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import {
+  analyzeRecording,
+  batchAnalyzeUnanalyzed,
+  copyTranscript,
   deleteStorageItems,
   downloadModel,
   downloadSherpaEngine,
   getState,
   getStorageUsage,
+  openResultFolder,
   reTranscribe,
   startRecording,
   subscribeState,
@@ -58,5 +62,29 @@ describe("api IPC wrapper", () => {
     const handler = vi.fn();
     await subscribeState(handler);
     expect(listenMock).toHaveBeenCalledWith("voxi://state", expect.any(Function));
+  });
+
+  it("coerces accidental non-string event objects to null in optional IPC args (BUG-003/BUG-004)", async () => {
+    invokeMock.mockResolvedValue({});
+    const fakeEvent = { type: "click", target: {} } as unknown as string;
+
+    await copyTranscript(fakeEvent);
+    await openResultFolder(fakeEvent);
+    await batchAnalyzeUnanalyzed(fakeEvent as never);
+    await analyzeRecording("rec-1", fakeEvent as never);
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "copy_transcript", {
+      conversationId: null,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "open_result_folder", {
+      conversationId: null,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(3, "batch_analyze_unanalyzed", {
+      preset: null,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(4, "analyze_recording", {
+      conversationId: "rec-1",
+      preset: null,
+    });
   });
 });

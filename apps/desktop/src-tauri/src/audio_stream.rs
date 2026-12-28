@@ -5,7 +5,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -20,6 +20,14 @@ const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_LINE_BYTES: u64 = 8192;
 const AUDIO_CACHE_DIR: &str = "audio-cache";
 const MAX_CACHED_CONVERSATIONS: usize = 4;
+const MAX_ACTIVE_CONNECTIONS: usize = 32;
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 type DecodeLockMap = Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>;
 
@@ -50,6 +58,7 @@ impl AudioStreamServer {
         let expected_token = token;
         let server_root = data_root.clone();
         let server_locks = Arc::clone(&decode_locks);
+        let active_conns = Arc::new(AtomicUsize::new(0));
         thread::Builder::new()
             .name("voxi-audio-http".to_owned())
             .spawn(move || {
@@ -60,12 +69,39 @@ impl AudioStreamServer {
                     let Ok(stream) = stream else {
                         continue;
                     };
+                    let mut acquired = false;
+                    let mut cur = active_conns.load(Ordering::Acquire);
+                    while cur < MAX_ACTIVE_CONNECTIONS {
+                        match active_conns.compare_exchange_weak(
+                            cur,
+                            cur + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                acquired = true;
+                                break;
+                            }
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                    if !acquired {
+                        drop(stream);
+                        continue;
+                    }
                     let root = server_root.clone();
                     let tok = expected_token.clone();
                     let locks = Arc::clone(&server_locks);
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &root, &tok, &locks);
-                    });
+                    let conns = Arc::clone(&active_conns);
+                    let spawn_res = thread::Builder::new()
+                        .name("voxi-audio-conn".to_owned())
+                        .spawn(move || {
+                            let _guard = ActiveConnGuard(conns);
+                            let _ = handle_connection(stream, &root, &tok, &locks);
+                        });
+                    if spawn_res.is_err() {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             })
             .map_err(|e| format!("Failed to spawn audio HTTP server thread: {e}"))?;
@@ -229,6 +265,12 @@ fn decode_flac_to_wav(src: &Path, dst: &Path) -> io::Result<()> {
             let Some(block) = next else {
                 break;
             };
+            if (block.channels() as usize) < channels {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FLAC block channel count mismatch",
+                ));
+            }
 
             let frames = block.duration() as usize;
             byte_buf.clear();
@@ -285,9 +327,21 @@ fn decode_flac_to_wav(src: &Path, dst: &Path) -> io::Result<()> {
     decode_result
 }
 
-fn prune_audio_cache(cache_root: &Path, keep: usize, protected_dir: Option<&Path>) {
+fn prune_audio_cache(
+    cache_root: &Path,
+    keep: usize,
+    protected_dir: Option<&Path>,
+    locks: &DecodeLockMap,
+) {
     let Ok(entries) = fs::read_dir(cache_root) else {
         return;
+    };
+    let active_dirs: std::collections::HashSet<PathBuf> = {
+        let map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, lock)| Arc::strong_count(lock) > 1)
+            .filter_map(|(path, _)| path.parent().map(Path::to_path_buf))
+            .collect()
     };
     let mut dirs: Vec<(SystemTime, PathBuf)> = entries
         .filter_map(Result::ok)
@@ -296,11 +350,12 @@ fn prune_audio_cache(cache_root: &Path, keep: usize, protected_dir: Option<&Path
             if !meta.is_dir() {
                 return None;
             }
-            if protected_dir.is_some_and(|p| p == entry.path()) {
+            let path = entry.path();
+            if protected_dir.is_some_and(|p| p == path) || active_dirs.contains(&path) {
                 return None;
             }
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((modified, entry.path()))
+            Some((modified, path))
         })
         .collect();
     if dirs.len() < keep {
@@ -353,7 +408,12 @@ pub fn ensure_cached_wav(
     }
 
     decode_flac_to_wav(&src_path, &cache_path)?;
-    prune_audio_cache(&cache_root, MAX_CACHED_CONVERSATIONS, cache_path.parent());
+    prune_audio_cache(
+        &cache_root,
+        MAX_CACHED_CONVERSATIONS,
+        cache_path.parent(),
+        locks,
+    );
     prune_decode_locks(locks, cache_path.parent());
     Ok(cache_path)
 }
@@ -387,29 +447,39 @@ fn send_text_error(
     stream.write_all(body)
 }
 
-fn resolve_allowed_origin(origin_header: Option<&str>) -> &str {
+fn resolve_allowed_origin(origin_header: Option<&str>) -> String {
+    const DEFAULT_ORIGIN: &str = "tauri://localhost";
     let Some(raw) = origin_header.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "tauri://localhost";
+        return DEFAULT_ORIGIN.to_owned();
     };
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return DEFAULT_ORIGIN.to_owned();
+    }
     if matches!(
         raw,
         "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
     ) {
-        return raw;
+        return raw.to_owned();
     }
     if let Ok(parsed) = reqwest::Url::parse(raw) {
-        let scheme_ok = matches!(parsed.scheme(), "http" | "https" | "tauri");
-        let host_ok = parsed.host_str().is_some_and(|h| {
-            matches!(
-                h.to_ascii_lowercase().as_str(),
-                "localhost" | "127.0.0.1" | "tauri.localhost"
-            )
-        });
-        if scheme_ok && host_ok {
-            return raw;
+        let no_extra = parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && matches!(parsed.path(), "" | "/");
+        if no_extra {
+            let scheme = parsed.scheme();
+            let host = parsed.host_str().map(str::to_ascii_lowercase);
+            let port = parsed.port();
+            if matches!(scheme, "http" | "https")
+                && matches!(host.as_deref(), Some("localhost" | "127.0.0.1"))
+                && matches!(port, Some(1420 | 5173))
+            {
+                return format!("{scheme}://{}:{}", host.unwrap(), port.unwrap());
+            }
         }
     }
-    "tauri://localhost"
+    DEFAULT_ORIGIN.to_owned()
 }
 
 fn handle_connection(
@@ -474,7 +544,8 @@ fn handle_connection(
             }
         }
     }
-    let allowed_origin = resolve_allowed_origin(origin_header.as_deref());
+    let allowed_origin_owned = resolve_allowed_origin(origin_header.as_deref());
+    let allowed_origin = allowed_origin_owned.as_str();
 
     if method == "OPTIONS" {
         let head = format!(
@@ -1002,5 +1073,60 @@ mod tests {
         assert_eq!(get_body, fake_jpg);
 
         server.shutdown();
+    }
+
+    #[test]
+    fn rejects_control_chars_paths_and_arbitrary_ports_in_origin() {
+        assert_eq!(
+            resolve_allowed_origin(Some("tauri://localhost")),
+            "tauri://localhost"
+        );
+        assert_eq!(
+            resolve_allowed_origin(Some("http://localhost:1420")),
+            "http://localhost:1420"
+        );
+        assert_eq!(
+            resolve_allowed_origin(Some("http://127.0.0.1:5173")),
+            "http://127.0.0.1:5173"
+        );
+        // Bare CR, extra path/query, or arbitrary local port must fall back to default.
+        assert_eq!(
+            resolve_allowed_origin(Some("http://localhost:1420/\rX-Injected: 1")),
+            "tauri://localhost"
+        );
+        assert_eq!(
+            resolve_allowed_origin(Some("http://localhost:1420/evil?x=1")),
+            "tauri://localhost"
+        );
+        assert_eq!(
+            resolve_allowed_origin(Some("http://localhost:9999")),
+            "tauri://localhost"
+        );
+        assert_eq!(
+            resolve_allowed_origin(Some("https://evil.example")),
+            "tauri://localhost"
+        );
+    }
+
+    #[test]
+    fn prune_audio_cache_skips_directories_with_active_decode_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join(AUDIO_CACHE_DIR);
+        let dir_old_locked = cache_root.join("conv-locked");
+        let dir_old_free = cache_root.join("conv-free");
+        let dir_new = cache_root.join("conv-new");
+        fs::create_dir_all(&dir_old_locked).unwrap();
+        fs::create_dir_all(&dir_old_free).unwrap();
+        fs::create_dir_all(&dir_new).unwrap();
+
+        let locks: DecodeLockMap = Arc::new(Mutex::new(HashMap::new()));
+        let held_lock = lock_for_path(&locks, &dir_old_locked.join("microphone.wav"));
+        assert_eq!(Arc::strong_count(&held_lock), 2);
+
+        prune_audio_cache(&cache_root, 1, Some(&dir_new), &locks);
+        assert!(dir_old_locked.is_dir());
+        assert!(!dir_old_free.exists());
+        assert!(dir_new.is_dir());
+        drop(held_lock);
     }
 }

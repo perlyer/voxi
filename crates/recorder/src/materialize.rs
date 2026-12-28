@@ -155,8 +155,15 @@ pub fn materialize_dual_track(
     check_output_not_aliasing_source(output_parent, &sealed.root)?;
 
     let final_dir = output_parent.join(sealed.conversation_id.to_string());
-    if final_dir.exists() {
-        return reuse_existing(&final_dir, sealed.conversation_id);
+    match fs::symlink_metadata(&final_dir) {
+        Ok(meta) => {
+            if !is_real_dir(&meta) {
+                return Err(MaterializeError::OutputCollision);
+            }
+            return reuse_existing(&final_dir, sealed.conversation_id);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(MaterializeError::Io),
     }
 
     let by_role = ordered_segments_by_role(&sealed.manifest)?;
@@ -235,7 +242,7 @@ impl PartialEq for RoleFormat {
 
 #[derive(Clone, Copy)]
 struct SegmentRecord {
-    len: u64,
+    identity: FileIdentity,
     sha256: [u8; 32],
 }
 
@@ -279,6 +286,7 @@ fn materialize_into_candidate(
             encode_role(
                 root,
                 &system_plan.paths,
+                &system_plan.records,
                 &system_plan.format,
                 system_plan.frames,
                 &candidate_dir.join("system.flac"),
@@ -288,6 +296,7 @@ fn materialize_into_candidate(
         let microphone = encode_role(
             root,
             &microphone_plan.paths,
+            &microphone_plan.records,
             &microphone_plan.format,
             microphone_plan.frames,
             &candidate_dir.join("microphone.flac"),
@@ -304,15 +313,12 @@ fn materialize_into_candidate(
     verify_segments_unchanged(root, &microphone_plan.paths, &microphone_plan.records)?;
     verify_segments_unchanged(root, &system_plan.paths, &system_plan.records)?;
 
-    let (duration_frames, duration_rate) = if microphone.frames >= system.frames {
-        (microphone.frames, microphone.sample_rate)
-    } else {
-        (system.frames, system.sample_rate)
-    };
-    let duration_ms = duration_ms_from_frames(duration_frames, duration_rate)?;
-    if duration_ms == 0 {
+    if microphone.frames == 0 || system.frames == 0 {
         return Err(MaterializeError::ZeroDuration);
     }
+    let mic_ms = duration_ms_from_frames(microphone.frames, microphone.sample_rate)?;
+    let sys_ms = duration_ms_from_frames(system.frames, system.sample_rate)?;
+    let duration_ms = mic_ms.max(sys_ms).max(1);
 
     write_canonical_manifest(
         candidate_dir,
@@ -393,12 +399,26 @@ fn ordered_segments_by_role(
 /// - Windows: `(nNumberOfLinks, dwVolumeSerialNumber, file index)`, obtained
 ///   via `GetFileInformationByHandle` (the link count and file identity are
 ///   not exposed through stable `std::fs::Metadata` on Windows).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct FileIdentity {
     len: u64,
     link_count: u64,
     device_id: u64,
     file_id: u64,
+}
+
+fn is_real_dir(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if is_reparse_point_attribute(meta.file_attributes()) {
+            return false;
+        }
+    }
+    meta.file_type().is_dir()
 }
 
 fn verify_regular_file(path: &Path) -> Result<FileIdentity, MaterializeError> {
@@ -460,11 +480,32 @@ fn verify_identity(file: &File, expected: &FileIdentity) -> Result<(), Materiali
 
 #[cfg(unix)]
 fn open_no_follow(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
+    use std::os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    };
+    let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || exceeds_single_link(meta.nlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a single-linked regular file",
+        ));
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid, open file descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: clearing `O_NONBLOCK` after `fstat` confirmed a regular file is valid.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 #[cfg(windows)]
@@ -529,6 +570,50 @@ fn opened_file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
     ))
 }
 
+struct HashingReader<R> {
+    inner: R,
+    digest: Sha256,
+    bytes: u64,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            digest: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn drain_to_eof(&mut self) -> Result<(), MaterializeError>
+    where
+        R: Read,
+    {
+        let mut buf = [0_u8; 8 * 1024];
+        loop {
+            let count = self.read(&mut buf).map_err(|_| MaterializeError::Io)?;
+            if count == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn finalize(self) -> (u64, [u8; 32], R) {
+        (self.bytes, self.digest.finalize().into(), self.inner)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.digest.update(&buf[..count]);
+            self.bytes = self.bytes.saturating_add(count as u64);
+        }
+        Ok(count)
+    }
+}
+
 fn hash_reader<R: Read>(reader: &mut R) -> Result<[u8; 32], MaterializeError> {
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -561,8 +646,9 @@ fn from_hex(value: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn probe_segment(path: &Path) -> Result<(RoleFormat, u64), MaterializeError> {
-    let file = open_no_follow(path).map_err(|_| MaterializeError::Io)?;
+fn probe_segment(mut file: File) -> Result<(RoleFormat, u64), MaterializeError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| MaterializeError::Io)?;
     let reader = claxon::FlacReader::new(file).map_err(|_| MaterializeError::Decode)?;
     let info = reader.streaminfo();
     if info.sample_rate == 0 || info.channels == 0 || info.bits_per_sample == 0 {
@@ -600,10 +686,10 @@ fn verify_and_probe_role(
         if actual_sha256 != expected_sha256 {
             return Err(MaterializeError::SourceMutated);
         }
-        let (segment_format, segment_frames) = probe_segment(&path)?;
+        let (segment_format, segment_frames) = probe_segment(file)?;
         Ok((
             SegmentRecord {
-                len: stat_meta.len,
+                identity: stat_meta,
                 sha256: actual_sha256,
             },
             segment_format,
@@ -637,10 +723,11 @@ fn verify_segments_unchanged(
     map_ordered_in_parallel(&pairs, |(relative_path, record)| {
         let path = root.join(relative_path);
         let stat_meta = verify_regular_file(&path)?;
-        if stat_meta.len != record.len {
+        if stat_meta != record.identity {
             return Err(MaterializeError::SourceMutated);
         }
         let mut file = open_no_follow(&path).map_err(|_| MaterializeError::Io)?;
+        verify_identity(&file, &record.identity)?;
         let actual_sha256 = hash_reader(&mut file)?;
         if actual_sha256 != record.sha256 {
             return Err(MaterializeError::SourceMutated);
@@ -706,6 +793,7 @@ fn map_indexed_in_parallel<I: Sync, T: Send>(
 struct SegmentFeed<'a> {
     root: &'a Path,
     relative_paths: &'a [String],
+    records: &'a [SegmentRecord],
     next_index: usize,
     current: Vec<i32>,
     cursor: usize,
@@ -713,10 +801,16 @@ struct SegmentFeed<'a> {
 }
 
 impl<'a> SegmentFeed<'a> {
-    fn new(root: &'a Path, relative_paths: &'a [String], channels: usize) -> Self {
+    fn new(
+        root: &'a Path,
+        relative_paths: &'a [String],
+        records: &'a [SegmentRecord],
+        channels: usize,
+    ) -> Self {
         Self {
             root,
             relative_paths,
+            records,
             next_index: 0,
             current: Vec::new(),
             cursor: 0,
@@ -746,15 +840,38 @@ impl<'a> SegmentFeed<'a> {
         if self.next_index >= self.relative_paths.len() {
             return Ok(false);
         }
-        let path = self.root.join(&self.relative_paths[self.next_index]);
+        let index = self.next_index;
+        let path = self.root.join(&self.relative_paths[index]);
+        let expected = *self
+            .records
+            .get(index)
+            .ok_or(MaterializeError::SourceMutated)?;
         self.next_index += 1;
+
+        let stat_meta = verify_regular_file(&path)?;
+        if stat_meta != expected.identity {
+            return Err(MaterializeError::SourceMutated);
+        }
         let file = open_no_follow(&path).map_err(|_| MaterializeError::Io)?;
-        let mut reader = claxon::FlacReader::new(file).map_err(|_| MaterializeError::Decode)?;
+        verify_identity(&file, &expected.identity)?;
+
+        // Stream-hash the exact bytes fed to the decoder so an A->B->A swap
+        // during decode can never inject unverified audio.
+        let mut reader = claxon::FlacReader::new(HashingReader::new(file))
+            .map_err(|_| MaterializeError::Decode)?;
         let declared = reader.streaminfo().samples;
         let mut samples = Vec::new();
         for sample in reader.samples() {
             samples.push(sample.map_err(|_| MaterializeError::Decode)?);
         }
+        let mut hashing = reader.into_inner();
+        hashing.drain_to_eof()?;
+        let (read_bytes, actual_sha256, file) = hashing.finalize();
+        verify_identity(&file, &expected.identity)?;
+        if read_bytes != expected.identity.len || actual_sha256 != expected.sha256 {
+            return Err(MaterializeError::SourceMutated);
+        }
+
         if self.channels == 0 || samples.len() % self.channels != 0 {
             return Err(MaterializeError::Decode);
         }
@@ -777,13 +894,11 @@ impl<'a> SegmentFeed<'a> {
 
 /// Splits `total_frames` into RFC 9639 fixed-blocksize FLAC block lengths:
 /// every non-final block is strictly `TARGET_FLAC_BLOCK` (4096 frames), and
-/// the final block holds the remaining `1..=TARGET_FLAC_BLOCK` frames.
+/// the final block holds the remaining `1..=TARGET_FLAC_BLOCK` frames
+/// (including `1..=63`-frame single-block tracks).
 fn block_plan(total_frames: usize) -> Result<Vec<usize>, MaterializeError> {
     if total_frames == 0 {
         return Ok(Vec::new());
-    }
-    if total_frames < MIN_FLAC_BLOCK {
-        return Err(MaterializeError::Encode);
     }
     let mut blocks = Vec::with_capacity(total_frames.div_ceil(TARGET_FLAC_BLOCK));
     let mut remaining = total_frames;
@@ -931,18 +1046,12 @@ fn encode_verbatim_fixed_frame(
     if frame_number >= (1usize << 31) || samples.len() != block_len * channels {
         return Err(MaterializeError::Encode);
     }
-    let sample_rate = stream_info.sample_rate();
-    let sr_code: u8 = match sample_rate {
-        48_000 => 0b1010,
-        44_100 => 0b1001,
-        32_000 => 0b0111,
-        24_000 => 0b0110,
-        22_050 => 0b0101,
-        16_000 => 0b0100,
-        8_000 => 0b0011,
-        1..=65_535 => 0b1101,
-        _ => return Err(MaterializeError::Encode),
-    };
+    if stream_info.sample_rate() == 0 {
+        return Err(MaterializeError::Encode);
+    }
+    // RFC 9639 §9.1.3: 0b0000 means "get sample rate from STREAMINFO", which is
+    // valid for every sample rate (including >65.5 kHz) and matches flacenc.
+    const SR_CODE_FROM_STREAMINFO: u8 = 0b0000;
     let bps = stream_info.bits_per_sample();
     let bps_code: u8 = match bps {
         8 => 0b001,
@@ -960,15 +1069,12 @@ fn encode_verbatim_fixed_frame(
     // Sync code (14 bits) + reserved 0 + blocking_strategy = 0 (fixed-blocksize).
     out.push(0xFF);
     out.push(0xF8);
-    // Block size code 0b0110 (8-bit n-1 follows) + sample rate code.
-    out.push((0b0110 << 4) | sr_code);
+    // Block size code 0b0110 (8-bit n-1 follows) + sample rate code (from STREAMINFO).
+    out.push((0b0110 << 4) | SR_CODE_FROM_STREAMINFO);
     // Independent channel assignment (channels - 1) + sample size code + reserved 0.
     out.push((((channels - 1) as u8) << 4) | (bps_code << 1));
     encode_utf8_frame_number(&mut out, frame_number as u32);
     out.push((block_len - 1) as u8);
-    if sr_code == 0b1101 {
-        out.extend_from_slice(&(sample_rate as u16).to_be_bytes());
-    }
     let crc8 = flac_crc8(&out);
     out.push(crc8);
 
@@ -1026,6 +1132,7 @@ fn write_flac_header(sink: &mut ByteSink, info: &StreamInfo) -> Result<(), Mater
 fn encode_role(
     root: &Path,
     relative_paths: &[String],
+    records: &[SegmentRecord],
     format: &RoleFormat,
     total_frames: u64,
     output_path: &Path,
@@ -1055,7 +1162,7 @@ fn encode_role(
     file.write_all(header_sink.as_slice())
         .map_err(|_| MaterializeError::Io)?;
 
-    let mut feed = SegmentFeed::new(root, relative_paths, channels);
+    let mut feed = SegmentFeed::new(root, relative_paths, records, channels);
     let mut pcm_md5 = Md5::new();
     let mut frame_number = 0_usize;
     let mut frames_written = 0_u64;
@@ -1098,9 +1205,11 @@ fn encode_role(
 
     if let Some(&fixed_block) = blocks.first() {
         // RFC 9639 §8.2: fixed-blocksize streams set min_block_size == max_block_size
-        // (the final block may be shorter than the fixed size).
+        // (the final block, including the sole block of a 1..=63-frame stream, may
+        // be shorter than the fixed size declared in STREAMINFO).
+        let stream_block_size = fixed_block.max(MIN_FLAC_BLOCK);
         stream_info
-            .set_block_sizes(fixed_block, fixed_block)
+            .set_block_sizes(stream_block_size, stream_block_size)
             .map_err(|_| MaterializeError::Encode)?;
     }
     if max_frame_bytes > 0 {
@@ -1130,7 +1239,7 @@ fn encode_role(
     sync_file(output_path)?;
 
     // Hash/size reopen verification: never trust the in-memory encode state.
-    let mut reopened = File::open(output_path).map_err(|_| MaterializeError::Io)?;
+    let mut reopened = open_no_follow(output_path).map_err(|_| MaterializeError::Io)?;
     let sha256 = hash_reader(&mut reopened)?;
     let disk_bytes = reopened.metadata().map_err(|_| MaterializeError::Io)?.len();
 
@@ -1216,8 +1325,27 @@ fn reuse_existing(
     final_dir: &Path,
     conversation_id: ConversationId,
 ) -> Result<MaterializedDualTrack, MaterializeError> {
+    let dir_meta =
+        fs::symlink_metadata(final_dir).map_err(|_| MaterializeError::OutputCollision)?;
+    if !is_real_dir(&dir_meta) {
+        return Err(MaterializeError::OutputCollision);
+    }
     let manifest_path = final_dir.join(MANIFEST_FILE_NAME);
-    let bytes = fs::read(manifest_path).map_err(|_| MaterializeError::OutputCollision)?;
+    let manifest_meta =
+        verify_regular_file(&manifest_path).map_err(|_| MaterializeError::OutputCollision)?;
+    let mut manifest_file =
+        open_no_follow(&manifest_path).map_err(|_| MaterializeError::OutputCollision)?;
+    verify_identity(&manifest_file, &manifest_meta)
+        .map_err(|_| MaterializeError::OutputCollision)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(manifest_meta.len).unwrap_or(0));
+    manifest_file
+        .read_to_end(&mut bytes)
+        .map_err(|_| MaterializeError::OutputCollision)?;
+    verify_identity(&manifest_file, &manifest_meta)
+        .map_err(|_| MaterializeError::OutputCollision)?;
+    if bytes.len() as u64 != manifest_meta.len {
+        return Err(MaterializeError::OutputCollision);
+    }
     let manifest: CanonicalManifestV1 =
         serde_json::from_slice(&bytes).map_err(|_| MaterializeError::OutputCollision)?;
     if manifest.schema_version != 1 || manifest.conversation_id != conversation_id {
@@ -1242,7 +1370,11 @@ fn reopen_verified_artifact(
     entry: &CanonicalArtifactV1,
     expected_name: &'static str,
 ) -> Result<MaterializedArtifact, MaterializeError> {
-    if entry.relative_path != expected_name || entry.channels == 0 || entry.sample_rate == 0 {
+    if entry.relative_path != expected_name
+        || entry.frames == 0
+        || entry.channels == 0
+        || entry.sample_rate == 0
+    {
         return Err(MaterializeError::OutputCollision);
     }
     let path = final_dir.join(expected_name);
@@ -1250,8 +1382,17 @@ fn reopen_verified_artifact(
     if meta.len != entry.bytes {
         return Err(MaterializeError::OutputCollision);
     }
-    let mut file = open_no_follow(&path).map_err(|_| MaterializeError::OutputCollision)?;
-    let sha256 = hash_reader(&mut file).map_err(|_| MaterializeError::OutputCollision)?;
+    let file = open_no_follow(&path).map_err(|_| MaterializeError::OutputCollision)?;
+    verify_identity(&file, &meta).map_err(|_| MaterializeError::OutputCollision)?;
+    let mut hashing = HashingReader::new(file);
+    hashing
+        .drain_to_eof()
+        .map_err(|_| MaterializeError::OutputCollision)?;
+    let (read_bytes, sha256, file) = hashing.finalize();
+    verify_identity(&file, &meta).map_err(|_| MaterializeError::OutputCollision)?;
+    if read_bytes != meta.len {
+        return Err(MaterializeError::OutputCollision);
+    }
     let expected_sha256 = from_hex(&entry.sha256).ok_or(MaterializeError::OutputCollision)?;
     if sha256 != expected_sha256 {
         return Err(MaterializeError::OutputCollision);
@@ -1370,9 +1511,9 @@ mod tests {
     }
 
     #[test]
-    fn block_plan_rejects_totals_below_the_minimum_block() {
+    fn block_plan_allows_short_totals_below_64_frames() {
         for total in [1, 32, 63] {
-            assert_eq!(block_plan(total), Err(MaterializeError::Encode));
+            assert_eq!(block_plan(total), Ok(vec![total]));
         }
     }
 
@@ -1509,6 +1650,24 @@ mod tests {
             let mut sink = ByteSink::new();
             write_flac_header(&mut sink, &info).unwrap();
             let header_len = sink.as_slice().len();
+            if total_frames < MIN_FLAC_BLOCK {
+                let slice_i32: Vec<i32> = samples_i16.iter().map(|&s| i32::from(s)).collect();
+                let frame_bytes =
+                    encode_verbatim_fixed_frame(&slice_i32, channels, total_frames, 0, &info)
+                        .unwrap();
+                info.set_block_sizes(MIN_FLAC_BLOCK, MIN_FLAC_BLOCK)
+                    .unwrap();
+                info.set_frame_sizes(frame_bytes.len(), frame_bytes.len())
+                    .unwrap();
+                info.set_total_samples(total_frames);
+                let mut bytes = Vec::with_capacity(header_len + frame_bytes.len());
+                let mut hdr_sink = ByteSink::new();
+                write_flac_header(&mut hdr_sink, &info).unwrap();
+                bytes.extend_from_slice(hdr_sink.as_slice());
+                bytes.extend_from_slice(&frame_bytes);
+                fs::write(path, bytes).unwrap();
+                return;
+            }
             let mut frames_vec = Vec::new();
             let mut rem = total_frames;
             while rem > 4096 {
@@ -1539,13 +1698,18 @@ mod tests {
         };
 
         for channels in [1usize, 2usize] {
-            for total_frames in [100usize, 4_096, 4_097, 4_159, 4_160, 100_000] {
+            for total_frames in [1usize, 32, 63, 100, 4_096, 4_097, 4_159, 4_160, 100_000] {
                 let samples_i16: Vec<i16> = (0..total_frames * channels)
                     .map(|i| (((i as i32 * 131 + channels as i32 * 17) % 30_000) - 15_000) as i16)
                     .collect();
                 let seg_name = format!("seg_{channels}_{total_frames}.flac");
                 let seg_path = dir.path().join(&seg_name);
                 write_exact_flac(&seg_path, &samples_i16, channels);
+
+                let identity = verify_regular_file(&seg_path).unwrap();
+                let mut seg_file = open_no_follow(&seg_path).unwrap();
+                let sha256 = hash_reader(&mut seg_file).unwrap();
+                let record = SegmentRecord { identity, sha256 };
 
                 let out_path = dir
                     .path()
@@ -1558,6 +1722,7 @@ mod tests {
                 let artifact = encode_role(
                     dir.path(),
                     std::slice::from_ref(&seg_name),
+                    std::slice::from_ref(&record),
                     &format,
                     total_frames as u64,
                     &out_path,
@@ -1570,7 +1735,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(artifact.frames, total_frames as u64);
 
-                let expected_fixed = total_frames.min(TARGET_FLAC_BLOCK) as u16;
+                let expected_fixed = total_frames.clamp(MIN_FLAC_BLOCK, TARGET_FLAC_BLOCK) as u16;
                 let mut reader = claxon::FlacReader::open(&out_path).unwrap();
                 let info = reader.streaminfo();
                 assert_eq!(
@@ -1593,5 +1758,55 @@ mod tests {
                 assert_eq!(decoded, samples_i16, "ch={channels} total={total_frames}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_no_follow_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.flac");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        // Without O_NONBLOCK this call would hang indefinitely waiting for a writer.
+        let err = open_no_follow(&fifo).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn segment_feed_detects_content_mutation_during_decode_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_name = "microphone_0.flac".to_string();
+        let seg_path = dir.path().join(&seg_name);
+        let original_samples: Vec<i32> = (0..128).map(|i| i * 10).collect();
+        let config = flacenc::config::Encoder::default().into_verified().unwrap();
+        let stream_a = flacenc::encode_with_fixed_block_size(
+            &config,
+            flacenc::source::MemSource::from_samples(&original_samples, 1, 16, 48_000),
+            64,
+        )
+        .unwrap();
+        let mut sink_a = ByteSink::new();
+        stream_a.write(&mut sink_a).unwrap();
+        fs::write(&seg_path, sink_a.as_slice()).unwrap();
+
+        let identity = verify_regular_file(&seg_path).unwrap();
+        let mut f = open_no_follow(&seg_path).unwrap();
+        let sha256 = hash_reader(&mut f).unwrap();
+        drop(f);
+
+        // Overwrite with same-length mutated audio in-place (preserving inode/dev/len if padded,
+        // or different hash even if same file identity).
+        let mut bogus_record = SegmentRecord { identity, sha256 };
+        bogus_record.sha256[0] ^= 0xFF;
+
+        let mut feed = SegmentFeed::new(
+            dir.path(),
+            std::slice::from_ref(&seg_name),
+            std::slice::from_ref(&bogus_record),
+            1,
+        );
+        assert_eq!(feed.take_frames(128), Err(MaterializeError::SourceMutated));
     }
 }

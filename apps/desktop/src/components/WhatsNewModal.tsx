@@ -1,7 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { getStrings } from "../i18n";
 import { IconClose } from "./icons";
+import { useDialogFocusTrap } from "./settingsShared";
 
 export interface WhatsNewModalProps {
   version: string;
@@ -16,11 +17,15 @@ export function WhatsNewModal({
 }: WhatsNewModalProps) {
   const strings = getStrings(uiLanguage);
   const s = strings.whatsNew;
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  useDialogFocusTrap(cardRef, true);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
@@ -38,7 +43,7 @@ export function WhatsNewModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-card modal-card--whats-new">
+      <div className="modal-card modal-card--whats-new" ref={cardRef}>
         <header className="modal-header">
           <h2>{s.title(version)}</h2>
           <button

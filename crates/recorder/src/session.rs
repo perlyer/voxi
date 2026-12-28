@@ -1,6 +1,9 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
 };
 
 use voxi_capture_api::{
@@ -8,12 +11,44 @@ use voxi_capture_api::{
 };
 use voxi_domain::{ConversationId, ManifestV1, TimestampNs, TrackRole};
 use voxi_storage::{
-    recover_all, AudioGap, CanonicalPcmBuffer, DurableFs, RecoveredConversation, SpoolStore,
-    StdDurableFs, StorageError,
+    recover_all, AudioGap, CanonicalPcmBuffer, DiskBudgetState, DurableFs, FreeSpaceProvider,
+    RecoveredConversation, SpoolStore, StdDurableFs, StorageError, SystemFreeSpaceProvider,
 };
 
 type BeforeSealHook = Arc<dyn Fn(&Path) -> Result<(), StorageError> + Send + Sync>;
 pub type LivePcmTap = Arc<dyn Fn(&PcmFrame) + Send + Sync>;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Resets `RecorderService.state` (and clears `active` if requested) if an
+/// async `record()` or `stop()` future is cancelled/dropped across an `.await`.
+struct StateResetGuard<'a, F: DurableFs> {
+    state: &'a mut RecordingState,
+    active: Option<Arc<Mutex<Option<SpoolStore<F>>>>>,
+    on_drop: RecordingState,
+    armed: bool,
+}
+
+impl<F: DurableFs> StateResetGuard<'_, F> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<F: DurableFs> Drop for StateResetGuard<'_, F> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(active) = &self.active {
+                *lock_unpoisoned(active) = None;
+            }
+            *self.state = self.on_drop;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecordingState {
@@ -81,55 +116,93 @@ struct RecordingSink<F: DurableFs> {
     error: Arc<Mutex<Option<StorageError>>>,
     note: Arc<Mutex<Option<String>>>,
     fatal: Arc<Mutex<bool>>,
-    live_tap: Option<LivePcmTap>,
+    live_tap: Arc<Mutex<Option<LivePcmTap>>>,
+    free_space: Arc<dyn FreeSpaceProvider + Send + Sync>,
+    budget_check_frames: AtomicU64,
+    budget_checked_once: AtomicBool,
 }
 impl<F: DurableFs> RecordingSink<F> {
     fn store(&self, result: Result<(), StorageError>) {
         if let Err(error) = result {
-            *self.note.lock().unwrap() = Some(error.to_string());
-            *self.error.lock().unwrap() = Some(error);
+            *lock_unpoisoned(&self.note) = Some(error.to_string());
+            *lock_unpoisoned(&self.error) = Some(error);
         }
     }
 }
 impl<F: DurableFs + Send> CaptureSink for RecordingSink<F> {
     fn push_pcm(&self, frame: PcmFrame) {
-        if let Some(tap) = &self.live_tap {
+        let tap = lock_unpoisoned(&self.live_tap).clone();
+        if let Some(tap) = tap {
             tap(&frame);
         }
-        let result = self
-            .active
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or(StorageError::Stopped)
-            .and_then(|spool| {
-                spool.append_pcm(
-                    frame.role,
-                    CanonicalPcmBuffer {
-                        samples: frame.samples.into_iter().map(float_to_pcm).collect(),
-                        sample_rate_hz: 48_000,
-                        channels: match frame.role {
-                            TrackRole::Microphone => 1,
-                            TrackRole::System => 2,
-                        },
-                    },
-                )
-            });
+        let channels: u8 = match frame.role {
+            TrackRole::Microphone => 1,
+            TrackRole::System => 2,
+        };
+        let pushed_frames = (frame.samples.len() / usize::from(channels)) as u64;
+        let result = {
+            let mut active = lock_unpoisoned(&self.active);
+            match active.as_mut() {
+                None => Err(StorageError::Stopped),
+                Some(spool) => {
+                    let mut budget_error = None;
+                    if !spool.is_stopped() {
+                        let check_interval = spool
+                            .segment_frames
+                            .clamp(1, SpoolStore::<F>::SYNC_INTERVAL_FRAMES);
+                        let is_first = !self.budget_checked_once.swap(true, Ordering::AcqRel);
+                        let accumulated = self
+                            .budget_check_frames
+                            .fetch_add(pushed_frames, Ordering::AcqRel)
+                            .saturating_add(pushed_frames);
+                        if is_first || accumulated >= check_interval {
+                            self.budget_check_frames.store(0, Ordering::Release);
+                            match spool.check_disk_budget(&self.free_space) {
+                                Ok(
+                                    DiskBudgetState::Healthy
+                                    | DiskBudgetState::Warning
+                                    | DiskBudgetState::Stop,
+                                ) => {}
+                                Err(StorageError::Io(ref err))
+                                    if err.kind() == std::io::ErrorKind::Unsupported => {}
+                                Err(err) => budget_error = Some(err),
+                            }
+                        }
+                    }
+                    if let Some(err) = budget_error {
+                        Err(err)
+                    } else {
+                        spool.append_pcm(
+                            frame.role,
+                            CanonicalPcmBuffer {
+                                samples: frame.samples.into_iter().map(float_to_pcm).collect(),
+                                sample_rate_hz: 48_000,
+                                channels,
+                            },
+                        )
+                    }
+                }
+            }
+        };
         self.store(result);
     }
     fn push_event(&self, event: CaptureEvent) {
         match event {
             CaptureEvent::DeviceChanged { role, .. } | CaptureEvent::FormatChanged { role, .. } => {
-                self.store(
-                    self.active
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .ok_or(StorageError::Stopped)
-                        .and_then(|spool| spool.rotate(role, boundary())),
-                )
+                let result = lock_unpoisoned(&self.active)
+                    .as_mut()
+                    .ok_or(StorageError::Stopped)
+                    .and_then(|spool| spool.rotate(role, boundary()));
+                self.store(result);
             }
-            CaptureEvent::Fatal { .. } => *self.fatal.lock().unwrap() = true,
+            CaptureEvent::Fatal { .. } => {
+                *lock_unpoisoned(&self.fatal) = true;
+                if let Some(spool) = lock_unpoisoned(&self.active).as_mut() {
+                    for role in [TrackRole::Microphone, TrackRole::System] {
+                        let _ = spool.rotate(role, boundary());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -149,7 +222,8 @@ pub struct RecorderService<A: CaptureAdapter, F: DurableFs + Clone = StdDurableF
     fatal: Arc<Mutex<bool>>,
     sealed: Option<SealedConversation>,
     before_seal: Option<BeforeSealHook>,
-    live_tap: Option<LivePcmTap>,
+    live_tap: Arc<Mutex<Option<LivePcmTap>>>,
+    free_space_provider: Option<Arc<dyn FreeSpaceProvider + Send + Sync>>,
     segment_frames: u64,
     max_gap_frames: u64,
     /// Gap of the recording that was sealed last; kept until the next record.
@@ -173,7 +247,8 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
             fatal: Arc::new(Mutex::new(false)),
             sealed: None,
             before_seal: None,
-            live_tap: None,
+            live_tap: Arc::new(Mutex::new(None)),
+            free_space_provider: None,
             segment_frames: SpoolStore::<F>::DEFAULT_SEGMENT_FRAMES,
             max_gap_frames: SpoolStore::<F>::MAX_GAP_FRAMES,
             sealed_gap: AudioGap::default(),
@@ -183,7 +258,19 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         self.state
     }
     pub fn set_live_tap(&mut self, tap: Option<LivePcmTap>) {
-        self.live_tap = tap;
+        *lock_unpoisoned(&self.live_tap) = tap;
+    }
+    /// Overrides the OS free-space provider used for disk-budget enforcement
+    /// (defaults to [`SystemFreeSpaceProvider`] on the active spool root).
+    pub fn set_free_space_provider(&mut self, provider: Arc<dyn FreeSpaceProvider + Send + Sync>) {
+        self.free_space_provider = Some(provider);
+    }
+    /// Drains any pending disk-budget warnings recorded by the active spool.
+    pub fn take_disk_warnings(&self) -> Vec<String> {
+        match lock_unpoisoned(&self.active).as_mut() {
+            Some(spool) => spool.take_disk_warnings().collect(),
+            None => Vec::new(),
+        }
     }
     /// Segment length, in frames, of recordings started after this call.
     pub fn set_segment_frames(&mut self, frames: u64) {
@@ -197,7 +284,7 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
     /// Audio the current or last sealed recording lost and replaced with
     /// silence. It survives repeated `stop` calls until the next `record`.
     pub fn audio_gap(&self) -> AudioGap {
-        match self.active.lock().unwrap().as_ref() {
+        match lock_unpoisoned(&self.active).as_ref() {
             Some(spool) => spool.audio_gap(),
             None => self.sealed_gap,
         }
@@ -205,14 +292,19 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
     /// The last storage error seen while capturing the current or last
     /// recording, if any. Reading it does not clear it.
     pub fn last_capture_storage_error(&self) -> Option<String> {
-        self.capture_error_note.lock().unwrap().clone()
+        lock_unpoisoned(&self.capture_error_note).clone()
     }
     pub fn set_before_seal_hook(&mut self, hook: BeforeSealHook) {
         self.before_seal = Some(hook);
     }
     pub async fn record(&mut self, request: RecordRequest) -> Result<(), RecorderError> {
-        if self.state == RecordingState::Interrupted {
-            *self.active.lock().unwrap() = None;
+        if matches!(
+            self.state,
+            RecordingState::Interrupted | RecordingState::CaptureStopped
+        ) {
+            *lock_unpoisoned(&self.active) = None;
+            *lock_unpoisoned(&self.callback_error) = None;
+            *lock_unpoisoned(&self.fatal) = false;
             self.state = RecordingState::Idle;
         }
         if self.state != RecordingState::Idle {
@@ -223,9 +315,19 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
             microphone_device_id: request.microphone_device_id,
             ..CaptureConfig::default()
         };
-        if let Err(error) = self.adapter.prepare(capture_config).await {
-            self.state = RecordingState::Idle;
-            return Err(error.into());
+        {
+            let guard = StateResetGuard {
+                state: &mut self.state,
+                active: Some(Arc::clone(&self.active)),
+                on_drop: RecordingState::Idle,
+                armed: true,
+            };
+            let result = self.adapter.prepare(capture_config).await;
+            guard.disarm();
+            if let Err(error) = result {
+                self.state = RecordingState::Idle;
+                return Err(error.into());
+            }
         }
         let spool = match SpoolStore::begin_with_fs(
             &self.spool_root,
@@ -242,22 +344,39 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
                 return Err(error.into());
             }
         };
-        *self.active.lock().unwrap() = Some(spool);
-        *self.callback_error.lock().unwrap() = None;
-        *self.capture_error_note.lock().unwrap() = None;
+        let free_space: Arc<dyn FreeSpaceProvider + Send + Sync> = match &self.free_space_provider {
+            Some(provider) => Arc::clone(provider),
+            None => Arc::new(SystemFreeSpaceProvider::new(spool.root())),
+        };
+        *lock_unpoisoned(&self.active) = Some(spool);
+        *lock_unpoisoned(&self.callback_error) = None;
+        *lock_unpoisoned(&self.capture_error_note) = None;
         self.sealed_gap = AudioGap::default();
-        *self.fatal.lock().unwrap() = false;
+        *lock_unpoisoned(&self.fatal) = false;
         let sink = Arc::new(RecordingSink {
             active: Arc::clone(&self.active),
             error: Arc::clone(&self.callback_error),
             note: Arc::clone(&self.capture_error_note),
             fatal: Arc::clone(&self.fatal),
-            live_tap: self.live_tap.clone(),
+            live_tap: Arc::clone(&self.live_tap),
+            free_space,
+            budget_check_frames: AtomicU64::new(0),
+            budget_checked_once: AtomicBool::new(false),
         });
-        if let Err(error) = self.adapter.start(sink).await {
-            *self.active.lock().unwrap() = None;
-            self.state = RecordingState::Idle;
-            return Err(error.into());
+        {
+            let guard = StateResetGuard {
+                state: &mut self.state,
+                active: Some(Arc::clone(&self.active)),
+                on_drop: RecordingState::Interrupted,
+                armed: true,
+            };
+            let result = self.adapter.start(sink).await;
+            guard.disarm();
+            if let Err(error) = result {
+                *lock_unpoisoned(&self.active) = None;
+                self.state = RecordingState::Idle;
+                return Err(error.into());
+            }
         }
         self.sealed = None;
         self.state = RecordingState::Recording;
@@ -272,27 +391,37 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         }
         if self.state == RecordingState::Recording {
             self.state = RecordingState::Stopping;
-            if let Err(error) = self.adapter.stop().await {
+            let guard = StateResetGuard {
+                state: &mut self.state,
+                active: Some(Arc::clone(&self.active)),
+                on_drop: RecordingState::Interrupted,
+                armed: true,
+            };
+            let result = self.adapter.stop().await;
+            guard.disarm();
+            if let Err(error) = result {
                 self.state = RecordingState::Recording;
                 return Err(error.into());
             }
             self.state = RecordingState::CaptureStopped;
         }
-        if *self.fatal.lock().unwrap() {
-            *self.active.lock().unwrap() = None;
+        if *lock_unpoisoned(&self.fatal) {
+            if let Some(spool) = lock_unpoisoned(&self.active).as_mut() {
+                for role in [TrackRole::Microphone, TrackRole::System] {
+                    let _ = spool.rotate(role, boundary());
+                }
+            }
+            *lock_unpoisoned(&self.active) = None;
             self.state = RecordingState::Idle;
             return Err(RecorderError::Interrupted);
         }
-        if let Some(error) = self.callback_error.lock().unwrap().take() {
+        if let Some(error) = lock_unpoisoned(&self.callback_error).take() {
             // Only a failure the spool recovered from during capture, with a
             // small gap already replaced by silence, lets the recording seal;
             // the gap stays reported through `audio_gap`. Anything else fails
             // exactly as it always did, and a retried stop seals what was
             // committed without writing any silence.
-            let recovered = self
-                .active
-                .lock()
-                .unwrap()
+            let recovered = lock_unpoisoned(&self.active)
                 .as_ref()
                 .is_some_and(SpoolStore::gaps_recovered);
             if !recovered {
@@ -302,7 +431,7 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         }
         self.state = RecordingState::Sealing;
         {
-            let mut active = self.active.lock().unwrap();
+            let mut active = lock_unpoisoned(&self.active);
             let spool = active.as_mut().ok_or(RecorderError::NotRecording)?;
             for role in [TrackRole::Microphone, TrackRole::System] {
                 if let Err(error) = spool.rotate(role, boundary()) {
@@ -312,23 +441,18 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
             }
         }
         if let Some(hook) = &self.before_seal {
-            let root = self
-                .active
-                .lock()
-                .unwrap()
+            let root = lock_unpoisoned(&self.active)
                 .as_ref()
                 .ok_or(RecorderError::NotRecording)?
                 .root()
                 .to_path_buf();
             if let Err(error) = hook(&root) {
+                *lock_unpoisoned(&self.active) = None;
                 self.state = RecordingState::Interrupted;
                 return Err(error.into());
             }
         }
-        let spool = self
-            .active
-            .lock()
-            .unwrap()
+        let spool = lock_unpoisoned(&self.active)
             .take()
             .ok_or(RecorderError::NotRecording)?;
         self.sealed_gap = spool.audio_gap();
@@ -349,13 +473,18 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         Ok(sealed)
     }
     pub async fn recover(&mut self) -> Result<Vec<RecoveredConversation>, RecorderError> {
-        if self.state == RecordingState::Recording
-            || self.state == RecordingState::Stopping
-            || self.state == RecordingState::CaptureStopped
-        {
+        if matches!(
+            self.state,
+            RecordingState::Preparing
+                | RecordingState::Recording
+                | RecordingState::Stopping
+                | RecordingState::Sealing
+        ) {
             return Err(RecorderError::Busy);
         }
-        *self.active.lock().unwrap() = None;
+        *lock_unpoisoned(&self.active) = None;
+        *lock_unpoisoned(&self.callback_error) = None;
+        *lock_unpoisoned(&self.fatal) = false;
         self.state = RecordingState::Recovering;
         let recovered = match recover_all(&self.spool_root) {
             Ok(value) => value,

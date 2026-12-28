@@ -19,7 +19,13 @@ const LRU_CAPACITY: usize = 32;
 /// Downscales an RGBA8 frame directly to a 320x180 8-bit luma buffer (57.6 KB).
 pub fn downscale_luma_320x180(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut out = vec![0u8; LUMA_W * LUMA_H];
-    if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return out;
+    };
+    if width == 0 || height == 0 || rgba.len() < expected {
         return out;
     }
     let w = width as usize;
@@ -417,5 +423,12 @@ mod tests {
             a3,
             DiffAction::RevisitExisting { ref frame_id, .. } if frame_id == "s_0"
         ));
+    }
+
+    #[test]
+    fn downscale_luma_handles_dimension_overflow_without_panicking() {
+        let out = downscale_luma_320x180(&[], u32::MAX, u32::MAX);
+        assert_eq!(out.len(), LUMA_W * LUMA_H);
+        assert!(out.iter().all(|&v| v == 0));
     }
 }

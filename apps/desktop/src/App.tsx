@@ -244,7 +244,7 @@ function Stage({
         batchProgress={view.batch_progress}
         onOpenRecording={onOpenRecording}
         onAnalyzeRecording={desktop.analyzeRecording}
-        onBatchAnalyze={desktop.batchAnalyzeUnanalyzed}
+        onBatchAnalyze={() => desktop.batchAnalyzeUnanalyzed()}
         onCancelBatch={desktop.cancelBatch}
         onOpenSettings={() => onOpenSettings("ai")}
       />
@@ -350,9 +350,9 @@ function Stage({
         onNotify={onNotify}
         onOpenSettings={onOpenSettings}
         onOpenRecording={onOpenRecording}
-        onCopy={desktop.copyTranscript}
+        onCopy={() => desktop.copyTranscript()}
         onCopyPath={desktop.copyResultPath}
-        onOpenFolder={desktop.openResultFolder}
+        onOpenFolder={() => desktop.openResultFolder()}
         onAskAboutCall={onAskAboutCall}
         onSaveScreenshotAnnotations={(shotId, annotations, caption) =>
           selectedId
@@ -390,7 +390,7 @@ function Stage({
       }
       uiLanguage={view.settings.ui_language}
       onNewRecording={desktop.startRecording}
-      onOpenSettings={onOpenSettings}
+      onOpenSettings={() => onOpenSettings("speech")}
       pending={desktop.pending === "start"}
     />
   );
@@ -436,11 +436,12 @@ function QuickAnnotateHud({
   };
 
   if (err) {
+    const hudStrings = getStrings(readInitialUiLanguage());
     return (
       <div className="annotator-hud" style={{ padding: 24, color: "#ff6b6b" }}>
         <p>{err}</p>
         <button type="button" className="btn btn--ghost" onClick={closeHud}>
-          Close
+          {hudStrings.transcript.annotatorClose}
         </button>
       </div>
     );
@@ -501,6 +502,7 @@ function MainApp() {
     useState<UpdateCheckResult | null>(null);
   const sidebarSearchRef = useRef<HTMLInputElement>(null);
   const transcriptSearchRef = useRef<HTMLInputElement>(null);
+  const settingsRequestCloseRef = useRef<(() => void) | null>(null);
   const localToastTimerRef = useRef<number | null>(null);
   const autoInstallAttemptedRef = useRef<string | null>(null);
   const notifyLocalRef = useRef<(msg: string, isError?: boolean) => void>(() => {});
@@ -775,7 +777,15 @@ function MainApp() {
           return;
         }
         e.preventDefault();
-        setSettingsCategory((cur) => (cur === null ? "speech" : null));
+        if (ctx.settingsOpen) {
+          if (settingsRequestCloseRef.current) {
+            settingsRequestCloseRef.current();
+          } else {
+            setSettingsCategory(null);
+          }
+        } else {
+          setSettingsCategory("speech");
+        }
         return;
       }
 
@@ -1084,6 +1094,7 @@ function MainApp() {
             setAvailableUpdate(info.update_available ? info : null)
           }
           onClose={() => setSettingsCategory(null)}
+          requestCloseRef={settingsRequestCloseRef}
           onSaveSettings={desktop.updateSettings}
           onDownloadModel={desktop.downloadModel}
           onDownloadEngine={desktop.downloadEngine}

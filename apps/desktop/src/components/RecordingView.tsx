@@ -111,6 +111,18 @@ export function RecordingView({
   }>({ elapsedMs: 0, micSilentMs: 0, sysSilentMs: 0 });
   const liveFeedRef = useRef<HTMLOListElement | null>(null);
   const userScrolledUpRef = useRef(false);
+  const prevConvIdRef = useRef(recording.conversation_id);
+
+  useEffect(() => {
+    if (prevConvIdRef.current === recording.conversation_id) return;
+    prevConvIdRef.current = recording.conversation_id;
+    setMicrophoneWave(emptyWave());
+    setSystemWave(emptyWave());
+    setSilenceAlert(null);
+    setDismissedAlert(null);
+    lastSampleRef.current = { elapsedMs: 0, micSilentMs: 0, sysSilentMs: 0 };
+    userScrolledUpRef.current = false;
+  }, [recording.conversation_id]);
 
   useEffect(() => {
     setMicrophoneWave((prev) => [...prev.slice(1), recording.microphone_level]);
@@ -146,15 +158,18 @@ export function RecordingView({
       sysSilentMs >= BOTH_SILENCE_WARNING_MS
     ) {
       nextAlert = "both";
-    } else if (micSilentMs >= MIC_SILENCE_WARNING_MS && !sysSilent) {
+    } else if (micSilentMs >= MIC_SILENCE_WARNING_MS) {
       nextAlert = "mic";
-    } else if (sysSilentMs >= SYS_SILENCE_WARNING_MS && !micSilent) {
+    } else if (sysSilentMs >= SYS_SILENCE_WARNING_MS) {
       nextAlert = "sys";
     }
     setSilenceAlert(nextAlert);
-    if (nextAlert === null) {
-      setDismissedAlert(null);
-    }
+    setDismissedAlert((cur) => {
+      if (cur === "mic" && !micSilent) return null;
+      if (cur === "sys" && !sysSilent) return null;
+      if (cur === "both" && (!micSilent || !sysSilent)) return null;
+      return cur;
+    });
   }, [
     recording.elapsed_ms,
     recording.microphone_level,
@@ -316,6 +331,11 @@ export function RecordingView({
             <span className="recording-screen-bar__count">
               {s.screenCount(recording.screen_capture.captured_count)}
             </span>
+            {recording.screen_capture.last_error && (
+              <span className="recording-screen-bar__error" role="status">
+                {recording.screen_capture.last_error}
+              </span>
+            )}
           </div>
           <div className="recording-screen-bar__actions">
             {(() => {

@@ -114,6 +114,8 @@ export function CursorDotField({ dimmed = false }: CursorDotFieldProps) {
     let dpr = 1;
     let width = 0;
     let height = 0;
+    let rectLeft = 0;
+    let rectTop = 0;
     let targetX = 0;
     let targetY = 0;
     let curX = 0;
@@ -127,9 +129,19 @@ export function CursorDotField({ dimmed = false }: CursorDotFieldProps) {
 
     const clickWaves: Array<{ x: number; y: number; start: number; duration: number }> = [];
 
+    const syncRect = () => {
+      if (disposed) return;
+      const r = container.getBoundingClientRect();
+      rectLeft = r.left;
+      rectTop = r.top;
+    };
+
     const syncSize = () => {
       if (disposed) return;
       dpr = Math.max(1, window.devicePixelRatio || 1);
+      const r = container.getBoundingClientRect();
+      rectLeft = r.left;
+      rectTop = r.top;
       width = Math.max(1, container.clientWidth);
       height = Math.max(1, container.clientHeight);
       canvas.width = Math.floor(width * dpr);
@@ -246,9 +258,8 @@ export function CursorDotField({ dimmed = false }: CursorDotFieldProps) {
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      const rect = container.getBoundingClientRect();
-      targetX = e.clientX - rect.left;
-      targetY = e.clientY - rect.top;
+      targetX = e.clientX - rectLeft;
+      targetY = e.clientY - rectTop;
       pointerInside = true;
       wake();
     };
@@ -260,10 +271,10 @@ export function CursorDotField({ dimmed = false }: CursorDotFieldProps) {
 
     const onPointerDown = (e: PointerEvent) => {
       if (prefersReducedMotion()) return;
-      const rect = container.getBoundingClientRect();
+      syncRect();
       clickWaves.push({
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top,
+        x: e.clientX - rectLeft,
+        y: e.clientY - rectTop,
         start: performance.now(),
         duration: 720,
       });
@@ -278,6 +289,7 @@ export function CursorDotField({ dimmed = false }: CursorDotFieldProps) {
     } else {
       window.addEventListener("resize", syncSize);
     }
+    window.addEventListener("resize", syncRect);
 
     container.addEventListener("pointermove", onPointerMove);
     container.addEventListener("pointerleave", onPointerLeave);
@@ -288,6 +300,7 @@ export function CursorDotField({ dimmed = false }: CursorDotFieldProps) {
       if (rafId !== 0) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
       window.removeEventListener("resize", syncSize);
+      window.removeEventListener("resize", syncRect);
       container.removeEventListener("pointermove", onPointerMove);
       container.removeEventListener("pointerleave", onPointerLeave);
       container.removeEventListener("pointerdown", onPointerDown);

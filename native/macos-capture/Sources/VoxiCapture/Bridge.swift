@@ -1,8 +1,13 @@
 import Foundation
 
 @_cdecl("voxi_capture_create")
-public func voxi_capture_create(_ context: UnsafeMutableRawPointer?, _ event: @escaping VoxiCaptureEventCallback, _ pcm: @escaping VoxiCapturePcmCallback) -> UnsafeMutableRawPointer? {
-    Unmanaged.passRetained(CaptureSession(context: context, eventCallback: event, pcmCallback: pcm)).toOpaque()
+public func voxi_capture_create(
+    _ context: UnsafeMutableRawPointer?,
+    _ event: VoxiCaptureEventCallback?,
+    _ pcm: VoxiCapturePcmCallback?
+) -> UnsafeMutableRawPointer? {
+    guard let event, let pcm else { return nil }
+    return Unmanaged.passRetained(CaptureSession(context: context, eventCallback: event, pcmCallback: pcm)).toOpaque()
 }
 
 @_cdecl("voxi_capture_set_microphone")
@@ -36,7 +41,7 @@ public func voxi_screen_capture_frame(
     _ maxDimension: UInt32,
     _ excludedApps: UnsafePointer<CChar>?,
     _ outRgba: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-    _ outLen: UnsafeMutablePointer<Int>?,
+    _ outLen: UnsafeMutablePointer<UInt>?,
     _ outWidth: UnsafeMutablePointer<UInt32>?,
     _ outHeight: UnsafeMutablePointer<UInt32>?,
     _ outAppName: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
@@ -67,7 +72,7 @@ public func voxi_screen_free_frame(
 @_cdecl("voxi_screen_ocr_image")
 public func voxi_screen_ocr_image(
     _ imageBytes: UnsafePointer<UInt8>?,
-    _ imageLen: Int,
+    _ imageLen: UInt,
     _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
     voxiScreenOcrImageImpl(imageBytes: imageBytes, imageLen: imageLen, outText: outText)

@@ -185,10 +185,11 @@ private final class CaptureState {
         var sampleCount: UInt64 = 0
 
         var rmsDBFS: Double? {
-            guard sampleCount > 0, sumSquares > 0 else {
+            guard sampleCount > 0, sumSquares.isFinite, sumSquares > 0 else {
                 return nil
             }
-            return 10 * log10(sumSquares / Double(sampleCount))
+            let db = 10 * log10(sumSquares / Double(sampleCount))
+            return db.isFinite ? db : nil
         }
     }
 
@@ -273,15 +274,18 @@ private final class CaptureState {
         }
         let format = AVAudioFormat(cmAudioFormatDescription: formatDescription)
 
-        let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
-        guard frameCount > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+        let rawSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard rawSamples > 0, rawSamples <= Int(Int32.max),
+              let frameCount = AVAudioFrameCount(exactly: rawSamples),
+              let copyFrameCount = Int32(exactly: rawSamples),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
             return nil
         }
         buffer.frameLength = frameCount
         let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sampleBuffer,
             at: 0,
-            frameCount: Int32(frameCount),
+            frameCount: copyFrameCount,
             into: buffer.mutableAudioBufferList
         )
         guard status == noErr else {
@@ -302,7 +306,10 @@ private final class CaptureState {
                 let count = Int(audioBuffer.mDataByteSize) / MemoryLayout<Double>.size
                 for index in 0..<count {
                     let sample = samples[index]
-                    energy.sumSquares += sample * sample
+                    guard sample.isFinite else { continue }
+                    let squared = sample * sample
+                    guard squared.isFinite else { continue }
+                    energy.sumSquares += squared
                     energy.sampleCount += 1
                 }
             }
@@ -312,7 +319,10 @@ private final class CaptureState {
                 let samples = channels[channel]
                 for frame in 0..<frames {
                     let sample = Double(samples[frame * stride])
-                    energy.sumSquares += sample * sample
+                    guard sample.isFinite else { continue }
+                    let squared = sample * sample
+                    guard squared.isFinite else { continue }
+                    energy.sumSquares += squared
                     energy.sampleCount += 1
                 }
             }

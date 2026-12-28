@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::c_void,
+    ptr::NonNull,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Arc,
     },
@@ -12,8 +13,8 @@ use std::{
 
 use async_trait::async_trait;
 use voxi_capture_api::{
-    CaptureAdapter, CaptureConfig, CaptureError, CaptureEvent, CaptureLevels, CaptureMetrics,
-    CaptureSink, PcmFrame, PreparedCapture,
+    load_level, rms_f32, store_level, CaptureAdapter, CaptureConfig, CaptureError, CaptureEvent,
+    CaptureLevels, CaptureMetrics, CaptureSink, PcmFrame, PreparedCapture, LEVEL_NONE_BITS,
 };
 use voxi_domain::{TimestampNs, TrackRole};
 
@@ -363,6 +364,8 @@ struct CallbackState {
     microphone_overrun: Arc<AtomicU64>,
     dropped_system_frames: Arc<AtomicU64>,
     dropped_microphone_frames: Arc<AtomicU64>,
+    system_level: Arc<AtomicU32>,
+    microphone_level: Arc<AtomicU32>,
     worker_generations: Option<Arc<std::sync::Mutex<Vec<u64>>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -389,10 +392,16 @@ struct GenerationGate {
     pending_frames: usize,
     failed_closed: bool,
     dropped_microphone_frames: Arc<AtomicU64>,
+    system_level: Arc<AtomicU32>,
+    microphone_level: Arc<AtomicU32>,
 }
 
 impl GenerationGate {
-    fn new(dropped_microphone_frames: Arc<AtomicU64>) -> Self {
+    fn new(
+        dropped_microphone_frames: Arc<AtomicU64>,
+        system_level: Arc<AtomicU32>,
+        microphone_level: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             active_generation: 1,
             delivered_boundary: None,
@@ -400,17 +409,21 @@ impl GenerationGate {
             pending_frames: 0,
             failed_closed: false,
             dropped_microphone_frames,
+            system_level,
+            microphone_level,
         }
     }
 
     fn push_pcm(&mut self, sink: &dyn CaptureSink, frame: PcmFrame, generation: u64) {
         if frame.role != TrackRole::Microphone {
+            store_level(&self.system_level, rms_f32(&frame.samples));
             sink.push_pcm(frame);
         } else if self.failed_closed {
             self.count_dropped_microphone_frames(1);
         } else if generation < self.active_generation {
             // A late old callback must never cross a segment boundary: drop it.
         } else if generation == self.active_generation {
+            store_level(&self.microphone_level, rms_f32(&frame.samples));
             sink.push_pcm(frame);
         } else {
             if self.pending_frames == BARRIER_FRAME_CAPACITY {
@@ -437,7 +450,9 @@ impl GenerationGate {
                         self.delivered_boundary = Some(event.generation);
                     }
                 }
-                EVENT_GAP if self.delivered_boundary == Some(event.generation) => {
+                EVENT_GAP
+                    if event.detail != 0 && self.delivered_boundary == Some(event.generation) =>
+                {
                     self.active_generation = event.generation;
                     self.delivered_boundary = None;
                 }
@@ -458,6 +473,7 @@ impl GenerationGate {
             if let Some(mut frames) = self.pending_microphone.remove(&generation) {
                 while let Some(frame) = frames.pop_front() {
                     self.pending_frames -= 1;
+                    store_level(&self.microphone_level, rms_f32(&frame.samples));
                     sink.push_pcm(frame);
                 }
             }
@@ -646,9 +662,14 @@ impl ControlMailbox {
     }
 
     fn try_push(&self, event: ControlEvent) {
-        if event.kind == EVENT_DEVICE_CHANGED
-            || (event.kind == EVENT_GAP && event.role == ROLE_MICROPHONE && event.generation > 1)
-        {
+        // Route only true microphone generation-handoff barriers into the bounded barrier lane;
+        // system output device changes and routine runtime gaps (detail == 0) belong on the
+        // coalescing lane so they can never overflow barriers and fail-close microphone capture.
+        let is_microphone_barrier = event.role == ROLE_MICROPHONE
+            && event.generation > 1
+            && (event.kind == EVENT_DEVICE_CHANGED
+                || (event.kind == EVENT_GAP && event.detail != 0));
+        if is_microphone_barrier {
             if self.barrier_sender.try_send(event).is_err() {
                 self.dropped_events.fetch_add(1, Ordering::Release);
                 self.barrier_overflow.store(1, Ordering::Release);
@@ -716,13 +737,21 @@ impl CallbackState {
         let microphone_overrun = Arc::new(AtomicU64::new(0));
         let dropped_system_frames = Arc::new(AtomicU64::new(0));
         let dropped_microphone_frames = Arc::new(AtomicU64::new(0));
+        let system_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
+        let microphone_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
         let system_for_worker = Arc::clone(&system_overrun);
         let microphone_for_worker = Arc::clone(&microphone_overrun);
         let dropped_microphone_for_worker = Arc::clone(&dropped_microphone_frames);
+        let system_level_for_worker = Arc::clone(&system_level);
+        let microphone_level_for_worker = Arc::clone(&microphone_level);
         let control_for_worker = Arc::clone(&control);
         let generations_for_worker = worker_generations.clone();
         let worker = std::thread::spawn(move || {
-            let mut gate = GenerationGate::new(dropped_microphone_for_worker);
+            let mut gate = GenerationGate::new(
+                dropped_microphone_for_worker,
+                system_level_for_worker,
+                microphone_level_for_worker,
+            );
             loop {
                 drain_controls(
                     &*worker_sink,
@@ -781,6 +810,8 @@ impl CallbackState {
             microphone_overrun,
             dropped_system_frames,
             dropped_microphone_frames,
+            system_level,
+            microphone_level,
             worker_generations,
             worker: Some(worker),
         }
@@ -943,9 +974,10 @@ unsafe extern "C" fn event_callback(
 
 pub struct MacOsCaptureAdapter {
     native: *mut c_void,
-    state: Option<Box<CallbackState>>,
+    state: Option<NonNull<CallbackState>>,
     native_bridge: Box<dyn NativeCaptureBridge>,
-    levels: CaptureLevels,
+    system_level: Arc<AtomicU32>,
+    microphone_level: Arc<AtomicU32>,
     metrics: CaptureMetrics,
     lifecycle: Lifecycle,
     preferred_microphone: Option<String>,
@@ -959,7 +991,8 @@ impl Default for MacOsCaptureAdapter {
             native: std::ptr::null_mut(),
             state: None,
             native_bridge: Box::new(SystemNativeCaptureBridge),
-            levels: CaptureLevels::default(),
+            system_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+            microphone_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
             metrics: CaptureMetrics::default(),
             lifecycle: Lifecycle::new(),
             preferred_microphone: None,
@@ -970,18 +1003,25 @@ impl Default for MacOsCaptureAdapter {
 impl Drop for MacOsCaptureAdapter {
     fn drop(&mut self) {
         if self.native.is_null() {
+            if let Some(state_ptr) = self.state.take() {
+                // SAFETY: `native` is null, so no native callbacks can reference `state_ptr`.
+                let mut state = unsafe { Box::from_raw(state_ptr.as_ptr()) };
+                state.shutdown();
+            }
             return;
         }
         if self.native_bridge.stop(self.native) == 0 {
             self.native_bridge.destroy(self.native);
             self.native = std::ptr::null_mut();
-            self.state.take();
-        } else {
-            // Native callbacks can still reach CallbackState, so both allocations must leak
-            // rather than allowing Drop to turn a failed stop into a use-after-free.
-            if let Some(state) = self.state.take() {
-                Box::leak(state);
+            if let Some(state_ptr) = self.state.take() {
+                // SAFETY: `stop()` returned 0 and `destroy()` completed, so callbacks are quiescent.
+                let mut state = unsafe { Box::from_raw(state_ptr.as_ptr()) };
+                state.shutdown();
             }
+        } else {
+            // Native callbacks can still reach CallbackState, so intentionally leave the
+            // raw allocation un-reclaimed rather than materializing a Box or freeing it.
+            self.state = None;
         }
     }
 }
@@ -993,7 +1033,8 @@ impl MacOsCaptureAdapter {
             native: std::ptr::null_mut(),
             state: None,
             native_bridge,
-            levels: CaptureLevels::default(),
+            system_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+            microphone_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
             metrics: CaptureMetrics::default(),
             lifecycle: Lifecycle::new(),
             preferred_microphone: None,
@@ -1002,12 +1043,12 @@ impl MacOsCaptureAdapter {
 
     #[doc(hidden)]
     pub fn invoke_test_pcm(&self, role: u32, samples: &[f32], timestamp_ns: u64) {
-        let Some(state) = self.state.as_deref() else {
+        let Some(state_ptr) = self.state else {
             return;
         };
         unsafe {
             pcm_callback(
-                (state as *const CallbackState).cast_mut().cast(),
+                state_ptr.as_ptr().cast(),
                 role,
                 samples.as_ptr(),
                 samples.len() as u32,
@@ -1173,13 +1214,21 @@ impl CaptureAdapter for MacOsCaptureAdapter {
     async fn start(&mut self, sink: Arc<dyn CaptureSink>) -> Result<(), CaptureError> {
         self.lifecycle.begin_start()?;
         self.metrics = CaptureMetrics::default();
-        let mut state = Box::new(CallbackState::new(Arc::clone(&sink)));
+        let state = CallbackState::new(Arc::clone(&sink));
+        let system_level = Arc::clone(&state.system_level);
+        let microphone_level = Arc::clone(&state.microphone_level);
+        // Convert to a raw pointer BEFORE exposing the context pointer to native threads so
+        // moving `NonNull<CallbackState>` into `self.state` never asserts LLVM `noalias`/Unique.
+        let state_ptr =
+            NonNull::new(Box::into_raw(Box::new(state))).expect("Box::into_raw returned null");
         let native = self.native_bridge.create(
-            (&mut *state) as *mut CallbackState as *mut c_void,
+            state_ptr.as_ptr().cast::<c_void>(),
             event_callback,
             pcm_callback,
         );
         if native.is_null() {
+            // SAFETY: native session creation failed, so no native threads hold `state_ptr`.
+            let mut state = unsafe { Box::from_raw(state_ptr.as_ptr()) };
             state.shutdown();
             self.lifecycle.finish_stop();
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -1187,6 +1236,8 @@ impl CaptureAdapter for MacOsCaptureAdapter {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             return Err(CaptureError::NativeFailure(1));
         }
+        self.system_level = system_level;
+        self.microphone_level = microphone_level;
         self.native_bridge
             .set_microphone(native, self.preferred_microphone.as_deref());
         let start_status = self.native_bridge.start(native);
@@ -1195,6 +1246,8 @@ impl CaptureAdapter for MacOsCaptureAdapter {
             let stop_status = self.native_bridge.stop(native);
             if stop_status == 0 {
                 self.native_bridge.destroy(native);
+                // SAFETY: `stop()` returned 0 and `destroy()` completed, so callbacks are quiescent.
+                let mut state = unsafe { Box::from_raw(state_ptr.as_ptr()) };
                 state.shutdown();
                 self.metrics = state.metrics();
                 self.lifecycle.finish_stop();
@@ -1206,13 +1259,13 @@ impl CaptureAdapter for MacOsCaptureAdapter {
                     code: start_status.unsigned_abs(),
                 });
                 self.native = native;
-                self.state = Some(state);
+                self.state = Some(state_ptr);
                 return Err(CaptureError::NativeFailure(stop_status.unsigned_abs()));
             }
             return Err(start_error);
         }
         self.native = native;
-        self.state = Some(state);
+        self.state = Some(state_ptr);
         Ok(())
     }
 
@@ -1225,23 +1278,29 @@ impl CaptureAdapter for MacOsCaptureAdapter {
             self.native_bridge.destroy(self.native);
         }
         self.native = std::ptr::null_mut();
-        if let Some(state) = self.state.as_mut() {
+        if let Some(state_ptr) = self.state.take() {
+            // SAFETY: `stop()` returned 0 and `destroy()` completed, so callbacks are quiescent.
+            let mut state = unsafe { Box::from_raw(state_ptr.as_ptr()) };
             state.shutdown();
             self.metrics = state.metrics();
         }
-        self.state = None;
         self.lifecycle.finish_stop();
         Ok(())
     }
 
     fn levels(&self) -> CaptureLevels {
-        self.levels
+        CaptureLevels {
+            system_rms: load_level(&self.system_level),
+            microphone_rms: load_level(&self.microphone_level),
+        }
     }
 
     fn metrics(&self) -> CaptureMetrics {
-        self.state
-            .as_deref()
-            .map_or(self.metrics, CallbackState::metrics)
+        self.state.map_or(self.metrics, |state_ptr| {
+            // SAFETY: `state_ptr` remains valid until `stop() == 0` and `destroy()`,
+            // and `CallbackState::metrics` only reads atomics through a shared reference.
+            unsafe { state_ptr.as_ref() }.metrics()
+        })
     }
 }
 

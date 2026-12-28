@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -39,14 +39,31 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn create() -> Result<Self, ServerError> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("voxi-sherpa-{}-{nanos}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| ServerError::Spawn(e.to_string()))?;
-        Ok(Self { path: dir })
+        let base = env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("voxi-sherpa-{pid}-{nanos:x}-{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(ServerError::Spawn(e.to_string())),
+            }
+        }
+        Err(ServerError::Spawn(
+            "failed to create private sherpa temp directory".to_owned(),
+        ))
     }
 }
 
@@ -153,7 +170,18 @@ pub fn transcribe_wav_batch(
     let mut wav_paths = Vec::with_capacity(wav_chunks.len());
     for (idx, bytes) in wav_chunks.iter().enumerate() {
         let path = tmp.path.join(format!("seg_{idx:04}.wav"));
-        fs::write(&path, bytes).map_err(|e| ServerError::Spawn(e.to_string()))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&path)
+            .map_err(|e| ServerError::Spawn(e.to_string()))?;
+        f.write_all(bytes)
+            .map_err(|e| ServerError::Spawn(e.to_string()))?;
         wav_paths.push(path);
     }
 
@@ -295,5 +323,20 @@ mod tests {
     fn rejects_invalid_sherpa_stdout_json() {
         let err = parse_sherpa_stdout("not-json").unwrap_err();
         assert!(matches!(err, ServerError::Parse(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_dir_guard_enforces_0700_and_removes_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = {
+            let guard = TempDirGuard::create().unwrap();
+            let meta = fs::symlink_metadata(&guard.path).unwrap();
+            assert!(!meta.file_type().is_symlink());
+            assert!(meta.file_type().is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            guard.path.clone()
+        };
+        assert!(!path.exists());
     }
 }

@@ -1,7 +1,8 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        mpsc::{self, SyncSender},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -261,6 +262,83 @@ fn transcribe_single_segment(
     Ok(turns)
 }
 
+fn transcribe_tagged_segments<F>(
+    manager: &WhisperServerManager,
+    work: Vec<(TrackRole, &str, SpeechSegment)>,
+    options: &TranscribeOptions,
+    stage_noun: &str,
+    on_progress: &mut F,
+) -> Result<Vec<TranscriptTurn>, PipelineError>
+where
+    F: FnMut(TranscriptionProgress),
+{
+    let total_segments = work.len() as u32;
+    if total_segments == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut raw_turns = Vec::new();
+    let mut completed = 0_u32;
+
+    match &options.engine {
+        TranscribeEngine::Sherpa {
+            binary_path,
+            model,
+            threads,
+        } => {
+            for batch in work.chunks(SHERPA_BATCH_SIZE) {
+                on_progress(TranscriptionProgress {
+                    stage_label: format!("Transcribing {stage_noun} (GigaAM)..."),
+                    completed_segments: completed,
+                    total_segments,
+                });
+                let wavs: Vec<Vec<u8>> = batch
+                    .iter()
+                    .map(|(_, _, seg)| encode_wav_16k_mono(&seg.pcm))
+                    .collect();
+                let texts = sherpa::transcribe_wav_batch(binary_path, model, &wavs, *threads)?;
+                for ((track, speaker, segment), raw_text) in batch.iter().zip(texts) {
+                    if let Some(text) = clean_segment_text_with_options(
+                        &raw_text,
+                        &options.vocabulary,
+                        options.remove_filler_words,
+                    ) {
+                        raw_turns.push(TranscriptTurn {
+                            start_ms: segment.start_ms,
+                            end_ms: segment.end_ms.max(segment.start_ms + 100),
+                            speaker: (*speaker).to_owned(),
+                            track: *track,
+                            text,
+                        });
+                    }
+                }
+                completed += batch.len() as u32;
+            }
+        }
+        _ => {
+            for (track, speaker, segment) in work {
+                on_progress(TranscriptionProgress {
+                    stage_label: format!("Transcribing {stage_noun}..."),
+                    completed_segments: completed,
+                    total_segments,
+                });
+                raw_turns.extend(transcribe_single_segment(
+                    manager, options, track, speaker, &segment,
+                )?);
+                completed += 1;
+            }
+        }
+    }
+
+    on_progress(TranscriptionProgress {
+        stage_label: "Finalizing transcript...".to_owned(),
+        completed_segments: total_segments,
+        total_segments,
+    });
+
+    Ok(assemble_dialogue(raw_turns))
+}
+
 /// Runs post-call VAD + local ASR transcription (`whisper-server` or `sherpa-onnx`) on `microphone.flac` and `system.flac`.
 pub fn transcribe_dual_track_flac<F>(
     manager: &WhisperServerManager,
@@ -287,82 +365,26 @@ where
     drop(mic_pcm);
     drop(sys_pcm);
 
-    let total_segments = (mic_segments.len() + sys_segments.len()) as u32;
-    if total_segments == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut raw_turns = Vec::new();
-    let mut completed = 0_u32;
-
-    let mut work: Vec<(TrackRole, SpeechSegment)> = mic_segments
+    let mut work: Vec<(TrackRole, &str, SpeechSegment)> = mic_segments
         .into_iter()
-        .map(|s| (TrackRole::Microphone, s))
-        .chain(sys_segments.into_iter().map(|s| (TrackRole::System, s)))
+        .map(|s| {
+            (
+                TrackRole::Microphone,
+                default_speaker_label(TrackRole::Microphone),
+                s,
+            )
+        })
+        .chain(sys_segments.into_iter().map(|s| {
+            (
+                TrackRole::System,
+                default_speaker_label(TrackRole::System),
+                s,
+            )
+        }))
         .collect();
-    work.sort_by_key(|(_, seg)| seg.start_ms);
+    work.sort_by_key(|(_, _, seg)| seg.start_ms);
 
-    match &options.engine {
-        TranscribeEngine::Sherpa {
-            binary_path,
-            model,
-            threads,
-        } => {
-            for batch in work.chunks(SHERPA_BATCH_SIZE) {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing speech (GigaAM)...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                let wavs: Vec<Vec<u8>> = batch
-                    .iter()
-                    .map(|(_, seg)| encode_wav_16k_mono(&seg.pcm))
-                    .collect();
-                let texts = sherpa::transcribe_wav_batch(binary_path, model, &wavs, *threads)?;
-                for ((track, segment), raw_text) in batch.iter().zip(texts) {
-                    if let Some(text) = clean_segment_text_with_options(
-                        &raw_text,
-                        &options.vocabulary,
-                        options.remove_filler_words,
-                    ) {
-                        raw_turns.push(TranscriptTurn {
-                            start_ms: segment.start_ms,
-                            end_ms: segment.end_ms.max(segment.start_ms + 100),
-                            speaker: default_speaker_label(*track).to_owned(),
-                            track: *track,
-                            text,
-                        });
-                    }
-                }
-                completed += batch.len() as u32;
-            }
-        }
-        _ => {
-            for (track, segment) in work {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing speech...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                raw_turns.extend(transcribe_single_segment(
-                    manager,
-                    options,
-                    track,
-                    default_speaker_label(track),
-                    &segment,
-                )?);
-                completed += 1;
-            }
-        }
-    }
-
-    on_progress(TranscriptionProgress {
-        stage_label: "Finalizing transcript...".to_owned(),
-        completed_segments: total_segments,
-        total_segments,
-    });
-
-    Ok(assemble_dialogue(raw_turns))
+    transcribe_tagged_segments(manager, work, options, "speech", &mut on_progress)
 }
 
 /// Runs VAD + local ASR transcription on a single mono 16 kHz PCM stream (used for imported audio files).
@@ -383,75 +405,12 @@ where
     });
 
     let segments = segment_speech(pcm_16k, VadConfig::default());
-    let total_segments = segments.len() as u32;
-    if total_segments == 0 {
-        return Ok(Vec::new());
-    }
+    let work: Vec<(TrackRole, &str, SpeechSegment)> = segments
+        .into_iter()
+        .map(|s| (TrackRole::System, speaker_label, s))
+        .collect();
 
-    let mut raw_turns = Vec::new();
-    let mut completed = 0_u32;
-
-    match &options.engine {
-        TranscribeEngine::Sherpa {
-            binary_path,
-            model,
-            threads,
-        } => {
-            for batch in segments.chunks(SHERPA_BATCH_SIZE) {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing audio (GigaAM)...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                let wavs: Vec<Vec<u8>> = batch
-                    .iter()
-                    .map(|seg| encode_wav_16k_mono(&seg.pcm))
-                    .collect();
-                let texts = sherpa::transcribe_wav_batch(binary_path, model, &wavs, *threads)?;
-                for (segment, raw_text) in batch.iter().zip(texts) {
-                    if let Some(text) = clean_segment_text_with_options(
-                        &raw_text,
-                        &options.vocabulary,
-                        options.remove_filler_words,
-                    ) {
-                        raw_turns.push(TranscriptTurn {
-                            start_ms: segment.start_ms,
-                            end_ms: segment.end_ms.max(segment.start_ms + 100),
-                            speaker: speaker_label.to_owned(),
-                            track: TrackRole::System,
-                            text,
-                        });
-                    }
-                }
-                completed += batch.len() as u32;
-            }
-        }
-        _ => {
-            for segment in segments {
-                on_progress(TranscriptionProgress {
-                    stage_label: "Transcribing audio...".to_owned(),
-                    completed_segments: completed,
-                    total_segments,
-                });
-                raw_turns.extend(transcribe_single_segment(
-                    manager,
-                    options,
-                    TrackRole::System,
-                    speaker_label,
-                    &segment,
-                )?);
-                completed += 1;
-            }
-        }
-    }
-
-    on_progress(TranscriptionProgress {
-        stage_label: "Finalizing transcript...".to_owned(),
-        completed_segments: total_segments,
-        total_segments,
-    });
-
-    Ok(assemble_dialogue(raw_turns))
+    transcribe_tagged_segments(manager, work, options, "audio", &mut on_progress)
 }
 
 enum LiveMsg {
@@ -461,8 +420,11 @@ enum LiveMsg {
 
 /// Real-time background transcriber fed by non-blocking PCM frames during a call.
 pub struct LiveTranscriber {
-    tx: SyncSender<LiveMsg>,
-    aborted: Arc<std::sync::atomic::AtomicBool>,
+    tx: Option<SyncSender<LiveMsg>>,
+    aborted: Arc<AtomicBool>,
+    dropped_mic_samples: Arc<AtomicU64>,
+    dropped_sys_samples: Arc<AtomicU64>,
+    spawn_error: Option<String>,
     handle: Option<JoinHandle<Result<Vec<TranscriptTurn>, PipelineError>>>,
 }
 
@@ -476,9 +438,15 @@ impl LiveTranscriber {
         F: FnMut(TranscriptTurn) + Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel::<LiveMsg>(512);
-        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let dropped_mic_samples = Arc::new(AtomicU64::new(0));
+        let dropped_sys_samples = Arc::new(AtomicU64::new(0));
+
         let aborted_worker = Arc::clone(&aborted);
-        let handle = thread::Builder::new()
+        let dropped_mic_worker = Arc::clone(&dropped_mic_samples);
+        let dropped_sys_worker = Arc::clone(&dropped_sys_samples);
+
+        let spawned = thread::Builder::new()
             .name("voxi-live-asr".to_owned())
             .spawn(move || -> Result<Vec<TranscriptTurn>, PipelineError> {
                 let vad = VadConfig {
@@ -489,34 +457,53 @@ impl LiveTranscriber {
                 let mut mic_vad = LiveVadTracker::new(vad);
                 let mut sys_vad = LiveVadTracker::new(vad);
                 let mut collected = Vec::new();
+                let mut first_error: Option<PipelineError> = None;
 
-                let mut process_segment = |track: TrackRole, seg: SpeechSegment| {
-                    if let Ok(turns) = transcribe_single_segment(
+                let mut process_segment =
+                    |track: TrackRole, seg: SpeechSegment| match transcribe_single_segment(
                         &manager,
                         &options,
                         track,
                         default_speaker_label(track),
                         &seg,
                     ) {
-                        for turn in turns {
-                            on_turn(turn.clone());
-                            collected.push(turn);
+                        Ok(turns) => {
+                            for turn in turns {
+                                on_turn(turn.clone());
+                                collected.push(turn);
+                            }
                         }
-                    }
-                };
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    };
 
                 while let Ok(msg) = rx.recv() {
-                    if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    if aborted_worker.load(Ordering::Acquire) {
                         return Ok(assemble_dialogue(collected));
                     }
                     match msg {
                         LiveMsg::Audio { track, samples } => {
-                            let segments = match track {
-                                TrackRole::Microphone => mic_vad.push_48k_pcm(&samples, 1),
-                                TrackRole::System => sys_vad.push_48k_pcm(&samples, 2),
+                            let (vad_tracker, dropped_counter, channels) = match track {
+                                TrackRole::Microphone => (&mut mic_vad, &dropped_mic_worker, 1),
+                                TrackRole::System => (&mut sys_vad, &dropped_sys_worker, 2),
                             };
+                            let dropped = dropped_counter.swap(0, Ordering::AcqRel) as usize;
+                            if dropped > 0 {
+                                if let Some(flushed) =
+                                    vad_tracker.advance_dropped_48k_pcm(dropped, channels)
+                                {
+                                    if aborted_worker.load(Ordering::Acquire) {
+                                        return Ok(assemble_dialogue(collected));
+                                    }
+                                    process_segment(track, flushed);
+                                }
+                            }
+                            let segments = vad_tracker.push_48k_pcm(&samples, channels);
                             for seg in segments {
-                                if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                                if aborted_worker.load(Ordering::Acquire) {
                                     return Ok(assemble_dialogue(collected));
                                 }
                                 process_segment(track, seg);
@@ -526,7 +513,7 @@ impl LiveTranscriber {
                     }
                 }
 
-                if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                if aborted_worker.load(Ordering::Acquire) {
                     return Ok(assemble_dialogue(collected));
                 }
 
@@ -534,7 +521,7 @@ impl LiveTranscriber {
                     (TrackRole::Microphone, mic_vad.flush()),
                     (TrackRole::System, sys_vad.flush()),
                 ] {
-                    if aborted_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    if aborted_worker.load(Ordering::Acquire) {
                         break;
                     }
                     if let Some(seg) = opt {
@@ -542,26 +529,57 @@ impl LiveTranscriber {
                     }
                 }
 
+                if collected.is_empty() {
+                    if let Some(err) = first_error {
+                        return Err(err);
+                    }
+                }
                 Ok(assemble_dialogue(collected))
-            })
-            .expect("spawn live asr thread");
+            });
 
-        Self {
-            tx,
-            aborted,
-            handle: Some(handle),
+        match spawned {
+            Ok(handle) => Self {
+                tx: Some(tx),
+                aborted,
+                dropped_mic_samples,
+                dropped_sys_samples,
+                spawn_error: None,
+                handle: Some(handle),
+            },
+            Err(err) => Self {
+                tx: None,
+                aborted,
+                dropped_mic_samples,
+                dropped_sys_samples,
+                spawn_error: Some(format!("spawn live asr thread: {err}")),
+                handle: None,
+            },
         }
     }
 
     pub fn try_push_audio(&self, track: TrackRole, samples: &[f32]) {
-        let _ = self.tx.try_send(LiveMsg::Audio {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        if let Err(TrySendError::Full(_)) = tx.try_send(LiveMsg::Audio {
             track,
             samples: samples.to_vec(),
-        });
+        }) {
+            let counter = match track {
+                TrackRole::Microphone => &self.dropped_mic_samples,
+                TrackRole::System => &self.dropped_sys_samples,
+            };
+            counter.fetch_add(samples.len() as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn finish(mut self) -> Result<Vec<TranscriptTurn>, PipelineError> {
-        let _ = self.tx.send(LiveMsg::Finish);
+        if let Some(err) = self.spawn_error.take() {
+            return Err(ServerError::Spawn(err).into());
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(LiveMsg::Finish);
+        }
         if let Some(handle) = self.handle.take() {
             return handle
                 .join()
@@ -572,9 +590,64 @@ impl LiveTranscriber {
 
     /// Signals the live worker to stop immediately without draining remaining segments.
     pub fn abort(mut self) {
-        self.aborted
-            .store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.tx.try_send(LiveMsg::Finish);
+        self.aborted.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(LiveMsg::Finish);
+        }
         drop(self.handle.take());
+    }
+}
+
+impl Drop for LiveTranscriber {
+    fn drop(&mut self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(LiveMsg::Finish);
+        }
+        drop(self.handle.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_transcriber_surfaces_fatal_asr_error_when_zero_turns_produced() {
+        let opts = TranscribeOptions {
+            engine: TranscribeEngine::Whisper {
+                server_path: PathBuf::from("/nonexistent/voxi-whisper-server-missing"),
+                model_path: PathBuf::from("/nonexistent/voxi-model.bin"),
+                backend: BackendMode::Cpu,
+                language: "en".to_owned(),
+            },
+            vocabulary: Vec::new(),
+            remove_filler_words: false,
+        };
+        let live = LiveTranscriber::start(WhisperServerManager::new(), opts, |_| {});
+        // Push 0.5s active 48kHz mono speech + 0.7s silence to trigger one VAD segment.
+        live.try_push_audio(TrackRole::Microphone, &vec![0.5_f32; 24_000]);
+        live.try_push_audio(TrackRole::Microphone, &vec![0.0_f32; 33_600]);
+        let res = live.finish();
+        assert!(
+            res.is_err(),
+            "expected fatal ASR error to surface on finish"
+        );
+    }
+
+    #[test]
+    fn live_transcriber_drop_signals_worker_without_panicking() {
+        let opts = TranscribeOptions {
+            engine: TranscribeEngine::Whisper {
+                server_path: PathBuf::from("/nonexistent/voxi-whisper-server-missing"),
+                model_path: PathBuf::from("/nonexistent/voxi-model.bin"),
+                backend: BackendMode::Cpu,
+                language: "en".to_owned(),
+            },
+            vocabulary: Vec::new(),
+            remove_filler_words: false,
+        };
+        let live = LiveTranscriber::start(WhisperServerManager::new(), opts, |_| {});
+        drop(live);
     }
 }

@@ -16,6 +16,47 @@ fn platform_ocr(image_bytes: &[u8]) -> Result<Option<String>, String> {
     }
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn wait_child_stdout_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::time::Instant;
+
+    let stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(4 * 1024 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return status.success().then_some(bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn run_tesseract(image_bytes: &[u8], lang: &str) -> Option<String> {
     use std::io::Write;
@@ -31,11 +72,8 @@ fn run_tesseract(image_bytes: &[u8], lang: &str) -> Option<String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(image_bytes);
     }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let stdout = wait_child_stdout_with_timeout(child, std::time::Duration::from_secs(15))?;
+    Some(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -56,7 +94,36 @@ fn platform_ocr(_image_bytes: &[u8]) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn platform_ocr(_image_bytes: &[u8]) -> Result<Option<String>, String> {
     Ok(None)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn wait_child_stdout_with_timeout_returns_output_and_kills_slow_child() {
+        let fast = Command::new("sh")
+            .args(["-c", "printf hello"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = wait_child_stdout_with_timeout(fast, Duration::from_secs(2)).unwrap();
+        assert_eq!(out, b"hello");
+
+        let slow = Command::new("sh")
+            .args(["-c", "sleep 10"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        assert!(wait_child_stdout_with_timeout(slow, Duration::from_millis(120)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }
