@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 
 #[repr(C)]
+#[allow(dead_code)]
 pub(crate) struct NativeSession {
     _private: [u8; 0],
 }
