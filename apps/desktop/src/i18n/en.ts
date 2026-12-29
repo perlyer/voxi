@@ -138,10 +138,10 @@ export const EN: UiStrings = {
   whatsNew: {
     title: (version) => `What's new in Voxi v${version}`,
     items: [
-      "Reliability & security: fixed macOS capture race/UAF and Incognito Display-mode privacy bypass, hardened auto-updater (allowlist + required SHA-256), and strict audio streamer origin checks.",
-      "RFC 9639 bit-exact fixed-4096 FLAC finalization and cleaner crash recovery with visual spool cleanup.",
-      "Docked screenshot markup bar, HiDPI Canvas onboarding wave backdrop (replacing 1,600+ SVG nodes), and smoother rAF audio playhead.",
-      "Layout-independent shortcuts, unsaved-changes guard and duplicate shortcut warnings in Settings, refined 760×520 layout, and .webm/.opus import support.",
+      "Markdown Notes workspace: edit, export, and run multiple AI templates per call with live cancellation and zero truncation; replaced the legacy Knowledge Graph UI with Ask Voxi 2.0 and sidebar FTS5 search.",
+      "System-wide Push-to-Talk voice dictation: lightweight mic-only capture, unfocused floating HUD, clipboard auto-paste, and in-RAM dictation history.",
+      "Flexible speaker diarization (offline clustering + SHA-256 verified Sherpa-ONNX / HTTP / cloud engines), local calendar & Pre-Meeting Brief, NLMS echo cancellation, and JSON webhooks.",
+      "Grouped Settings & 90 audit fixes: eliminated macOS dictation FFI UAF, broken Linux/Windows capture builds, React hooks & annotator text-tool crashes, unredacted screenshot streaming, MCP secret leaks, DB lock contention, and clipped popovers.",
     ],
     closeBtn: "Got it",
   },

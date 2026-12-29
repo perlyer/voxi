@@ -143,7 +143,7 @@ function makeMinimalView(): DesktopViewState {
     ai_notes: [],
     user_notes: "",
     platform: "macos",
-    app_version: "0.5.3",
+    app_version: "0.6.0",
   } as unknown as DesktopViewState;
 }
 

@@ -31,7 +31,7 @@
 
 **Voxi** silently records Zoom, Google Meet, Microsoft Teams, Discord, Telegram, and browser meetings into two lossless FLAC tracks (`You` / `Other`), imports &amp; transcribes existing audio/video files, captures key visual context on screen without recording heavy video, and transcribes speech **100% offline** via its built-in **Universal GGUF** engine (`transcribe-cpp` with Apple Metal — 15 curated models including Parakeet v3, GigaAM v4, Qwen3-ASR, Canary, Cohere, and Whisper Turbo) plus legacy `whisper.cpp` and `sherpa-onnx`. Audio, aligned call screenshots, OCR text, SQLite FTS5 search, local LLM / Apple Intelligence meeting notes, Obsidian Markdown exports, and the optional Knowledge Graph stay on your machine with zero bots, zero cloud, and zero telemetry.
 
-## What's inside (v0.5.3)
+## What's inside (v0.6.0)
 
 - **Built-in Universal GGUF speech engine (zero external binaries).** Ships with `transcribe-cpp` (Apple Metal on Apple Silicon, CPU everywhere) and 15 curated SHA-256 verified models (`Parakeet TDT v3 / Ultra`, `GigaAM v4 / v3`, `Qwen3-ASR 0.6B / 1.7B`, `Canary 1B v2`, `Whisper Small / Medium / Large v3 Turbo`, `Cohere Transcribe 2 / Nano`, `SenseVoice Small`, `Moonshine Base`), plus custom `.gguf` file support and automatic idle RAM/VRAM unloading. Legacy `whisper.cpp` and `sherpa-onnx` remain available.
 - **Audio &amp; video file import.** Import and transcribe existing recordings (`.mp3`, `.m4a`, `.mp4`, `.wav`, `.flac`, `.ogg`, `.aiff`, `.aac`, `.mov`, plus `.webm`/`.opus` via local `ffmpeg` when installed) via the **Import Audio** button or drag-and-drop into the window.
