@@ -29,7 +29,7 @@
   <img src="./.github/readme/hero.png" width="100%" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
 </p>
 
-**Voxi** silently records Zoom, Google Meet, Microsoft Teams, Discord, Telegram, and browser meetings into two lossless FLAC tracks (`You` / `Other`), imports &amp; transcribes existing audio/video files, captures key visual context on screen without recording heavy video, and transcribes speech **100% offline** via its built-in **Universal GGUF** engine (`transcribe-cpp` with Apple Metal — 15 curated models including Parakeet v3, GigaAM v4, Qwen3-ASR, Canary, Cohere, and Whisper Turbo) plus legacy `whisper.cpp` and `sherpa-onnx`. Audio, aligned call screenshots, OCR text, SQLite FTS5 search, local LLM / Apple Intelligence meeting notes, Obsidian Markdown exports, and the optional Knowledge Graph stay on your machine with zero bots, zero cloud, and zero telemetry.
+**Voxi** silently records Zoom, Google Meet, Microsoft Teams, Discord, Telegram, and browser meetings into two lossless FLAC tracks (`You` / `Other`), imports &amp; transcribes existing audio/video files, captures key visual context on screen without recording heavy video, and transcribes speech **100% offline** via its built-in **Universal GGUF** engine (`transcribe-cpp` with Apple Metal — 15 curated models including Parakeet v3, GigaAM v4, Qwen3-ASR, Canary, Cohere, and Whisper Turbo) plus legacy `whisper.cpp` and `sherpa-onnx`. Audio, aligned call screenshots, OCR text, SQLite FTS5 search, Markdown meeting notes, Ask Voxi 2.0 Q&amp;A, Push-to-Talk dictation, speaker diarization, and Obsidian exports stay on your machine with zero bots, zero cloud, and zero telemetry.
 
 ## What's inside (v0.6.0)
 
@@ -41,7 +41,7 @@
 - **Post-processing &amp; hooks.** Optional RU/EN filler-word removal, upgraded n-gram fuzzy custom vocabulary, and executable post-transcription hooks (`hooks/transcription`).
 - **Dual-track audio player, speakers &amp; filters.** Synchronized `You` / `Other` playback with an alternating speaker-colored waveform, track toggles, `1×`–`2×` speed, clickable screenshot markers on the scrub bar, inline speaker rename, and 1-click speaker filter chips.
 - **Transparent AI Templates, Project Rules, Built-in AI Configurator &amp; MCP (`Voxi --mcp`).** Dedicated **Templates** tab with visible, editable Markdown templates (`Summary`, `Task List`, `Roadmap`, or import any `.md` example), **Project Rules** (auto-match calls by keywords, run project-specific templates, and auto-export `.md` copies into the project folder), a native **Configure with AI** assistant with safe diff preview before applying, and a local stdio **MCP server (`Voxi --mcp`)** for Cursor / Claude Desktop / Antigravity (API keys redacted). Works with **Apple Intelligence** (macOS 26+), Ollama, LM Studio, cloud APIs, or built-in `llama-server`.
-- **Visual Ask Voxi, optional Knowledge Graph &amp; Obsidian export.** Full-text search across spoken transcripts and on-screen OCR (`SQLite FTS5`), chat with clickable `[MM:SS]` citations, optional Knowledge Graph on HTML5 Canvas (can be hidden in Settings → General), batch analysis, and **Obsidian** Markdown export with embedded annotated screenshots.
+- **Ask Voxi 2.0, Markdown Notes workspace &amp; Obsidian export.** Full-text search across spoken transcripts, user memos, and on-screen OCR (`SQLite FTS5`), multi-call Q&amp;A with project/date/call scopes and clickable `[MM:SS]` citations, live memo bookmarks during calls, batch archive AI analysis, system-wide Push-to-Talk voice dictation, flexible offline/HTTP speaker diarization, local calendar Pre-Meeting Briefs, JSON webhooks, and **Obsidian** Markdown export with embedded annotated screenshots.
 - **System tray, customizable global shortcuts, autostart &amp; retention.** Rebind every global shortcut in Settings → Shortcuts, enable autostart on login, launch minimized (`--start-hidden`), trigger recording via CLI (`--toggle-recording`), enable subtle start/stop sound cues, set auto-retention cleanup (`retention_days`), and get automatic background update checks:
   - `⌘⇧0` / `Ctrl+Shift+0` — Start / Stop recording *(customizable)*
   - `⌘⇧9` / `Ctrl+Shift+9` — Quick screenshot *(customizable)*
@@ -61,8 +61,8 @@
   </tr>
   <tr>
     <td width="50%">
-      <img src="./.github/readme/graph.png" width="100%" alt="Interactive Knowledge Graph connecting calls, projects, people, and topics" />
-      <p align="center"><sub><strong>Knowledge Graph &amp; Batch AI</strong> — interactive entity connections + archive analysis</sub></p>
+      <img src="./.github/readme/ask.png" width="100%" alt="Ask Voxi 2.0 cross-call Q&amp;A with scopes, date filters, and clickable timestamp citations" />
+      <p align="center"><sub><strong>Ask Voxi 2.0 &amp; Batch AI</strong> — multi-call memory with scopes, date ranges, and clickable citations</sub></p>
     </td>
     <td width="50%">
       <img src="./.github/readme/recording.png" width="100%" alt="Voxi dual-track live recording view with quick screenshot and annotation controls" />

@@ -327,6 +327,7 @@
           <button type="button" class="tour-tab" role="tab" id="tab-hero" aria-selected="true" aria-controls="tour-panel" data-slide="hero" data-i18n="tab_hero">Transcript &amp; Playback</button>
           <button type="button" class="tour-tab" role="tab" id="tab-recording" aria-selected="false" aria-controls="tour-panel" data-slide="recording" data-i18n="tab_recording">Live Call Capture</button>
           <button type="button" class="tour-tab" role="tab" id="tab-visuals" aria-selected="false" aria-controls="tour-panel" data-slide="visuals" data-i18n="tab_visuals">Screen &amp; Annotations</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-ask" aria-selected="false" aria-controls="tour-panel" data-slide="ask" data-i18n="tab_ask">Ask Voxi</button>
           <button type="button" class="tour-tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="tour-panel" data-slide="settings" data-i18n="tab_settings">Universal GGUF Engine</button>
         </div>
 
@@ -335,6 +336,7 @@
             <img class="tour-slide is-active" data-slide="hero" src="./assets/hero.webp" width="1024" height="720" decoding="async" alt="Voxi desktop app with dual-track speaker waveform, speaker filters, and local transcription" />
             <img class="tour-slide" data-slide="recording" src="./assets/recording.webp" width="1024" height="720" decoding="async" alt="Voxi dual-track live recording view with quick screenshot and annotation controls" />
             <img class="tour-slide" data-slide="visuals" src="./assets/visuals.webp" width="1024" height="720" decoding="async" alt="Voxi Screen tab showing annotated screenshots aligned to transcript timestamps and filmstrip" />
+            <img class="tour-slide" data-slide="ask" src="./assets/ask.webp" width="1024" height="720" decoding="async" alt="Ask Voxi 2.0 cross-call Q&amp;A with project scopes, date ranges, and clickable timestamp citations" />
             <img class="tour-slide" data-slide="settings" src="./assets/settings.webp" width="1024" height="720" decoding="async" alt="Voxi Universal GGUF Speech Engine settings with 15 curated models and RAM auto-unload" />
           </div>
           <div class="tour-caption">
@@ -600,6 +602,14 @@
           descEn: "Key slides synced to spoken cues and OCR timestamps with collapsible filmstrip, zoom (100%–500%), arrows, callouts, and destructive pixelate redaction.",
           descRu: "Ключевые слайды, привязанные к репликам и OCR, с лентой миниатюр, зумом (100%–500%), стрелками, заметками и необратимым размытием."
         },
+        ask: {
+          altEn: "Ask Voxi 2.0 cross-call Q&A with project scopes, date ranges, and clickable timestamp citations",
+          altRu: "Ask Voxi 2.0 — вопросы по всем созвонам со скоупами, датами и кликабельными ссылками на таймкоды",
+          titleEn: "Ask Voxi 2.0",
+          titleRu: "Ask Voxi 2.0",
+          descEn: "Ask across all recordings, a project, or custom date ranges over SQLite FTS5 + OCR with streaming answers and clickable [MM:SS] citations.",
+          descRu: "Вопросы по всем созвонам, отдельному проекту или диапазону дат поверх SQLite FTS5 и OCR со стримингом ответов и кликабельными таймкодами [MM:SS]."
+        },
         settings: {
           altEn: "Voxi Universal GGUF Speech Engine settings with 15 curated models and RAM auto-unload",
           altRu: "Настройки встроенного движка Universal GGUF в Voxi с 15 моделями и автовыгрузкой из ОЗУ",
@@ -619,7 +629,7 @@
           cta_github: "View on GitHub", cta_releases: "All Releases",
           stat_models: "Built-in GGUF models", stat_tracks: "Lossless FLAC tracks", stat_diff: "Visual frame diff", stat_bots: "Meeting bots or cloud",
           tour_eyebrow: "Visual Tour", tour_title: "Every call, slide, and insight in one offline workspace", tour_sub: "Zero terminal setup on macOS, Windows, and Linux — just pick a speech model and hit record.",
-          tab_hero: "Transcript & Playback", tab_recording: "Live Call Capture", tab_visuals: "Screen & Annotations", tab_settings: "Universal GGUF Engine",
+          tab_hero: "Transcript & Playback", tab_recording: "Live Call Capture", tab_visuals: "Screen & Annotations", tab_ask: "Ask Voxi", tab_settings: "Universal GGUF Engine",
           feat_eyebrow: "Capabilities", feat_title: "Private by default, engineered for daily calls", feat_sub: "Audio, screenshots, OCR text, SQLite FTS5 indexes, and local AI summaries never leave your device.",
           f1_t: "Built-in 15-Model GGUF Engine",
           f1_d: 'Ships with <code>transcribe-cpp</code> (Apple Metal on Apple Silicon, CPU everywhere), SHA-256 verified models, custom <code>.gguf</code> loading, and automatic idle RAM/VRAM unloading.',
@@ -671,7 +681,7 @@
           cta_github: "Открыть на GitHub", cta_releases: "Все релизы",
           stat_models: "Встроенных GGUF-моделей", stat_tracks: "FLAC-дорожки без потерь", stat_diff: "Визуальный diff кадра", stat_bots: "Ботов и облака",
           tour_eyebrow: "Обзор интерфейса", tour_title: "Все звонки, слайды и заметки в одном оффлайн-приложении", tour_sub: "Без терминала и Homebrew на macOS, Windows и Linux — выберите модель и нажмите запись.",
-          tab_hero: "Транскрипт и плеер", tab_recording: "Живая запись", tab_visuals: "Скриншоты и аннотации", tab_settings: "Движок GGUF",
+          tab_hero: "Транскрипт и плеер", tab_recording: "Живая запись", tab_visuals: "Скриншоты и аннотации", tab_ask: "Ask Voxi", tab_settings: "Движок GGUF",
           feat_eyebrow: "Возможности", feat_title: "Приватность по умолчанию, скорость для ежедневных звонков", feat_sub: "Аудио, скриншоты, OCR, индекс SQLite FTS5 и локальные ИИ-саммари не покидают ваше устройство.",
           f1_t: "Встроенный движок GGUF (15 моделей)",
           f1_d: 'В комплекте <code>transcribe-cpp</code> (Apple Metal на Apple Silicon, CPU везде), проверка моделей по SHA-256, загрузка своих <code>.gguf</code> и автовыгрузка из RAM/VRAM при простое.',
