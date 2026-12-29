@@ -1,11 +1,14 @@
+#[cfg(unix)]
+use super::discovery::{collect_part_files, find_file_recursive};
+#[cfg(unix)]
+use super::download::extract_tar_reader_safely;
 use super::{
-    discovery::{collect_part_files, find_file_recursive},
-    download::{
-        extract_tar_reader_safely, is_allowed_asset_url, validate_rel_path, validate_rel_symlink,
-    },
+    download::{is_allowed_asset_url, validate_rel_path, validate_rel_symlink},
     *,
 };
-use std::io::{self, Write};
+#[cfg(unix)]
+use std::io;
+use std::io::Write;
 
 #[test]
 fn model_catalog_has_valid_64_char_sha256_hashes() {

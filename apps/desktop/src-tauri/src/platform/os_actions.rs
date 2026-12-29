@@ -1,6 +1,8 @@
+#[cfg(target_os = "macos")]
+use std::process::Child;
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
 };
 
 pub fn reveal_folder(path: &Path) -> Result<(), String> {
