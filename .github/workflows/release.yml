@@ -14,10 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS (.dmg + .sha256) is built locally on Apple Silicon via ./scripts/release-macos.sh
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_glob: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_glob: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
