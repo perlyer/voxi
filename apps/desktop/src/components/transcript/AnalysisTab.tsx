@@ -128,12 +128,16 @@ export function AnalysisTab({
   const [showUsedPrompt, setShowUsedPrompt] = useState(false);
   const [armedDeleteNoteId, setArmedDeleteNoteId] = useState<string | null>(null);
   const [copiedNote, setCopiedNote] = useState(false);
+  const [savingNote, setSavingNote] = useState(false);
   const [exportingObsidian, setExportingObsidian] = useState(false);
   const [exportingNotes, setExportingNotes] = useState(false);
   const noteCopiedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (noteCopiedTimerRef.current !== null) {
         window.clearTimeout(noteCopiedTimerRef.current);
       }
@@ -224,12 +228,27 @@ export function AnalysisTab({
   };
 
   const handleSaveNoteEdit = async (noteId: string) => {
-    if (!editDraft.trim()) return;
-    setEditingNoteId(null);
-    if (onUpdateAiNote) {
-      const ok = await Promise.resolve(onUpdateAiNote(noteId, editDraft));
+    const nextDraft = editDraft;
+    if (!nextDraft.trim() || savingNote) return;
+    if (!onUpdateAiNote) {
+      setEditingNoteId(null);
+      return;
+    }
+    setSavingNote(true);
+    try {
+      const ok = await Promise.resolve(onUpdateAiNote(noteId, nextDraft));
+      if (!mountedRef.current) return;
       if (ok !== false) {
+        setEditingNoteId(null);
         onNotify?.(s.templatesNoteSaved, false);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        onNotify?.(err instanceof Error ? err.message : String(err), true);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSavingNote(false);
       }
     }
   };
@@ -257,6 +276,30 @@ export function AnalysisTab({
     activeDocId !== "legacy"
       ? notes.find((n) => n.id === activeDocId) ?? notes[0] ?? null
       : null;
+
+  const displayMarkdown = hasAnyDocs
+    ? activeNote
+      ? activeNote.markdown
+      : legacyAnalysisMarkdown
+    : "";
+  const isEditingActive = activeNote !== null && editingNoteId === activeNote.id;
+  const sectionPrefix = `md-sec-${activeNote?.id ?? "legacy"}`;
+  const docHeadings = useMemo(
+    () =>
+      displayMarkdown
+        ? extractMarkdownHeadings(displayMarkdown, sectionPrefix).filter(
+            (h) => h.level <= 2,
+          )
+        : [],
+    [displayMarkdown, sectionPrefix],
+  );
+  const taskStats = useMemo(
+    () =>
+      displayMarkdown
+        ? countMarkdownTasks(displayMarkdown)
+        : { total: 0, done: 0 },
+    [displayMarkdown],
+  );
 
   if (analyzing && !hasAnyDocs) {
     return (
@@ -312,21 +355,6 @@ export function AnalysisTab({
   if (!hasAnyDocs) {
     return <div className="analysis-view">{renderRunnerPanel(true)}</div>;
   }
-
-  const displayMarkdown = activeNote ? activeNote.markdown : legacyAnalysisMarkdown;
-  const isEditingActive = activeNote !== null && editingNoteId === activeNote.id;
-  const sectionPrefix = `md-sec-${activeNote?.id ?? "legacy"}`;
-  const docHeadings = useMemo(
-    () =>
-      extractMarkdownHeadings(displayMarkdown, sectionPrefix).filter(
-        (h) => h.level <= 2,
-      ),
-    [displayMarkdown, sectionPrefix],
-  );
-  const taskStats = useMemo(
-    () => countMarkdownTasks(displayMarkdown),
-    [displayMarkdown],
-  );
 
   const copyActiveNoteMarkdown = () => {
     if (activeNote) {
@@ -520,6 +548,7 @@ export function AnalysisTab({
                   <button
                     type="button"
                     className="btn btn--ghost btn--compact"
+                    disabled={savingNote || pending === "update_ai_note"}
                     onClick={() => {
                       setEditingNoteId(null);
                       setEditDraft("");
@@ -530,7 +559,7 @@ export function AnalysisTab({
                   <button
                     type="button"
                     className="btn btn--primary btn--compact"
-                    disabled={pending === "update_ai_note" || !editDraft.trim()}
+                    disabled={savingNote || pending === "update_ai_note" || !editDraft.trim()}
                     onClick={() => void handleSaveNoteEdit(activeNote.id)}
                   >
                     {s.templatesSaveNote}

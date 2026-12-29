@@ -8,7 +8,11 @@ import {
 } from "react";
 
 import { searchRecordings } from "../api";
-import { usePopoverDismiss } from "../hooks/useFloatingPopover";
+import {
+  useAnchoredPopoverPosition,
+  useExternalScrollClose,
+  usePopoverDismiss,
+} from "../hooks/useFloatingPopover";
 import { getStrings } from "../i18n";
 import { AsrQuickMenu, RecordingContextMenu } from "./sidebar/SidebarMenus";
 import {
@@ -98,11 +102,6 @@ export function LibrarySidebar({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [asrMenuOpen, setAsrMenuOpen] = useState(false);
-  const [asrMenuCoords, setAsrMenuCoords] = useState<{
-    top: number;
-    left: number;
-    width: number;
-  } | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     recording: RecordingSummary;
     x: number;
@@ -269,15 +268,10 @@ export function LibrarySidebar({
   useEffect(() => {
     if (contextMenu === null) {
       setDeleteArmed(false);
-      return;
     }
-    window.addEventListener("resize", closeContextMenu);
-    window.addEventListener("scroll", closeContextMenu, true);
-    return () => {
-      window.removeEventListener("resize", closeContextMenu);
-      window.removeEventListener("scroll", closeContextMenu, true);
-    };
-  }, [contextMenu, closeContextMenu]);
+  }, [contextMenu]);
+
+  useExternalScrollClose(contextMenu !== null, contextMenuRef, closeContextMenu);
 
   usePopoverDismiss({
     open: contextMenu !== null,
@@ -288,28 +282,17 @@ export function LibrarySidebar({
     focusOnEscapeRef: contextTriggerRef,
   });
 
-  useEffect(() => {
-    if (!asrMenuOpen) return;
-    const updatePosition = () => {
-      const el = asrTriggerRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const viewportMax = Math.max(180, window.innerWidth - 16);
-      const width = Math.min(viewportMax, Math.max(rect.width, 256));
-      const left = Math.max(
-        8,
-        Math.min(rect.left, window.innerWidth - width - 8),
-      );
-      setAsrMenuCoords({
-        top: rect.bottom + 6,
-        left,
-        width,
-      });
-    };
-    updatePosition();
-    window.addEventListener("resize", updatePosition);
-    return () => window.removeEventListener("resize", updatePosition);
-  }, [asrMenuOpen]);
+  const asrMenuCoords = useAnchoredPopoverPosition({
+    open: asrMenuOpen,
+    triggerRef: asrTriggerRef,
+    popoverRef: asrMenuRef,
+    onDetach: closeAsrMenu,
+    minWidth: 256,
+    flipThreshold: 220,
+    maxHeight: 360,
+    pad: 8,
+    gap: 6,
+  });
 
   const handleAsrKeyDown = useCallback((event: KeyboardEvent) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {

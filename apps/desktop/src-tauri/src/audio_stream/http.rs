@@ -1,13 +1,16 @@
 use std::{
+    collections::HashSet,
     fs::{self, File},
-    io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write},
     net::TcpStream,
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     thread,
 };
 
-use voxi_domain::ConversationId;
+use serde::Deserialize;
+use voxi_domain::{AnnotationsV1, ConversationId, ScreenshotsV1};
+use voxi_screen_capture::render::flatten_annotated_jpeg;
 
 use super::{
     wav_cache::{ensure_cached_wav, lock_for_path, DecodeLockMap},
@@ -18,6 +21,7 @@ struct FileStreamResponse<'a> {
     status_line: &'a str,
     content_type: &'a str,
     allowed_origin: &'a str,
+    cache_control: &'a str,
     content_range: Option<&'a str>,
     len: u64,
 }
@@ -32,6 +36,7 @@ fn write_file_stream_response(
         status_line,
         content_type,
         allowed_origin,
+        cache_control,
         content_range,
         len,
     } = meta;
@@ -44,7 +49,7 @@ fn write_file_stream_response(
          Content-Type: {content_type}\r\n\
          {range_headers}\
          Content-Length: {len}\r\n\
-         Cache-Control: private, max-age=3600\r\n\
+         Cache-Control: {cache_control}\r\n\
          Access-Control-Allow-Origin: {allowed_origin}\r\n\
          Vary: Origin\r\n\
          Connection: close\r\n\
@@ -253,7 +258,15 @@ pub(super) fn handle_connection(
         );
     }
 
-    let clean_path = target.split('?').next().unwrap_or(target).trim_matches('/');
+    let (raw_path, query_str) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let request_raw_visual = query_str.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair == "raw=1" || pair.eq_ignore_ascii_case("raw=true"))
+    });
+    let clean_path = raw_path.trim_matches('/');
     let mut segments = clean_path.split('/');
     let Some(token) = segments.next() else {
         return send_text_error(
@@ -322,6 +335,7 @@ pub(super) fn handle_connection(
             conv_id,
             seg3,
             filename,
+            request_raw_visual,
         );
     }
 
@@ -341,25 +355,53 @@ pub(super) fn handle_connection(
         }
     };
 
-    // Decode the sibling track concurrently only if not already locked/cached.
+    // Decode the sibling track concurrently only when its source FLAC exists and
+    // it is neither cached nor already being prewarmed.
     let sibling_stem = if track_stem == "microphone" {
         "system"
     } else {
         "microphone"
     };
+    let sibling_flac = data_root
+        .join("recordings")
+        .join(conv_id.to_string())
+        .join(format!("{sibling_stem}.flac"));
     let sibling_cache = data_root
         .join(AUDIO_CACHE_DIR)
         .join(conv_id.to_string())
         .join(format!("{sibling_stem}.wav"));
-    if fs::metadata(&sibling_cache).is_err() {
-        let sib_lock = lock_for_path(locks, &sibling_cache);
-        if sib_lock.try_lock().is_ok() {
-            drop(sib_lock);
-            let root = data_root.to_path_buf();
-            let locks_clone = Arc::clone(locks);
-            thread::spawn(move || {
-                let _ = ensure_cached_wav(&root, conv_id, sibling_stem, &locks_clone);
-            });
+    if sibling_flac.is_file() && fs::metadata(&sibling_cache).is_err() {
+        static IN_FLIGHT_PREWARM: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        let in_flight = IN_FLIGHT_PREWARM.get_or_init(|| Mutex::new(HashSet::new()));
+        let claimed = {
+            let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            set.insert(sibling_cache.clone())
+        };
+        if claimed {
+            let sib_lock = lock_for_path(locks, &sibling_cache);
+            if sib_lock.try_lock().is_ok() {
+                drop(sib_lock);
+                let root = data_root.to_path_buf();
+                let locks_clone = Arc::clone(locks);
+                let cache_key = sibling_cache;
+                thread::spawn(move || {
+                    struct ReleasePrewarm(PathBuf);
+                    impl Drop for ReleasePrewarm {
+                        fn drop(&mut self) {
+                            if let Some(m) = IN_FLIGHT_PREWARM.get() {
+                                m.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+                            }
+                        }
+                    }
+                    let _release = ReleasePrewarm(cache_key);
+                    let _ = ensure_cached_wav(&root, conv_id, sibling_stem, &locks_clone);
+                });
+            } else {
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&sibling_cache);
+            }
         }
     }
 
@@ -437,6 +479,7 @@ pub(super) fn handle_connection(
                 status_line: "206 Partial Content",
                 content_type: "audio/wav",
                 allowed_origin,
+                cache_control: "private, max-age=3600",
                 content_range: Some(&range_val),
                 len,
             },
@@ -488,6 +531,99 @@ fn image_content_type(filename: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum VisualSpoolEvent {
+    Frame {
+        id: String,
+        file_name: String,
+        #[serde(default)]
+        annotations: AnnotationsV1,
+    },
+    Annotate {
+        id: String,
+        annotations: AnnotationsV1,
+    },
+    #[serde(other)]
+    Other,
+}
+
+fn lookup_visual_redaction_annotations(
+    data_root: &Path,
+    conv_id: ConversationId,
+    bucket: &str,
+    filename: &str,
+) -> Option<AnnotationsV1> {
+    let conv_str = conv_id.to_string();
+    match bucket {
+        "screenshots" | "filmstrip" => {
+            let meta_path = data_root
+                .join("recordings")
+                .join(&conv_str)
+                .join("screenshots.json");
+            let bytes = fs::read(&meta_path).ok()?;
+            let doc = serde_json::from_slice::<ScreenshotsV1>(&bytes).ok()?;
+            let expected_rel = format!("{bucket}/{filename}");
+            let entry = doc.items.into_iter().find(|item| {
+                item.relative_path == expected_rel
+                    || item.filmstrip_path.as_deref() == Some(expected_rel.as_str())
+                    || Path::new(&item.relative_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        == Some(filename)
+            })?;
+            entry
+                .annotations
+                .has_redaction()
+                .then_some(entry.annotations)
+        }
+        "spool-visual" => {
+            let events_path = data_root
+                .join("spool-visual")
+                .join(&conv_str)
+                .join("events.jsonl");
+            let raw = fs::read_to_string(&events_path).ok()?;
+            let mut target_id: Option<String> = None;
+            let mut latest: Option<AnnotationsV1> = None;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(ev) = serde_json::from_str::<VisualSpoolEvent>(trimmed) else {
+                    continue;
+                };
+                match ev {
+                    VisualSpoolEvent::Frame {
+                        id,
+                        file_name,
+                        annotations,
+                    } if file_name == filename => {
+                        target_id = Some(id);
+                        latest = Some(annotations);
+                    }
+                    VisualSpoolEvent::Annotate { id, annotations }
+                        if target_id.as_deref() == Some(id.as_str()) =>
+                    {
+                        latest = Some(annotations);
+                    }
+                    _ => {}
+                }
+            }
+            latest.filter(AnnotationsV1::has_redaction)
+        }
+        _ => None,
+    }
+}
+
+fn is_symlink_or_non_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink() || !meta.is_dir(),
+        Err(_) => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn serve_visual_asset(
     stream: &mut TcpStream,
     method: &str,
@@ -496,6 +632,7 @@ fn serve_visual_asset(
     conv_id: ConversationId,
     bucket: &str,
     filename: &str,
+    raw_requested: bool,
 ) -> io::Result<()> {
     if !is_safe_image_filename(filename) {
         return send_text_error(
@@ -516,22 +653,31 @@ fn serve_visual_asset(
         );
     };
 
-    let path = match bucket {
-        "screenshots" => data_root
-            .join("recordings")
-            .join(conv_id.to_string())
-            .join("screenshots")
-            .join(filename),
-        "filmstrip" => data_root
-            .join("recordings")
-            .join(conv_id.to_string())
-            .join("filmstrip")
-            .join(filename),
-        "spool-visual" => data_root
-            .join("spool-visual")
-            .join(conv_id.to_string())
-            .join("frames")
-            .join(filename),
+    let (bucket_dir, path) = match bucket {
+        "screenshots" => {
+            let dir = data_root
+                .join("recordings")
+                .join(conv_id.to_string())
+                .join("screenshots");
+            let file = dir.join(filename);
+            (dir, file)
+        }
+        "filmstrip" => {
+            let dir = data_root
+                .join("recordings")
+                .join(conv_id.to_string())
+                .join("filmstrip");
+            let file = dir.join(filename);
+            (dir, file)
+        }
+        "spool-visual" => {
+            let dir = data_root
+                .join("spool-visual")
+                .join(conv_id.to_string())
+                .join("frames");
+            let file = dir.join(filename);
+            (dir, file)
+        }
         _ => {
             return send_text_error(
                 stream,
@@ -542,6 +688,70 @@ fn serve_visual_asset(
             )
         }
     };
+
+    // Reject symlinked bucket directories or leaf files before opening.
+    if is_symlink_or_non_dir(&bucket_dir) {
+        return send_text_error(
+            stream,
+            allowed_origin,
+            404,
+            "Not Found",
+            "Screenshot not found",
+        );
+    }
+    let leaf_meta = match fs::symlink_metadata(&path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+        _ => {
+            return send_text_error(
+                stream,
+                allowed_origin,
+                404,
+                "Not Found",
+                "Screenshot not found",
+            )
+        }
+    };
+
+    if !raw_requested {
+        if let Some(annotations) =
+            lookup_visual_redaction_annotations(data_root, conv_id, bucket, filename)
+        {
+            let Ok(raw_bytes) = fs::read(&path) else {
+                return send_text_error(
+                    stream,
+                    allowed_origin,
+                    404,
+                    "Not Found",
+                    "Screenshot not found",
+                );
+            };
+            // Fail closed if redaction flattening fails — never leak unredacted pixels.
+            let Ok(flattened) = flatten_annotated_jpeg(&raw_bytes, &annotations, None, 90) else {
+                return send_text_error(
+                    stream,
+                    allowed_origin,
+                    500,
+                    "Internal Server Error",
+                    "Failed to apply screenshot redaction",
+                );
+            };
+            let len = flattened.len() as u64;
+            let mut cursor = Cursor::new(flattened);
+            return write_file_stream_response(
+                stream,
+                method,
+                FileStreamResponse {
+                    status_line: "200 OK",
+                    content_type: "image/jpeg",
+                    allowed_origin,
+                    cache_control: "private, no-store",
+                    content_range: None,
+                    len,
+                },
+                &mut cursor,
+            );
+        }
+    }
 
     let mut file = match File::open(&path) {
         Ok(f) => f,
@@ -555,17 +765,11 @@ fn serve_visual_asset(
             )
         }
     };
-    let len = match file.metadata() {
-        Ok(m) if m.is_file() => m.len(),
-        _ => {
-            return send_text_error(
-                stream,
-                allowed_origin,
-                404,
-                "Not Found",
-                "Screenshot not found",
-            )
-        }
+    let len = leaf_meta.len();
+    let cache_control = if raw_requested {
+        "private, no-store"
+    } else {
+        "private, no-cache"
     };
 
     write_file_stream_response(
@@ -575,9 +779,146 @@ fn serve_visual_asset(
             status_line: "200 OK",
             content_type,
             allowed_origin,
+            cache_control,
             content_range: None,
             len,
         },
         &mut file,
     )
+}
+
+#[cfg(test)]
+mod visual_redaction_tests {
+    use std::net::TcpStream;
+
+    use super::*;
+    use crate::audio_stream::AudioStreamServer;
+    use voxi_domain::{
+        AnnotationItem, RedactStyle, ScreenshotEntry, ScreenshotInterval, ScreenshotStatus,
+        ScreenshotTrigger,
+    };
+    use voxi_screen_capture::session::encode_rgba_to_jpeg;
+
+    fn http_get(base_url: &str, suffix: &str) -> (String, Vec<u8>) {
+        let full = format!("{base_url}{suffix}");
+        let stripped = full.trim_start_matches("http://");
+        let (host_port, req_path) = stripped.split_once('/').unwrap();
+        let mut s = TcpStream::connect(host_port).unwrap();
+        let req = format!(
+            "GET /{req_path} HTTP/1.1\r\nHost: {host_port}\r\nOrigin: tauri://localhost\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let split = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let headers = String::from_utf8_lossy(&resp[..split]).into_owned();
+        (headers, resp[split + 4..].to_vec())
+    }
+
+    #[test]
+    fn serve_visual_asset_flattens_redactions_by_default_and_supports_raw_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_id = ConversationId::new();
+        let shots_dir = dir
+            .path()
+            .join("recordings")
+            .join(conv_id.to_string())
+            .join("screenshots");
+        fs::create_dir_all(&shots_dir).unwrap();
+
+        // Bright white 64x64 image -> solid redaction paints top-left dark (<25).
+        let white_rgba = vec![245_u8; 64 * 64 * 4];
+        let raw_jpg = encode_rgba_to_jpeg(&white_rgba, 64, 64, 92).unwrap();
+        fs::write(shots_dir.join("s_100.jpg"), &raw_jpg).unwrap();
+
+        let doc = ScreenshotsV1::new(
+            conv_id,
+            vec![ScreenshotEntry {
+                id: "s_100".to_owned(),
+                timestamp_ms: 100,
+                end_timestamp_ms: 200,
+                intervals: vec![ScreenshotInterval {
+                    start_ms: 100,
+                    end_ms: 200,
+                }],
+                relative_path: "screenshots/s_100.jpg".to_owned(),
+                filmstrip_path: None,
+                width: 64,
+                height: 64,
+                app_name: None,
+                window_title: None,
+                trigger: ScreenshotTrigger::Manual,
+                status: ScreenshotStatus::Promoted,
+                score_bps: 10_000,
+                pinned: true,
+                caption: None,
+                ocr_text: None,
+                linked_turn_index: None,
+                annotations: AnnotationsV1 {
+                    schema_version: 1,
+                    items: vec![AnnotationItem::Redact {
+                        id: "r1".to_owned(),
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.5,
+                        h: 0.5,
+                        style: RedactStyle::Solid,
+                    }],
+                },
+            }],
+        );
+        fs::write(
+            dir.path()
+                .join("recordings")
+                .join(conv_id.to_string())
+                .join("screenshots.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let server = AudioStreamServer::start(dir.path().to_path_buf()).unwrap();
+        let (redacted_hdr, redacted_body) = http_get(
+            server.base_url(),
+            &format!("/{conv_id}/screenshots/s_100.jpg?v=1"),
+        );
+        assert!(redacted_hdr.contains("200 OK"));
+        assert!(redacted_hdr.contains("Cache-Control: private, no-store"));
+        let (w, h, rgba) = voxi_screen_capture::render::flatten_annotated_image(
+            &redacted_body,
+            &AnnotationsV1::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!((w, h), (64, 64));
+        let px = |x: usize, y: usize, buf: &[u8]| buf[(y * 64 + x) * 4];
+        assert!(
+            px(8, 8, &rgba) < 25,
+            "redacted top-left pixel should be dark"
+        );
+        assert!(
+            px(56, 56, &rgba) > 200,
+            "unredacted bottom-right pixel should remain bright"
+        );
+
+        let (raw_hdr, raw_body) = http_get(
+            server.base_url(),
+            &format!("/{conv_id}/screenshots/s_100.jpg?raw=1"),
+        );
+        assert!(raw_hdr.contains("200 OK"));
+        assert!(raw_hdr.contains("Cache-Control: private, no-store"));
+        let (_, _, rgba_raw) = voxi_screen_capture::render::flatten_annotated_image(
+            &raw_body,
+            &AnnotationsV1::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            px(8, 8, &rgba_raw) > 200,
+            "raw=1 should return original unredacted bytes for annotator editing"
+        );
+        server.shutdown();
+    }
 }

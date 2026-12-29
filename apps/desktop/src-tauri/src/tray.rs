@@ -254,37 +254,7 @@ pub(crate) fn toggle_dictation_async(handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Some(backend) = handle.try_state::<Arc<AppBackend>>() {
             let backend = Arc::clone(backend.inner());
-            let hud_pos = backend.snapshot().settings.dictation_hud_position;
-            match backend.toggle_dictation().await {
-                Ok(st) => {
-                    if st.phase == crate::state::DictationPhase::Idle {
-                        crate::window::hide_dictation_hud_window(&handle);
-                        return;
-                    }
-                    let _ = crate::window::spawn_dictation_hud_window(&handle, &hud_pos);
-                    let delay_ms = match st.phase {
-                        crate::state::DictationPhase::Done => Some(1_100_u64),
-                        crate::state::DictationPhase::Error => Some(2_500_u64),
-                        _ => None,
-                    };
-                    if let Some(ms) = delay_ms {
-                        let h = handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                            crate::window::hide_dictation_hud_window(&h);
-                        });
-                    }
-                }
-                Err(err) => {
-                    backend.emit_dictation_error(err);
-                    let _ = crate::window::spawn_dictation_hud_window(&handle, &hud_pos);
-                    let h = handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
-                        crate::window::hide_dictation_hud_window(&h);
-                    });
-                }
-            }
+            let _ = crate::window::run_toggle_dictation_with_hud(&handle, &backend).await;
         }
     });
 }
@@ -342,14 +312,12 @@ pub(crate) fn quit_gracefully(app: &AppHandle) {
                     backend.stop_recording_for_shutdown(),
                 )
                 .await;
-                EXIT_ALLOWED.store(true, Ordering::Release);
-                handle.exit(0);
+                crate::request_app_exit(&handle, 0);
             });
             return;
         }
     }
-    EXIT_ALLOWED.store(true, Ordering::Release);
-    app.exit(0);
+    crate::request_app_exit(app, 0);
 }
 
 pub(crate) struct ActiveShortcuts(pub(crate) Mutex<ShortcutsSettings>);

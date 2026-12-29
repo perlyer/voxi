@@ -531,10 +531,13 @@ impl<F: DurableFs> SpoolStore<F> {
         for sample in samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        if let Err(error) = writer.file.write_all(&bytes) {
-            // A failed write may have been short, so the in-memory frame count can
-            // no longer be trusted. Dropping the writer makes the next append
-            // re-validate the part on disk and fail closed if it is misaligned.
+        let frame_bytes = 2 * u64::from(writer.channels);
+        let expected_len = PCM_HEADER_LEN as u64 + writer.staged_frames.saturating_mul(frame_bytes);
+        if let Err(error) = write_staged_bytes_or_rollback(&mut writer.file, expected_len, |file| {
+            file.write_all(&bytes)
+        }) {
+            // A failed write may have been short; we truncated back to `expected_len`
+            // and drop the writer so the next append re-validates the part on disk.
             self.parts.remove(&role);
             return Err(error.into());
         }
@@ -559,5 +562,64 @@ impl<F: DurableFs> SpoolStore<F> {
             writer.unsynced_frames = 0;
         }
         Ok(())
+    }
+}
+
+fn write_staged_bytes_or_rollback(
+    file: &mut fs::File,
+    expected_len: u64,
+    write_op: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(error) = write_op(file) {
+        let _ = file.set_len(expected_len);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_write_failure_truncates_part_back_to_expected_frame_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part_path = tmp.path().join("microphone_0.part");
+        let buf = CanonicalPcmBuffer::mono_48khz(vec![100, -200, 300, -400]);
+
+        // 1. Newly created part: stage 4 frames, then simulate a misaligned short write error.
+        let mut writer = open_part(&part_path, &buf).unwrap();
+        let mut valid_bytes = Vec::new();
+        for s in &buf.samples {
+            valid_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        writer.file.write_all(&valid_bytes).unwrap();
+        writer.staged_frames = 4;
+        let expected_len = PCM_HEADER_LEN as u64 + writer.staged_frames * 2;
+
+        let err = write_staged_bytes_or_rollback(&mut writer.file, expected_len, |file| {
+            // Write 3 partial misaligned bytes before failing (e.g. ENOSPC mid-write).
+            file.write_all(&[0xAA, 0xBB, 0xCC])?;
+            Err(io::Error::other("simulated short write"))
+        });
+        assert!(err.is_err());
+        drop(writer);
+        assert_eq!(fs::metadata(&part_path).unwrap().len(), expected_len);
+        let (_, channels, decoded) = read_staged_pcm(&part_path).unwrap();
+        assert_eq!(channels, 1);
+        assert_eq!(decoded, buf.samples);
+
+        // 2. Re-opened existing part: verify set_len also works after AlreadyExists reopen.
+        let mut reopened = open_part(&part_path, &buf).unwrap();
+        assert_eq!(reopened.staged_frames, 4);
+        let err2 = write_staged_bytes_or_rollback(&mut reopened.file, expected_len, |file| {
+            file.write_all(&[0x01, 0x02, 0x03, 0x04, 0x05])?;
+            Err(io::Error::other("simulated short write on reopened part"))
+        });
+        assert!(err2.is_err());
+        drop(reopened);
+        assert_eq!(fs::metadata(&part_path).unwrap().len(), expected_len);
+        let (_, _, decoded2) = read_staged_pcm(&part_path).unwrap();
+        assert_eq!(decoded2, buf.samples);
     }
 }

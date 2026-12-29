@@ -310,6 +310,7 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         if self.state != RecordingState::Idle {
             return Err(RecorderError::AlreadyRecording);
         }
+        self.sealed = None;
         self.state = RecordingState::Preparing;
         let capture_config = CaptureConfig {
             microphone_device_id: request.microphone_device_id,
@@ -482,6 +483,7 @@ impl<A: CaptureAdapter, F: DurableFs + Clone + Send + 'static> RecorderService<A
         ) {
             return Err(RecorderError::Busy);
         }
+        self.sealed = None;
         *lock_unpoisoned(&self.active) = None;
         *lock_unpoisoned(&self.callback_error) = None;
         *lock_unpoisoned(&self.fatal) = false;
@@ -505,4 +507,108 @@ fn boundary() -> voxi_storage::SegmentBoundary {
 }
 fn float_to_pcm(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use voxi_capture_api::{CaptureLevels, PreparedCapture};
+
+    struct ScriptedAdapter {
+        fail_prepare: bool,
+        fail_start: bool,
+    }
+
+    #[async_trait]
+    impl CaptureAdapter for ScriptedAdapter {
+        async fn prepare(
+            &mut self,
+            _config: CaptureConfig,
+        ) -> Result<PreparedCapture, CaptureError> {
+            if self.fail_prepare {
+                return Err(CaptureError::NativeFailure(1));
+            }
+            Ok(PreparedCapture)
+        }
+
+        async fn start(&mut self, sink: Arc<dyn CaptureSink>) -> Result<(), CaptureError> {
+            if self.fail_start {
+                return Err(CaptureError::NativeFailure(2));
+            }
+            sink.push_pcm(PcmFrame {
+                role: TrackRole::Microphone,
+                samples: vec![0.1; 128],
+                timestamp_ns: TimestampNs(0),
+            });
+            sink.push_pcm(PcmFrame {
+                role: TrackRole::System,
+                samples: vec![0.1; 256],
+                timestamp_ns: TimestampNs(0),
+            });
+            Ok(())
+        }
+
+        async fn stop(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+
+        fn levels(&self) -> CaptureLevels {
+            CaptureLevels::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn record_failure_and_recover_clear_previous_sealed_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = ScriptedAdapter {
+            fail_prepare: false,
+            fail_start: false,
+        };
+        let mut service = RecorderService::new(adapter, dir.path());
+
+        let first_id = ConversationId::new();
+        service.record(RecordRequest::new(first_id)).await.unwrap();
+        let sealed = service.stop().await.unwrap();
+        assert_eq!(sealed.conversation_id, first_id);
+
+        // Failed prepare() must clear cached `self.sealed` so a subsequent stop() fails closed.
+        service.adapter.fail_prepare = true;
+        assert!(service
+            .record(RecordRequest::new(ConversationId::new()))
+            .await
+            .is_err());
+        assert!(matches!(
+            service.stop().await,
+            Err(RecorderError::NotRecording)
+        ));
+
+        // Re-record successfully, then fail start().
+        service.adapter.fail_prepare = false;
+        let second_id = ConversationId::new();
+        service.record(RecordRequest::new(second_id)).await.unwrap();
+        let sealed2 = service.stop().await.unwrap();
+        assert_eq!(sealed2.conversation_id, second_id);
+
+        service.adapter.fail_start = true;
+        assert!(service
+            .record(RecordRequest::new(ConversationId::new()))
+            .await
+            .is_err());
+        assert!(matches!(
+            service.stop().await,
+            Err(RecorderError::NotRecording)
+        ));
+
+        // Re-record successfully, then call recover(): cached `self.sealed` must be cleared.
+        service.adapter.fail_start = false;
+        let third_id = ConversationId::new();
+        service.record(RecordRequest::new(third_id)).await.unwrap();
+        let _ = service.stop().await.unwrap();
+        let _ = service.recover().await.unwrap();
+        assert!(matches!(
+            service.stop().await,
+            Err(RecorderError::NotRecording)
+        ));
+    }
 }

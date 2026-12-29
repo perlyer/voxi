@@ -6,7 +6,12 @@ import {
   type SetStateAction,
 } from "react";
 
-import { getDictationHistory, toggleDictation } from "../../api";
+import {
+  getDictationHistory,
+  getDictationStatus,
+  subscribeDictationState,
+  toggleDictation,
+} from "../../api";
 import type { UiStrings } from "../../i18n";
 import {
   DEFAULT_SHORTCUTS_SETTINGS,
@@ -34,6 +39,7 @@ export function DictationTab({
 }: DictationTabProps) {
   const [dictHistory, setDictHistory] = useState<DictationHistoryItem[]>([]);
   const [dictating, setDictating] = useState(false);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const [copiedDictId, setCopiedDictId] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
@@ -49,6 +55,41 @@ export function DictationTab({
   }, []);
 
   useEffect(() => {
+    let disposed = false;
+    let receivedLiveEvent = false;
+    let unlisten: (() => void) | null = null;
+    void Promise.resolve(
+      subscribeDictationState((next) => {
+        if (disposed || !next) return;
+        receivedLiveEvent = true;
+        setDictating(next.phase === "recording");
+        if (next.phase === "done") {
+          setHistoryRefreshKey((k) => k + 1);
+        }
+      }),
+    )
+      .then((fn) => {
+        if (typeof fn !== "function") return;
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    void Promise.resolve(getDictationStatus())
+      .then((initial) => {
+        if (!disposed && !receivedLiveEvent && initial) {
+          setDictating(initial.phase === "recording");
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     let active = true;
     void Promise.resolve(getDictationHistory())
       .then((items) => {
@@ -58,7 +99,7 @@ export function DictationTab({
     return () => {
       active = false;
     };
-  }, [dictating]);
+  }, [dictating, historyRefreshKey]);
 
   const isMac = platform === "macos";
   const combo =

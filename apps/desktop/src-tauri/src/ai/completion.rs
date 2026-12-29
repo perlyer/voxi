@@ -330,9 +330,13 @@ pub(crate) fn chat_completion_messages_with_budget(
                     }
                     Err(err) if err == "AI_ANALYSIS_CANCELED" => return Err(err),
                     Err(err) => {
+                        let summary = err.split(':').next().unwrap_or("request_error").trim();
                         append_ai_log(
                             log_path,
-                            &format!("truncated_continue_err model={model} err={err}"),
+                            &format!(
+                                "truncated_continue_err model={model} kind={summary} err_len={}",
+                                err.len()
+                            ),
                         );
                         break;
                     }
@@ -519,8 +523,8 @@ where
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(format!(
-                "SSE_HTTP_FALLBACK:{status}:{}",
-                text.chars().take(180).collect::<String>()
+                "SSE_HTTP_FALLBACK:{status}:body_len={}",
+                text.len()
             ));
         }
         if !content_type.contains("text/event-stream") {
@@ -550,7 +554,43 @@ where
         let mut buf = String::new();
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut accumulated = String::new();
-        let mut in_think = false;
+        let mut think_filter = StreamThinkFilter::default();
+
+        let mut process_sse_line = |raw_line: &str| {
+            let Some(data) = raw_line.strip_prefix("data:").map(str::trim) else {
+                return;
+            };
+            if data.is_empty() || data == "[DONE]" {
+                return;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(data) else {
+                return;
+            };
+            let delta_piece = if is_anthropic {
+                if val.get("type").and_then(Value::as_str) == Some("content_block_delta") {
+                    val.pointer("/delta/text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            } else {
+                val.pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            if let Some(piece) = delta_piece {
+                if !piece.is_empty() {
+                    accumulated.push_str(&piece);
+                    // Suppress raw <think>/<thought> blocks from live UI stream.
+                    let safe = think_filter.push(&piece);
+                    if !safe.is_empty() {
+                        on_delta(&safe);
+                    }
+                }
+            }
+        };
+
         while let Some(chunk) = resp
             .chunk()
             .await
@@ -560,61 +600,48 @@ where
                 return Err("AI_ANALYSIS_CANCELED".to_owned());
             }
             byte_buf.extend_from_slice(&chunk);
-            match std::str::from_utf8(&byte_buf) {
-                Ok(valid) => {
-                    buf.push_str(valid);
-                    byte_buf.clear();
-                }
-                Err(e) => {
-                    let valid_up_to = e.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(prefix) = std::str::from_utf8(&byte_buf[..valid_up_to]) {
-                            buf.push_str(prefix);
-                        }
-                        byte_buf.drain(..valid_up_to);
+            loop {
+                match std::str::from_utf8(&byte_buf) {
+                    Ok(valid) => {
+                        buf.push_str(valid);
+                        byte_buf.clear();
+                        break;
                     }
-                    if e.error_len().is_some() {
-                        buf.push('\u{FFFD}');
-                        byte_buf.drain(..e.error_len().unwrap_or(1));
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            if let Ok(prefix) = std::str::from_utf8(&byte_buf[..valid_up_to]) {
+                                buf.push_str(prefix);
+                            }
+                            byte_buf.drain(..valid_up_to);
+                        }
+                        if let Some(err_len) = e.error_len() {
+                            buf.push('\u{FFFD}');
+                            byte_buf.drain(..err_len.max(1));
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
             while let Some(nl) = buf.find('\n') {
                 let raw_line = buf[..nl].trim_end_matches('\r').to_owned();
                 buf.drain(..=nl);
-                let Some(data) = raw_line.strip_prefix("data:").map(str::trim) else {
-                    continue;
-                };
-                if data.is_empty() || data == "[DONE]" {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                let delta_piece = if is_anthropic {
-                    if val.get("type").and_then(Value::as_str) == Some("content_block_delta") {
-                        val.pointer("/delta/text")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                } else {
-                    val.pointer("/choices/0/delta/content")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                };
-                if let Some(piece) = delta_piece {
-                    if !piece.is_empty() {
-                        accumulated.push_str(&piece);
-                        // Suppress raw <think>...</think> blocks from live UI stream.
-                        let trimmed_piece = filter_stream_think(&mut in_think, &piece);
-                        if !trimmed_piece.is_empty() {
-                            on_delta(&trimmed_piece);
-                        }
-                    }
-                }
+                process_sse_line(&raw_line);
             }
+        }
+        // Flush any remaining UTF-8 bytes and a trailing SSE line without '\n'.
+        if !byte_buf.is_empty() {
+            buf.push_str(&String::from_utf8_lossy(&byte_buf));
+            byte_buf.clear();
+        }
+        let trailing = buf.trim_end_matches('\r');
+        if !trailing.is_empty() {
+            process_sse_line(trailing);
+        }
+        let tail = think_filter.finish();
+        if !tail.is_empty() {
+            on_delta(&tail);
         }
         Ok(accumulated)
     });
@@ -652,25 +679,72 @@ where
     }
 }
 
-fn filter_stream_think(in_think: &mut bool, chunk: &str) -> String {
-    let mut out = String::with_capacity(chunk.len());
-    let mut rest = chunk;
-    while !rest.is_empty() {
-        if *in_think {
-            if let Some(end) = rest.find("</think>") {
-                rest = &rest[end + "</think>".len()..];
-                *in_think = false;
+#[derive(Default)]
+pub(super) struct StreamThinkFilter {
+    close_tag: Option<&'static str>,
+    pending: String,
+}
+
+impl StreamThinkFilter {
+    pub(super) fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+        loop {
+            if let Some(close) = self.close_tag {
+                let lower = self.pending.to_ascii_lowercase();
+                if let Some(end) = lower.find(close) {
+                    self.pending.drain(..end + close.len());
+                    self.close_tag = None;
+                } else {
+                    let hold = close.len().saturating_sub(1);
+                    if self.pending.len() > hold {
+                        let mut cut = self.pending.len() - hold;
+                        while cut > 0 && !self.pending.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        self.pending.drain(..cut);
+                    }
+                    break;
+                }
             } else {
-                break;
+                let lower = self.pending.to_ascii_lowercase();
+                let open_match = [("<think>", "</think>"), ("<thought>", "</thought>")]
+                    .into_iter()
+                    .filter_map(|(open, close)| {
+                        lower.find(open).map(|idx| (idx, open.len(), close))
+                    })
+                    .min_by_key(|(idx, _, _)| *idx);
+                if let Some((start, open_len, close)) = open_match {
+                    out.push_str(&self.pending[..start]);
+                    self.pending.drain(..start + open_len);
+                    self.close_tag = Some(close);
+                } else {
+                    // Hold at most the longest open tag length minus 1 bytes so split tags never leak.
+                    const MAX_OPEN_HOLD: usize = "<thought>".len() - 1;
+                    if self.pending.len() > MAX_OPEN_HOLD {
+                        let mut cut = self.pending.len() - MAX_OPEN_HOLD;
+                        while cut > 0 && !self.pending.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        out.push_str(&self.pending[..cut]);
+                        self.pending.drain(..cut);
+                    }
+                    break;
+                }
             }
-        } else if let Some(start) = rest.find("<think>") {
-            out.push_str(&rest[..start]);
-            rest = &rest[start + "<think>".len()..];
-            *in_think = true;
+        }
+        out
+    }
+
+    pub(super) fn finish(&mut self) -> String {
+        if self.close_tag.is_some() {
+            self.pending.clear();
+            String::new()
         } else {
-            out.push_str(rest);
-            break;
+            std::mem::take(&mut self.pending)
         }
     }
-    out
 }

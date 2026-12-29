@@ -29,29 +29,14 @@ pub fn flatten_annotated_image(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let decoded = image::load_from_memory(src_image_bytes)
         .map_err(|e| format!("Decode source screenshot: {e}"))?;
-    let mut img: RgbaImage = if let Some(cap) = max_dimension {
-        let (w, h) = (decoded.width(), decoded.height());
-        let longest = w.max(h);
-        if longest > cap.max(64) {
-            let scale = f64::from(cap.max(64)) / f64::from(longest);
-            let nw = ((f64::from(w) * scale).round() as u32).max(1);
-            let nh = ((f64::from(h) * scale).round() as u32).max(1);
-            DynamicImage::ImageRgba8(decoded.to_rgba8())
-                .resize_exact(nw, nh, image::imageops::FilterType::Triangle)
-                .to_rgba8()
-        } else {
-            decoded.to_rgba8()
-        }
-    } else {
-        decoded.to_rgba8()
-    };
-
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
+    let mut img: RgbaImage = decoded.to_rgba8();
+    let (native_w, native_h) = img.dimensions();
+    if native_w == 0 || native_h == 0 {
         return Err("Screenshot has zero dimensions".to_owned());
     }
 
-    // 1. Apply destructive redactions first so later labels/arrows can sit above if needed.
+    // 1. Apply destructive redactions at FULL native resolution BEFORE any downscaling
+    // so resize interpolation can never bleed unredacted border pixels outside the box.
     for item in &annotations.items {
         if let AnnotationItem::Redact {
             x,
@@ -68,7 +53,25 @@ pub fn flatten_annotated_image(
         }
     }
 
-    // 2. Render vector markup layers with strict finite/range clamping.
+    // 2. Downscale after redactions are permanently baked into the pixel buffer.
+    if let Some(cap) = max_dimension {
+        let longest = native_w.max(native_h);
+        if longest > cap.max(64) {
+            let scale = f64::from(cap.max(64)) / f64::from(longest);
+            let nw = ((f64::from(native_w) * scale).round() as u32).max(1);
+            let nh = ((f64::from(native_h) * scale).round() as u32).max(1);
+            img = DynamicImage::ImageRgba8(img)
+                .resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+        }
+    }
+
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err("Screenshot has zero dimensions".to_owned());
+    }
+
+    // 3. Render vector markup layers with strict finite/range clamping.
     let max_dim = w.max(h);
     for item in &annotations.items {
         match item {
@@ -205,9 +208,70 @@ fn norm_rect_to_px(img_w: u32, img_h: u32, x: f64, y: f64, w: f64, h: f64) -> (i
     )
 }
 
+fn norm_redact_rect_to_px(
+    img_w: u32,
+    img_h: u32,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> (i32, i32, i32, i32) {
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite())
+        || img_w == 0
+        || img_h == 0
+    {
+        return (0, 0, 0, 0);
+    }
+    let raw_x0 = x.min(x + w);
+    let raw_x1 = x.max(x + w);
+    let raw_y0 = y.min(y + h);
+    let raw_y1 = y.max(y + h);
+    if raw_x1 <= 0.0
+        || raw_x0 >= 1.0
+        || raw_y1 <= 0.0
+        || raw_y0 >= 1.0
+        || (raw_x1 - raw_x0) <= 0.0
+        || (raw_y1 - raw_y0) <= 0.0
+    {
+        return (0, 0, 0, 0);
+    }
+    let nx0 = raw_x0.clamp(0.0, 1.0);
+    let nx1 = raw_x1.clamp(0.0, 1.0);
+    let ny0 = raw_y0.clamp(0.0, 1.0);
+    let ny1 = raw_y1.clamp(0.0, 1.0);
+    let iw = img_w as i32;
+    let ih = img_h as i32;
+    // Expand outward with floor/ceil so sub-pixel edges are never shrunk inward.
+    let mut x0 = (nx0 * f64::from(img_w)).floor() as i32;
+    let mut y0 = (ny0 * f64::from(img_h)).floor() as i32;
+    let mut x1 = (nx1 * f64::from(img_w)).ceil() as i32;
+    let mut y1 = (ny1 * f64::from(img_h)).ceil() as i32;
+    x0 = x0.clamp(0, iw);
+    y0 = y0.clamp(0, ih);
+    x1 = x1.clamp(0, iw);
+    y1 = y1.clamp(0, ih);
+    if x1 <= x0 {
+        if x0 < iw {
+            x1 = x0 + 1;
+        } else {
+            x0 = iw - 1;
+            x1 = iw;
+        }
+    }
+    if y1 <= y0 {
+        if y0 < ih {
+            y1 = y0 + 1;
+        } else {
+            y0 = ih - 1;
+            y1 = ih;
+        }
+    }
+    (x0, y0, x1, y1)
+}
+
 fn apply_redact(img: &mut RgbaImage, x: f64, y: f64, w: f64, h: f64, style: RedactStyle) {
     let (img_w, img_h) = img.dimensions();
-    let (x0, y0, x1, y1) = norm_rect_to_px(img_w, img_h, x, y, w, h);
+    let (x0, y0, x1, y1) = norm_redact_rect_to_px(img_w, img_h, x, y, w, h);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -222,12 +286,18 @@ fn apply_redact(img: &mut RgbaImage, x: f64, y: f64, w: f64, h: f64, style: Reda
         }
         RedactStyle::Pixelate => {
             let block = ((img_w.max(img_h) / 80) as i32).clamp(12, 24);
-            let mut by = y0;
-            while by < y1 {
-                let by_end = (by + block).min(y1);
-                let mut bx = x0;
-                while bx < x1 {
-                    let bx_end = (bx + block).min(x1);
+            let width = x1 - x0;
+            let height = y1 - y0;
+            // Distribute pixels evenly across `cols`/`rows` blocks so trailing 1px strips
+            // are merged into the final block instead of remaining unmixed.
+            let cols = (width / block).max(1);
+            let rows = (height / block).max(1);
+            for r in 0..rows {
+                let by = y0 + (r * height) / rows;
+                let by_end = y0 + ((r + 1) * height) / rows;
+                for c in 0..cols {
+                    let bx = x0 + (c * width) / cols;
+                    let bx_end = x0 + ((c + 1) * width) / cols;
                     let mut sum = [0u64; 3];
                     let mut count = 0u64;
                     for py in by..by_end {
@@ -239,21 +309,23 @@ fn apply_redact(img: &mut RgbaImage, x: f64, y: f64, w: f64, h: f64, style: Reda
                             count += 1;
                         }
                     }
-                    if let (Some(r), Some(g), Some(b)) = (
-                        sum[0].checked_div(count),
-                        sum[1].checked_div(count),
-                        sum[2].checked_div(count),
-                    ) {
-                        let avg = Rgba([r as u8, g as u8, b as u8, 255]);
-                        for py in by..by_end {
-                            for px in bx..bx_end {
-                                img.put_pixel(px as u32, py as u32, avg);
-                            }
+                    let fill = if count <= 1 {
+                        // A 1x1 cell cannot be obscured by self-averaging; overwrite solidly.
+                        Rgba([10, 10, 12, 255])
+                    } else {
+                        Rgba([
+                            (sum[0] / count) as u8,
+                            (sum[1] / count) as u8,
+                            (sum[2] / count) as u8,
+                            255,
+                        ])
+                    };
+                    for py in by..by_end {
+                        for px in bx..bx_end {
+                            img.put_pixel(px as u32, py as u32, fill);
                         }
                     }
-                    bx += block;
                 }
-                by += block;
             }
         }
     }
@@ -838,5 +910,83 @@ mod tests {
         let (w, h, out) = flatten_annotated_image(&jpg, &annotations, None).unwrap();
         assert_eq!((w, h), (120, 80));
         assert_eq!(out.len(), 120 * 80 * 4);
+    }
+
+    #[test]
+    fn redact_runs_before_downscale_so_secret_pixels_never_bleed_outside_border() {
+        // 200x200 image: left half [0..100) is bright white secret, right half [100..200) is black.
+        let mut src_rgba = vec![0u8; 200 * 200 * 4];
+        for y in 0..200 {
+            for x in 0..200 {
+                let idx = (y * 200 + x) * 4;
+                if x < 100 {
+                    src_rgba[idx] = 255;
+                    src_rgba[idx + 1] = 255;
+                    src_rgba[idx + 2] = 255;
+                }
+                src_rgba[idx + 3] = 255;
+            }
+        }
+        // Encode as lossless PNG so JPEG ringing doesn't pollute the border check.
+        let mut png_bytes = Vec::new();
+        {
+            let img = RgbaImage::from_raw(200, 200, src_rgba).unwrap();
+            let mut cursor = Cursor::new(&mut png_bytes);
+            img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        }
+        let annotations = AnnotationsV1 {
+            schema_version: 1,
+            items: vec![AnnotationItem::Redact {
+                id: "r_full".to_owned(),
+                x: 0.0,
+                y: 0.0,
+                w: 0.5,
+                h: 1.0,
+                style: RedactStyle::Solid,
+            }],
+        };
+        // Downscale 200x200 -> 100x100: redaction MUST happen before Triangle resize so no
+        // bright pixels bleed into x=50 (immediately right of the redacted half).
+        let (w, h, out) = flatten_annotated_image(&png_bytes, &annotations, Some(100)).unwrap();
+        assert_eq!((w, h), (100, 100));
+        let border_right = ((50 * 100 + 50) * 4) as usize;
+        assert!(
+            out[border_right] < 20 && out[border_right + 1] < 20 && out[border_right + 2] < 20,
+            "expected no bright bleed past redaction boundary, got {:?}",
+            &out[border_right..border_right + 4]
+        );
+    }
+
+    #[test]
+    fn redact_bounds_expand_outward_and_pixelate_mixes_trailing_edge_strips() {
+        // Sub-pixel rect expands outward via floor/ceil and never collapses to 0px.
+        assert_eq!(
+            norm_redact_rect_to_px(100, 100, 0.104, 0.204, 0.002, 0.002),
+            (10, 20, 11, 21)
+        );
+        assert_eq!(
+            norm_redact_rect_to_px(100, 100, 0.106, 0.206, 0.098, 0.098),
+            (10, 20, 21, 31)
+        );
+
+        // 25x25 pixelate region on a 100x100 image (block=12 => 25 % 12 == 1 trailing strip).
+        // Put a bright red pixel at the trailing bottom-right corner (24, 24) on a black field.
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 255]));
+        img.put_pixel(24, 24, Rgba([255, 0, 0, 255]));
+        apply_redact(&mut img, 0.0, 0.0, 0.25, 0.25, RedactStyle::Pixelate);
+        let corner = img.get_pixel(24, 24).0;
+        assert!(
+            corner[0] < 40,
+            "trailing 1px corner pixel must be averaged with its block, got {corner:?}"
+        );
+
+        // Even a 1x1 Pixelate redaction must not leave the raw pixel intact.
+        let mut tiny = RgbaImage::from_pixel(100, 100, Rgba([250, 250, 250, 255]));
+        apply_redact(&mut tiny, 0.501, 0.501, 0.001, 0.001, RedactStyle::Pixelate);
+        let px = tiny.get_pixel(50, 50).0;
+        assert!(
+            px[0] < 20,
+            "1x1 pixelate must overwrite solidly, got {px:?}"
+        );
     }
 }

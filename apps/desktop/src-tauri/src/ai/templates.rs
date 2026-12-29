@@ -29,30 +29,6 @@ pub(super) fn build_template_user_message(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn generate_template_markdown(
-    settings: &AiSettings,
-    template_name: &str,
-    template_prompt: &str,
-    conversation_title: &str,
-    turns: &[TranscriptTurn],
-    visual_context: &[String],
-    cancel: Option<&CancelSignal>,
-    log_path: Option<&Path>,
-) -> Result<(String, String), String> {
-    generate_template_markdown_with_memo(
-        settings,
-        template_name,
-        template_prompt,
-        conversation_title,
-        turns,
-        visual_context,
-        None,
-        cancel,
-        log_path,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn generate_template_markdown_with_memo(
     settings: &AiSettings,
     template_name: &str,
@@ -162,8 +138,8 @@ pub fn generate_template_markdown_with_memo(
     )?;
 
     let mut stripped = raw;
-    strip_tag_block(&mut stripped, "<think>", "</think>");
-    strip_tag_block(&mut stripped, "<thought>", "</thought>");
+    strip_tag_block(&mut stripped, "<think>", "</think>", " ");
+    strip_tag_block(&mut stripped, "<thought>", "</thought>", " ");
     let cleaned = strip_markdown_outer_fence(&stripped);
     if cleaned.is_empty() {
         return Err("AI returned an empty response".to_owned());

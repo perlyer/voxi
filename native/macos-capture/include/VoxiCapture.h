@@ -55,4 +55,27 @@ int32_t voxi_apple_intelligence_generate(
 );
 void voxi_apple_intelligence_free(char *ptr);
 
+/* Calendar & native macOS notifications. */
+int32_t voxi_calendar_fetch_events(
+    int64_t from_ms,
+    int64_t to_ms,
+    int32_t request_access,
+    char **out_json,
+    char **out_error
+);
+void voxi_calendar_free(char *ptr);
+int32_t voxi_send_notification(const char *title, const char *body);
+
+/* Mic-only dictation capture (AVAudioEngine, no ScreenCaptureKit). */
+typedef struct voxi_mic_session voxi_mic_session;
+typedef void (*voxi_mic_pcm_cb)(void *context, const float *samples, uint32_t sample_count, uint32_t sample_rate);
+
+/* Returns NULL if pcm_callback is NULL. */
+voxi_mic_session *voxi_mic_create(void *context, voxi_mic_pcm_cb pcm_callback);
+void voxi_mic_set_microphone(voxi_mic_session *session, const char *microphone_uid);
+int32_t voxi_mic_start(voxi_mic_session *session);
+/* Returns zero only after all in-flight PCM tap callbacks have finished. */
+int32_t voxi_mic_stop(voxi_mic_session *session);
+void voxi_mic_destroy(voxi_mic_session *session);
+
 #endif

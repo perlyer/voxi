@@ -6,6 +6,7 @@ use voxi_domain::ConversationId;
 use super::{
     analysis::clean_generated_title,
     analysis_parse::salvage_prose_analysis,
+    completion::StreamThinkFilter,
     http::{is_safe_ai_redirect, normalize_listed_model_id, run_async_with_cancel},
     json_repair::append_continuation,
     json_repair::{
@@ -449,4 +450,94 @@ fn enforces_https_for_cloud_ai_blocks_unsafe_redirects_and_localizes_defaults() 
 
     let empty_ans = parse_ask_answer_for_lang("{}", &[], "gpt-4o-mini", "en");
     assert_eq!(empty_ans.answer, "Unable to generate a text answer.");
+}
+
+#[test]
+fn parse_ask_answer_preserves_code_fences_and_parses_fenced_citations() {
+    let contexts = vec![AskCallContext {
+        conversation_id: "conv-1".to_owned(),
+        title: "API Review".to_owned(),
+        created_at_ms: 1_000,
+        date: "2026-12-20".to_owned(),
+        project: None,
+        summary: String::new(),
+        user_notes: String::new(),
+        entities: vec![],
+        action_items: vec![],
+        excerpts: vec![],
+    }];
+    let raw = "<think>planning</think>\nRun this command:\n```bash\ncargo test\n```\nDone.\n---CITATIONS---\n```json\n[{\"conversation_id\":\"conv-1\",\"timestamp\":\"01:05\",\"quote\":\"Run cargo test\",\"source\":\"transcript\"}]\n```";
+    let parsed = parse_ask_answer_for_lang(raw, &contexts, "qwen3:8b", "en");
+    assert!(parsed.answer.contains("Run this command:"));
+    assert!(parsed.answer.contains("```bash\ncargo test\n```"));
+    assert!(parsed.answer.contains("Done."));
+    assert_eq!(parsed.citations.len(), 1);
+    assert_eq!(parsed.citations[0].conversation_id, "conv-1");
+    assert_eq!(parsed.citations[0].timestamp_ms, 65_000);
+}
+
+#[test]
+fn stream_think_filter_handles_split_tags_and_thought_case_insensitively() {
+    let mut filter = StreamThinkFilter::default();
+    let mut out = String::new();
+    for chunk in [
+        "Hello <TH",
+        "INK>secret ",
+        "reasoning</th",
+        "ink> world <tho",
+        "ught>more",
+        "</THOUGHT>!",
+    ] {
+        out.push_str(&filter.push(chunk));
+    }
+    out.push_str(&filter.finish());
+    assert_eq!(out, "Hello  world !");
+}
+
+#[test]
+fn configurator_retention_days_zero_disables_cleanup_and_reports_clamped_value() {
+    let current = crate::settings_store::AppSettings {
+        ui_language: "en".to_owned(),
+        retention_days: Some(30),
+        ..Default::default()
+    };
+
+    let (disabled, changes_zero) = apply_config_actions(
+        &current,
+        &[ConfigAction::SetGeneral {
+            audio_feedback_enabled: None,
+            autostart_enabled: None,
+            start_hidden: None,
+            retention_days: Some(0),
+            clear_retention: None,
+            ui_language: None,
+        }],
+    );
+    assert_eq!(disabled.retention_days, None);
+    assert!(changes_zero.iter().any(|c| c.contains("disabled")));
+
+    let (clamped, changes_hi) = apply_config_actions(
+        &current,
+        &[ConfigAction::SetGeneral {
+            audio_feedback_enabled: None,
+            autostart_enabled: None,
+            start_hidden: None,
+            retention_days: Some(9999),
+            clear_retention: None,
+            ui_language: None,
+        }],
+    );
+    assert_eq!(clamped.retention_days, Some(3650));
+    assert!(changes_hi.iter().any(|c| c.contains("3650 d.")));
+}
+
+#[test]
+fn strip_think_tags_strips_vlm_reasoning_wrappers() {
+    let cleaned = strip_think_tags_preserving_edges(
+        "<thought>analyzing slide</thought>\n\"Q4 roadmap chart\"",
+    )
+    .trim()
+    .trim_matches('"')
+    .to_owned();
+    assert_eq!(cleaned, "Q4 roadmap chart");
 }

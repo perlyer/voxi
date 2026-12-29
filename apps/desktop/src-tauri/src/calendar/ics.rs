@@ -1,10 +1,15 @@
-use std::{fs, io::Read, path::Path, time::Duration};
+use std::{collections::HashMap, fs, io::Read, path::Path, time::Duration};
 
 use super::{CalendarAttendee, CalendarMeeting};
-use crate::{ai::http::build_client, ai_types::is_local_url, settings_store::CalendarIcsSource};
+use crate::{
+    ai::http::{build_client, validate_https_or_local_url},
+    settings_store::CalendarIcsSource,
+    storage_io::{civil_from_days, days_from_civil, days_in_month},
+};
 
 const MAX_ICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RRULE_OCCURRENCES: usize = 128;
+const MAX_RRULE_COUNT_SCAN: usize = 4_096;
 
 pub fn load_ics_source_events(
     source: &CalendarIcsSource,
@@ -29,15 +34,7 @@ pub fn load_ics_source_events(
 }
 
 pub(crate) fn validate_ics_url(raw: &str) -> Result<reqwest::Url, String> {
-    let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid ICS URL: {e}"))?;
-    match parsed.scheme() {
-        "https" => Ok(parsed),
-        "http" if is_local_url(raw) => Ok(parsed),
-        "http" => Err(
-            "Remote ICS feeds must use https:// (http:// is allowed only for localhost)".to_owned(),
-        ),
-        other => Err(format!("Unsupported ICS URL scheme: {other}")),
-    }
+    validate_https_or_local_url(raw, "Remote ICS", true)
 }
 
 fn fetch_remote_ics(raw_url: &str) -> Result<String, String> {
@@ -109,25 +106,149 @@ fn unescape_ics_text(input: &str) -> String {
     out
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y_adj = y - i64::from(m <= 2);
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = (y_adj - era * 400) as u64;
-    let m_u64 = u64::from(m);
-    let d_u64 = u64::from(d);
-    let doy = (153 * (if m_u64 > 2 { m_u64 - 3 } else { m_u64 + 9 }) + 2) / 5 + d_u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+fn extract_tzid_param(params: &str) -> Option<&str> {
+    for part in params.split(';') {
+        if let Some(raw) = part
+            .strip_prefix("TZID=")
+            .or_else(|| part.strip_prefix("tzid="))
+        {
+            let cleaned = raw.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+/// Parses RFC 5545 `TZOFFSETTO` values like `+0300`, `-0500`, `+0530` into milliseconds.
+fn parse_ics_offset_ms(raw: &str) -> Option<i64> {
+    let v = raw.trim();
+    if !v.is_ascii() || (v.len() != 5 && v.len() != 7) {
+        return None;
+    }
+    let sign = match v.as_bytes()[0] {
+        b'+' => 1_i64,
+        b'-' => -1_i64,
+        _ => return None,
+    };
+    let hh: i64 = v[1..3].parse().ok()?;
+    let mm: i64 = v[3..5].parse().ok()?;
+    let ss: i64 = if v.len() == 7 {
+        v[5..7].parse().ok()?
+    } else {
+        0
+    };
+    if hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60 + ss) * 1000)
+}
+
+/// Standard UTC offset fallback (in minutes) for common IANA & Windows `TZID` names
+/// when a feed omits `VTIMEZONE` definitions.
+fn known_tzid_offset_ms(tzid: &str) -> Option<i64> {
+    let trimmed = tzid.trim().trim_start_matches('/');
+    // Handle explicit UTC+HH:MM / GMT-HH / Etc/GMT+N forms.
+    let upper = trimmed.to_ascii_uppercase();
+    if matches!(upper.as_str(), "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/GMT") {
+        return Some(0);
+    }
+    if let Some(rest) = upper
+        .strip_prefix("UTC")
+        .or_else(|| upper.strip_prefix("GMT"))
+    {
+        if rest.len() >= 2 && (rest.starts_with('+') || rest.starts_with('-')) {
+            let sign = if rest.starts_with('+') { 1_i64 } else { -1_i64 };
+            let body = &rest[1..];
+            let (hh, mm) = if let Some((h, m)) = body.split_once(':') {
+                (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+            } else if body.len() == 4 {
+                (
+                    body[0..2].parse::<i64>().ok()?,
+                    body[2..4].parse::<i64>().ok()?,
+                )
+            } else {
+                (body.parse::<i64>().ok()?, 0)
+            };
+            if hh <= 14 && mm < 60 {
+                return Some(sign * (hh * 60 + mm) * 60_000);
+            }
+        }
+    }
+    let mins: i64 = match trimmed.to_ascii_lowercase().as_str() {
+        "europe/london" | "gmt standard time" => 0,
+        "europe/berlin"
+        | "europe/paris"
+        | "europe/amsterdam"
+        | "europe/madrid"
+        | "europe/rome"
+        | "europe/warsaw"
+        | "europe/prague"
+        | "europe/vienna"
+        | "europe/zurich"
+        | "central european standard time"
+        | "w. europe standard time" => 60,
+        "europe/kyiv" | "europe/kiev" | "europe/helsinki" | "europe/bucharest"
+        | "europe/athens" | "asia/jerusalem" | "fle standard time" | "gtb standard time" => 120,
+        "europe/moscow"
+        | "europe/minsk"
+        | "europe/istanbul"
+        | "asia/riyadh"
+        | "russian standard time"
+        | "turkey standard time" => 180,
+        "asia/dubai" | "asia/tbilisi" | "asia/yerevan" | "asia/baku" | "arabian standard time" => {
+            240
+        }
+        "asia/almaty" | "asia/tashkent" | "asia/yekaterinburg" | "asia/karachi" => 300,
+        "asia/kolkata" | "asia/calcutta" | "india standard time" => 330,
+        "asia/bangkok" | "asia/novosibirsk" | "asia/jakarta" => 420,
+        "asia/singapore"
+        | "asia/shanghai"
+        | "asia/hong_kong"
+        | "asia/taipei"
+        | "china standard time" => 480,
+        "asia/tokyo" | "asia/seoul" | "tokyo standard time" => 540,
+        "australia/sydney" | "aus eastern standard time" => 600,
+        "america/new_york" | "america/toronto" | "eastern standard time" => -300,
+        "america/chicago" | "central standard time" => -360,
+        "america/denver" | "mountain standard time" => -420,
+        "america/los_angeles" | "america/vancouver" | "pacific standard time" => -480,
+        "america/sao_paulo" | "america/buenos_aires" => -180,
+        _ => return None,
+    };
+    Some(mins * 60_000)
+}
+
+/// Converts a local civil datetime to UTC epoch ms using SQLite's OS-backed `'utc'` modifier.
+fn local_civil_to_utc_ms(y: i64, m: u32, d: u32, hh: i64, mm: i64, ss: i64) -> Option<i64> {
+    let conn = rusqlite::Connection::open_in_memory().ok()?;
+    let formatted = format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}");
+    let utc_secs: i64 = conn
+        .query_row(
+            "SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER)",
+            rusqlite::params![formatted],
+            |row| row.get(0),
+        )
+        .ok()?;
+    Some(utc_secs.saturating_mul(1000))
 }
 
 /// Parses `YYYYMMDD` or `YYYYMMDDTHHMMSS[Z]` into Unix epoch ms and `is_all_day`.
-fn parse_ics_datetime(value: &str) -> Option<(i64, bool)> {
+fn parse_ics_datetime(
+    value: &str,
+    tzid: Option<&str>,
+    vtimezones: &HashMap<String, i64>,
+) -> Option<(i64, bool)> {
     let v = value.trim();
-    if v.len() == 8 && v.chars().all(|c| c.is_ascii_digit()) {
+    if !v.is_ascii() {
+        return None;
+    }
+    if v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()) {
         let y: i64 = v[0..4].parse().ok()?;
         let m: u32 = v[4..6].parse().ok()?;
         let d: u32 = v[6..8].parse().ok()?;
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        if !(1..=12).contains(&m) || !(1..=days_in_month(y, m)).contains(&d) {
             return None;
         }
         return Some((days_from_civil(y, m, d).saturating_mul(86_400_000), true));
@@ -139,12 +260,34 @@ fn parse_ics_datetime(value: &str) -> Option<(i64, bool)> {
         let hh: i64 = v[9..11].parse().ok()?;
         let mm: i64 = v[11..13].parse().ok()?;
         let ss: i64 = v[13..15].parse().ok()?;
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        if !(1..=12).contains(&m)
+            || !(1..=days_in_month(y, m)).contains(&d)
+            || hh > 23
+            || mm > 59
+            || ss > 59
+        {
             return None;
         }
         let days = days_from_civil(y, m, d);
-        let secs = days.saturating_mul(86_400) + hh * 3600 + mm * 60 + ss;
-        return Some((secs.saturating_mul(1000), false));
+        let wall_ms = (days.saturating_mul(86_400) + hh * 3600 + mm * 60 + ss).saturating_mul(1000);
+        if v.ends_with('Z') || v.ends_with('z') {
+            return Some((wall_ms, false));
+        }
+        if let Some(tz) = tzid {
+            if let Some(&offset_ms) = vtimezones
+                .get(&tz.to_ascii_lowercase())
+                .or_else(|| vtimezones.get(tz))
+            {
+                return Some((wall_ms.saturating_sub(offset_ms), false));
+            }
+            if let Some(offset_ms) = known_tzid_offset_ms(tz) {
+                return Some((wall_ms.saturating_sub(offset_ms), false));
+            }
+        }
+        if let Some(utc_ms) = local_civil_to_utc_ms(y, m, d, hh, mm, ss) {
+            return Some((utc_ms, false));
+        }
+        return Some((wall_ms, false));
     }
     None
 }
@@ -180,35 +323,6 @@ fn parse_attendee(params: &str, value: &str) -> Option<CalendarAttendee> {
     Some(CalendarAttendee { name, email })
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
-fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 30,
-    }
-}
-
 fn parse_byday_token(raw: &str) -> Option<i64> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "SU" => Some(0),
@@ -241,6 +355,7 @@ fn expand_rrule(
     calendar_name: &str,
     from_ms: i64,
     to_ms: i64,
+    vtimezones: &HashMap<String, i64>,
 ) -> Vec<CalendarMeeting> {
     if ev.cancelled {
         return Vec::new();
@@ -290,11 +405,11 @@ fn expand_rrule(
             }
             "COUNT" => {
                 if let Ok(n) = v.trim().parse::<usize>() {
-                    count = Some(n.min(MAX_RRULE_OCCURRENCES));
+                    count = Some(n.min(MAX_RRULE_COUNT_SCAN));
                 }
             }
             "UNTIL" => {
-                until_ms = parse_ics_datetime(v).map(|(ms, _)| ms);
+                until_ms = parse_ics_datetime(v, None, vtimezones).map(|(ms, _)| ms);
             }
             "BYDAY" => {
                 by_days = v.split(',').filter_map(parse_byday_token).collect();
@@ -305,9 +420,7 @@ fn expand_rrule(
         }
     }
 
-    let max_n = count.unwrap_or(MAX_RRULE_OCCURRENCES);
     let mut out = Vec::new();
-    let mut emitted = 0usize;
 
     match freq.map(|s| s.to_ascii_uppercase()).as_deref() {
         Some("WEEKLY") if !by_days.is_empty() => {
@@ -315,11 +428,34 @@ fn expand_rrule(
             let time_of_day = ev.start_ms.rem_euclid(86_400_000);
             let start_wd = (start_day + 4).rem_euclid(7);
             let week_anchor = start_day - start_wd;
-            let mut week_idx = 0_i64;
-            while emitted < max_n && week_idx < MAX_RRULE_OCCURRENCES as i64 {
-                let base_day = week_anchor + week_idx * interval * 7;
+            let week_step_days = interval.saturating_mul(7);
+
+            // When COUNT is absent, fast-forward directly to the week covering `from_ms`.
+            let start_week_idx =
+                if count.is_none() && ev.start_ms.saturating_add(duration) < from_ms {
+                    let target_day = from_ms.saturating_sub(duration).div_euclid(86_400_000);
+                    ((target_day - week_anchor) / week_step_days)
+                        .saturating_sub(1)
+                        .max(0)
+                } else {
+                    0
+                };
+            let max_weeks = if count.is_some() {
+                MAX_RRULE_COUNT_SCAN as i64
+            } else {
+                MAX_RRULE_OCCURRENCES as i64
+            };
+            let mut week_idx = start_week_idx;
+            let mut seen_count = 0usize;
+            while week_idx < start_week_idx.saturating_add(max_weeks)
+                && out.len() < MAX_RRULE_OCCURRENCES
+            {
+                let base_day = week_anchor.saturating_add(week_idx.saturating_mul(week_step_days));
                 for &wd in &by_days {
-                    let cur = (base_day + wd).saturating_mul(86_400_000) + time_of_day;
+                    let cur = base_day
+                        .saturating_add(wd)
+                        .saturating_mul(86_400_000)
+                        .saturating_add(time_of_day);
                     if cur < ev.start_ms {
                         continue;
                     }
@@ -331,13 +467,18 @@ fn expand_rrule(
                     if cur > to_ms {
                         return out;
                     }
-                    if emitted >= max_n {
-                        return out;
+                    if let Some(max_c) = count {
+                        if seen_count >= max_c {
+                            return out;
+                        }
                     }
+                    seen_count += 1;
                     if !is_excluded(cur) && cur.saturating_add(duration) >= from_ms {
                         out.push(make_meeting(cur));
+                        if out.len() >= MAX_RRULE_OCCURRENCES {
+                            return out;
+                        }
                     }
-                    emitted += 1;
                 }
                 week_idx += 1;
             }
@@ -347,12 +488,24 @@ fn expand_rrule(
             let start_day = ev.start_ms.div_euclid(86_400_000);
             let time_of_day = ev.start_ms.rem_euclid(86_400_000);
             let (base_y, base_m, base_d) = civil_from_days(start_day);
-            for step in 0..max_n {
-                let total_months = (base_m as i64 - 1) + (step as i64) * interval;
+            let start_step: i64 =
+                if count.is_none() && ev.start_ms.saturating_add(duration) < from_ms {
+                    let (fy, fm, _) =
+                        civil_from_days(from_ms.saturating_sub(duration).div_euclid(86_400_000));
+                    let months_diff = (fy - base_y) * 12 + (fm as i64 - base_m as i64);
+                    (months_diff / interval).saturating_sub(1).max(0)
+                } else {
+                    0
+                };
+            let max_steps = count.unwrap_or(MAX_RRULE_OCCURRENCES) as i64;
+            for step in start_step..start_step.saturating_add(max_steps) {
+                let total_months = (base_m as i64 - 1) + step.saturating_mul(interval);
                 let y = base_y + total_months.div_euclid(12);
                 let m = (total_months.rem_euclid(12) + 1) as u32;
                 let d = base_d.min(days_in_month(y, m));
-                let cur = days_from_civil(y, m, d).saturating_mul(86_400_000) + time_of_day;
+                let cur = days_from_civil(y, m, d)
+                    .saturating_mul(86_400_000)
+                    .saturating_add(time_of_day);
                 if let Some(until) = until_ms {
                     if cur > until {
                         break;
@@ -363,19 +516,34 @@ fn expand_rrule(
                 }
                 if !is_excluded(cur) && cur.saturating_add(duration) >= from_ms {
                     out.push(make_meeting(cur));
+                    if out.len() >= MAX_RRULE_OCCURRENCES {
+                        break;
+                    }
                 }
             }
             out
         }
         Some("DAILY") | Some("WEEKLY") => {
             let step_days = if freq.is_some_and(|s| s.eq_ignore_ascii_case("WEEKLY")) {
-                interval * 7
+                interval.saturating_mul(7)
             } else {
                 interval
             };
             let step_ms = step_days.saturating_mul(86_400_000);
             let mut cur = ev.start_ms;
-            for _ in 0..max_n {
+            let max_steps = if let Some(c) = count {
+                c
+            } else {
+                if ev.start_ms.saturating_add(duration) < from_ms && step_ms > 0 {
+                    let delta = from_ms.saturating_sub(ev.start_ms.saturating_add(duration));
+                    let skip = delta / step_ms;
+                    if let Some(jumped) = ev.start_ms.checked_add(skip.saturating_mul(step_ms)) {
+                        cur = jumped;
+                    }
+                }
+                MAX_RRULE_OCCURRENCES
+            };
+            for _ in 0..max_steps {
                 if let Some(until) = until_ms {
                     if cur > until {
                         break;
@@ -386,6 +554,9 @@ fn expand_rrule(
                 }
                 if !is_excluded(cur) && cur.saturating_add(duration) >= from_ms {
                     out.push(make_meeting(cur));
+                    if out.len() >= MAX_RRULE_OCCURRENCES {
+                        break;
+                    }
                 }
                 cur = match cur.checked_add(step_ms) {
                     Some(next) => next,
@@ -404,6 +575,47 @@ fn expand_rrule(
     }
 }
 
+fn collect_vtimezone_offsets(lines: &[String]) -> HashMap<String, i64> {
+    let mut offsets = HashMap::new();
+    let mut in_tz = false;
+    let mut cur_tzid: Option<String> = None;
+    let mut cur_offset: Option<i64> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("BEGIN:VTIMEZONE") {
+            in_tz = true;
+            cur_tzid = None;
+            cur_offset = None;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("END:VTIMEZONE") {
+            if let (Some(tzid), Some(off)) = (cur_tzid.take(), cur_offset.take()) {
+                offsets.insert(tzid.to_ascii_lowercase(), off);
+            }
+            in_tz = false;
+            continue;
+        }
+        if !in_tz {
+            continue;
+        }
+        let Some((lhs, value)) = line.split_once(':') else {
+            continue;
+        };
+        let prop = lhs.split(';').next().unwrap_or("").trim();
+        if prop.eq_ignore_ascii_case("TZID") {
+            let cleaned = value.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                cur_tzid = Some(cleaned.to_owned());
+            }
+        } else if prop.eq_ignore_ascii_case("TZOFFSETTO") {
+            if let Some(ms) = parse_ics_offset_ms(value) {
+                cur_offset = Some(ms);
+            }
+        }
+    }
+    offsets
+}
+
 pub fn parse_ics_events(
     raw: &str,
     calendar_name: &str,
@@ -411,7 +623,9 @@ pub fn parse_ics_events(
     to_ms: i64,
 ) -> Vec<CalendarMeeting> {
     let lines = unfold_ics_lines(raw);
+    let vtimezones = collect_vtimezone_offsets(&lines);
     let mut in_event = false;
+    let mut subcomponent_depth = 0usize;
     let mut uid = String::new();
     let mut title = String::new();
     let mut start_ms: Option<i64> = None;
@@ -425,10 +639,11 @@ pub fn parse_ics_events(
     let mut cancelled = false;
     let mut results = Vec::new();
 
-    for line in lines {
+    for line in &lines {
         let trimmed = line.trim();
         if trimmed.eq_ignore_ascii_case("BEGIN:VEVENT") {
             in_event = true;
+            subcomponent_depth = 0;
             uid.clear();
             title.clear();
             start_ms = None;
@@ -475,13 +690,32 @@ pub fn parse_ics_events(
                         exdates: std::mem::take(&mut exdates),
                         cancelled,
                     };
-                    results.extend(expand_rrule(&ev, calendar_name, from_ms, to_ms));
+                    results.extend(expand_rrule(
+                        &ev,
+                        calendar_name,
+                        from_ms,
+                        to_ms,
+                        &vtimezones,
+                    ));
                 }
             }
             in_event = false;
+            subcomponent_depth = 0;
             continue;
         }
         if !in_event {
+            continue;
+        }
+        // Ignore nested sub-components (e.g. BEGIN:VALARM ... END:VALARM) inside VEVENT.
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("BEGIN:") {
+            subcomponent_depth = subcomponent_depth.saturating_add(1);
+            continue;
+        }
+        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("END:") {
+            subcomponent_depth = subcomponent_depth.saturating_sub(1);
+            continue;
+        }
+        if subcomponent_depth > 0 {
             continue;
         }
         let Some((lhs, value)) = line.split_once(':') else {
@@ -495,13 +729,15 @@ pub fn parse_ics_events(
             "UID" => uid = value.trim().to_owned(),
             "SUMMARY" => title = unescape_ics_text(value),
             "DTSTART" => {
-                if let Some((ms, all_day)) = parse_ics_datetime(value) {
+                let tzid = extract_tzid_param(params);
+                if let Some((ms, all_day)) = parse_ics_datetime(value, tzid, &vtimezones) {
                     start_ms = Some(ms);
                     is_all_day = all_day;
                 }
             }
             "DTEND" => {
-                if let Some((ms, _)) = parse_ics_datetime(value) {
+                let tzid = extract_tzid_param(params);
+                if let Some((ms, _)) = parse_ics_datetime(value, tzid, &vtimezones) {
                     end_ms = Some(ms);
                 }
             }
@@ -524,8 +760,9 @@ pub fn parse_ics_events(
             }
             "RRULE" => rrule = Some(value.trim().to_owned()),
             "EXDATE" => {
+                let tzid = extract_tzid_param(params);
                 for raw_dt in value.split(',') {
-                    if let Some((ms, _)) = parse_ics_datetime(raw_dt) {
+                    if let Some((ms, _)) = parse_ics_datetime(raw_dt, tzid, &vtimezones) {
                         exdates.push(ms);
                     }
                 }

@@ -90,6 +90,7 @@ impl AppBackend {
     {
         {
             let _write_guard = lock_or_recover(&self.settings_write_lock);
+            let _file_lock = crate::storage_io::acquire_settings_file_lock(&self.data_root)?;
             self.sync_external_settings_if_changed();
             let mut next = lock_or_recover(&self.settings).clone();
             mutate(&mut next);
@@ -101,6 +102,7 @@ impl AppBackend {
     pub fn update_settings(&self, new_settings: AppSettings) -> Result<DesktopViewState, String> {
         {
             let _write_guard = lock_or_recover(&self.settings_write_lock);
+            let _file_lock = crate::storage_io::acquire_settings_file_lock(&self.data_root)?;
             self.commit_settings_locked(new_settings)?;
         }
         Ok(self.emit_current())

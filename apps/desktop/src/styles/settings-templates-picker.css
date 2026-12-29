@@ -4,9 +4,24 @@
   flex-wrap: wrap;
   gap: 8px;
   margin: 8px 0 12px;
+  min-width: 0;
+}
+
+.template-pill-list .btn {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.template-pill-list .btn > span:not(.template-pill-dot) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .template-pill-dot {
+  flex-shrink: 0;
   width: 6px;
   height: 6px;
   border-radius: 999px;

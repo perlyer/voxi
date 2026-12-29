@@ -240,7 +240,8 @@ pub fn analyze_screenshot_image(
         None,
         None,
     )?;
-    let cleaned = raw.trim().trim_matches('"').to_owned();
+    let stripped = crate::ai::json_repair::strip_think_tags_preserving_edges(&raw);
+    let cleaned = stripped.trim().trim_matches('"').to_owned();
     if cleaned.is_empty() {
         Err("AI response returned empty text".to_owned())
     } else {

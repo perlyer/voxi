@@ -179,11 +179,3 @@ pub async fn list_people(
         .await
         .map_err(|e| e.to_string())
 }
-
-#[tauri::command]
-pub async fn delete_person(backend: Backend<'_>, name: String) -> Result<(), String> {
-    let backend = Arc::clone(backend.inner());
-    tokio::task::spawn_blocking(move || backend.delete_person(&name))
-        .await
-        .map_err(|e| e.to_string())?
-}

@@ -663,60 +663,6 @@
   background: #e4e4e7;
 }
 
-.icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: var(--radius-sm);
-  background: rgba(11, 11, 14, 0.86);
-  backdrop-filter: blur(10px);
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.icon-btn--xs {
-  width: 1.45rem;
-  height: 1.45rem;
-  border: 0;
-  background: transparent;
-  backdrop-filter: none;
-}
-
-.icon-btn--sm {
-  width: 1.85rem;
-  height: 1.85rem;
-  font-family: var(--font-mono);
-  font-size: 0.9rem;
-}
-
-.icon-btn:hover {
-  color: var(--foreground);
-  border-color: rgba(255, 255, 255, 0.28);
-}
-
-.btn-primary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.45rem;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: #f4f4f5;
-  color: #09090b;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.btn-primary:hover {
-  background: #ffffff;
-}
-
-.btn-sm {
-  padding: 0.45rem 0.8rem;
-  font-size: 0.78rem;
-}
-
 .btn-link {
   display: inline-flex;
   align-items: center;

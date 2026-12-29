@@ -1,6 +1,9 @@
 use std::{
     collections::VecDeque,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -138,6 +141,27 @@ impl DictationCaptureHandle {
             }
         }
     }
+
+    #[allow(unused_mut)]
+    fn stop_sync(mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let Self::MicOnly(mut mic) = self;
+            let _ = mic.stop();
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            if tokio::runtime::Handle::try_current().is_err() {
+                tauri::async_runtime::block_on(self.stop());
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("voxi-dictation-shutdown".to_owned())
+                    .spawn(move || {
+                        tauri::async_runtime::block_on(self.stop());
+                    });
+            }
+        }
+    }
 }
 
 pub struct DictationState {
@@ -150,7 +174,9 @@ pub struct DictationState {
     channels: Arc<std::sync::atomic::AtomicU32>,
     peak_level: Arc<std::sync::atomic::AtomicU8>,
     started_at: Mutex<Option<Instant>>,
-    pub(in crate::state) stop_ticker: Arc<std::sync::atomic::AtomicBool>,
+    pub(in crate::state) transitioning: AtomicBool,
+    session_id: AtomicU64,
+    active_stop_ticker: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl Default for DictationState {
@@ -165,7 +191,9 @@ impl Default for DictationState {
             channels: Arc::new(std::sync::atomic::AtomicU32::new(1)),
             peak_level: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             started_at: Mutex::new(None),
-            stop_ticker: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            transitioning: AtomicBool::new(false),
+            session_id: AtomicU64::new(0),
+            active_stop_ticker: Mutex::new(None),
         }
     }
 }
@@ -208,6 +236,46 @@ fn resample_to_16k_i16(samples: &[f32], src_rate: u32, channels: usize) -> Vec<i
 }
 
 impl AppBackend {
+    fn acquire_dictation_transition(&self) -> Result<super::types::ResetFlag<'_>, String> {
+        if self
+            .dictation
+            .transitioning
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("Dictation transition is already in progress".to_owned());
+        }
+        Ok(super::types::ResetFlag(&self.dictation.transitioning))
+    }
+
+    fn stop_active_dictation_ticker(&self) {
+        if let Some(flag) = lock_or_recover(&self.dictation.active_stop_ticker).take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn is_dictation_active(&self) -> bool {
+        self.dictation.transitioning.load(Ordering::SeqCst)
+            || matches!(
+                *lock_or_recover(&self.dictation.phase),
+                DictationPhase::Recording | DictationPhase::Transcribing
+            )
+    }
+
+    pub(in crate::state) fn shutdown_dictation(&self) {
+        self.dictation.session_id.fetch_add(1, Ordering::AcqRel);
+        self.stop_active_dictation_ticker();
+        if let Ok(mut guard) = self.dictation.adapter.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.stop_sync();
+            }
+        }
+        lock_or_recover(&self.dictation.buffer).clear();
+        *lock_or_recover(&self.dictation.started_at) = None;
+        *lock_or_recover(&self.dictation.phase) = DictationPhase::Idle;
+        *lock_or_recover(&self.dictation.status) = DictationStatusView::default();
+    }
+
     pub fn dictation_status(&self) -> DictationStatusView {
         lock_or_recover(&self.dictation.status).clone()
     }
@@ -233,24 +301,56 @@ impl AppBackend {
     }
 
     fn set_dictation_status(&self, status: DictationStatusView) {
-        *lock_or_recover(&self.dictation.phase) = status.phase;
+        let mut phase = lock_or_recover(&self.dictation.phase);
+        *phase = status.phase;
         *lock_or_recover(&self.dictation.status) = status.clone();
+        drop(phase);
         self.emitter.emit_dictation_state(&status);
     }
 
+    fn update_dictation_recording_tick(&self, sid: u64, elapsed_ms: u64, level: u8) -> bool {
+        let phase = lock_or_recover(&self.dictation.phase);
+        if *phase != DictationPhase::Recording
+            || self.dictation.session_id.load(Ordering::Acquire) != sid
+        {
+            return false;
+        }
+        let status = DictationStatusView {
+            phase: DictationPhase::Recording,
+            elapsed_ms,
+            level,
+            text: None,
+            pasted: false,
+            error: None,
+        };
+        *lock_or_recover(&self.dictation.status) = status.clone();
+        drop(phase);
+        self.emitter.emit_dictation_state(&status);
+        true
+    }
+
     pub async fn toggle_dictation(self: &Arc<Self>) -> Result<DictationStatusView, String> {
+        let transition_guard = self.acquire_dictation_transition()?;
         let cur = *lock_or_recover(&self.dictation.phase);
         match cur {
-            DictationPhase::Recording => self.finish_dictation().await,
+            DictationPhase::Recording => self.finish_dictation_with_guard(transition_guard).await,
             DictationPhase::Transcribing => Ok(self.dictation_status()),
             DictationPhase::Idle | DictationPhase::Done | DictationPhase::Error => {
-                self.start_dictation().await
+                self.start_dictation_locked().await
             }
         }
     }
 
     pub async fn start_dictation(self: &Arc<Self>) -> Result<DictationStatusView, String> {
-        if self.is_recording() || lock_or_recover(&self.processing).is_some() {
+        let _transition_guard = self.acquire_dictation_transition()?;
+        self.start_dictation_locked().await
+    }
+
+    async fn start_dictation_locked(self: &Arc<Self>) -> Result<DictationStatusView, String> {
+        if self.recording_starting.load(Ordering::SeqCst)
+            || self.is_recording()
+            || lock_or_recover(&self.processing).is_some()
+        {
             return Err(
                 "Stop call recording or wait for transcription before dictating".to_owned(),
             );
@@ -263,11 +363,12 @@ impl AppBackend {
             return Err("Download and select a speech model first".to_owned());
         }
 
+        self.stop_active_dictation_ticker();
+        let sid = self.dictation.session_id.fetch_add(1, Ordering::AcqRel) + 1;
         lock_or_recover(&self.dictation.buffer).clear();
         self.dictation.sample_rate.store(48_000, Ordering::Release);
         self.dictation.channels.store(1, Ordering::Release);
         self.dictation.peak_level.store(0, Ordering::Release);
-        self.dictation.stop_ticker.store(false, Ordering::Release);
 
         let chosen_mic = if platform::is_clamshell_closed() {
             settings
@@ -284,16 +385,25 @@ impl AppBackend {
             channels: Arc::clone(&self.dictation.channels),
             peak_level: Arc::clone(&self.dictation.peak_level),
         });
-        let handle = DictationCaptureHandle::start(chosen_mic, sink)
+        let mut handle = DictationCaptureHandle::start(chosen_mic, sink)
             .await
             .map_err(|e: CaptureError| match e {
                 CaptureError::NativeFailure(10) => "DICTATION_MIC_PERMISSION_DENIED".to_owned(),
                 other => other.to_string(),
             })?;
 
+        // If cancel_dictation / shutdown raced while starting audio capture, stop immediately.
+        if self.dictation.session_id.load(Ordering::Acquire) != sid {
+            handle.stop().await;
+            return Ok(self.dictation_status());
+        }
+
         *self.dictation.adapter.lock().await = Some(handle);
         let started = Instant::now();
         *lock_or_recover(&self.dictation.started_at) = Some(started);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        *lock_or_recover(&self.dictation.active_stop_ticker) = Some(Arc::clone(&stop_flag));
+
         let status = DictationStatusView {
             phase: DictationPhase::Recording,
             elapsed_ms: 0,
@@ -305,14 +415,17 @@ impl AppBackend {
         self.set_dictation_status(status.clone());
 
         let this = Arc::clone(self);
-        let stop_flag = Arc::clone(&self.dictation.stop_ticker);
         let peak_ref = Arc::clone(&self.dictation.peak_level);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(120));
             let mut smoothed_level = 0_u8;
-            while !stop_flag.load(Ordering::Acquire) {
+            while !stop_flag.load(Ordering::Acquire)
+                && this.dictation.session_id.load(Ordering::Acquire) == sid
+            {
                 interval.tick().await;
-                if stop_flag.load(Ordering::Acquire) {
+                if stop_flag.load(Ordering::Acquire)
+                    || this.dictation.session_id.load(Ordering::Acquire) != sid
+                {
                     break;
                 }
                 let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -331,14 +444,9 @@ impl AppBackend {
                         decayed
                     }
                 };
-                this.set_dictation_status(DictationStatusView {
-                    phase: DictationPhase::Recording,
-                    elapsed_ms,
-                    level: smoothed_level,
-                    text: None,
-                    pasted: false,
-                    error: None,
-                });
+                if !this.update_dictation_recording_tick(sid, elapsed_ms, smoothed_level) {
+                    break;
+                }
             }
         });
 
@@ -346,7 +454,8 @@ impl AppBackend {
     }
 
     pub async fn cancel_dictation(&self) -> DictationStatusView {
-        self.dictation.stop_ticker.store(true, Ordering::Release);
+        self.dictation.session_id.fetch_add(1, Ordering::AcqRel);
+        self.stop_active_dictation_ticker();
         if let Some(mut handle) = self.dictation.adapter.lock().await.take() {
             handle.stop().await;
         }
@@ -358,7 +467,19 @@ impl AppBackend {
     }
 
     pub async fn finish_dictation(self: &Arc<Self>) -> Result<DictationStatusView, String> {
-        self.dictation.stop_ticker.store(true, Ordering::Release);
+        let transition_guard = self.acquire_dictation_transition()?;
+        if *lock_or_recover(&self.dictation.phase) != DictationPhase::Recording {
+            return Ok(self.dictation_status());
+        }
+        self.finish_dictation_with_guard(transition_guard).await
+    }
+
+    async fn finish_dictation_with_guard(
+        self: &Arc<Self>,
+        transition_guard: super::types::ResetFlag<'_>,
+    ) -> Result<DictationStatusView, String> {
+        let sid = self.dictation.session_id.load(Ordering::Acquire);
+        self.stop_active_dictation_ticker();
         if let Some(mut handle) = self.dictation.adapter.lock().await.take() {
             handle.stop().await;
         }
@@ -369,6 +490,10 @@ impl AppBackend {
         let raw_samples = std::mem::take(&mut *lock_or_recover(&self.dictation.buffer));
         let src_rate = self.dictation.sample_rate.load(Ordering::Acquire);
         let src_channels = self.dictation.channels.load(Ordering::Acquire) as usize;
+
+        if self.dictation.session_id.load(Ordering::Acquire) != sid {
+            return Ok(self.dictation_status());
+        }
 
         if raw_samples.len() < 2_400 {
             let idle = DictationStatusView::default();
@@ -384,6 +509,9 @@ impl AppBackend {
             pasted: false,
             error: None,
         });
+        // Capture stop is finished and phase is now `Transcribing`; release transition
+        // guard so `cancel_dictation` or status queries do not stall during ASR.
+        drop(transition_guard);
 
         let settings = lock_or_recover(&self.settings).clone();
         let Some(mut opts) = self.build_transcribe_options(&settings) else {
@@ -490,6 +618,10 @@ impl AppBackend {
         .await
         .map_err(|e| e.to_string())?;
 
+        if self.dictation.session_id.load(Ordering::Acquire) != sid {
+            return Ok(self.dictation_status());
+        }
+
         match res {
             Ok(view) => {
                 self.set_dictation_status(view.clone());
@@ -508,5 +640,48 @@ impl AppBackend {
                 Ok(err_view)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::NullEmitter;
+
+    #[test]
+    fn dictation_tick_guard_and_transition_lock_prevent_stale_clobber() {
+        let dir = std::env::temp_dir().join(format!(
+            "voxi-dictation-guard-test-{}",
+            voxi_domain::ConversationId::new()
+        ));
+        let backend = AppBackend::open(dir.clone(), Arc::new(NullEmitter)).unwrap();
+
+        // Transition guard rejects overlapping calls until dropped.
+        let guard = backend.acquire_dictation_transition().unwrap();
+        assert!(backend.acquire_dictation_transition().is_err());
+        assert!(backend.is_dictation_active());
+        drop(guard);
+        assert!(!backend.is_dictation_active());
+
+        // Stale session id or non-Recording phase cannot clobber status.
+        let sid = backend.dictation.session_id.fetch_add(1, Ordering::AcqRel) + 1;
+        backend.set_dictation_status(DictationStatusView {
+            phase: DictationPhase::Recording,
+            elapsed_ms: 100,
+            level: 10,
+            text: None,
+            pasted: false,
+            error: None,
+        });
+        assert!(backend.update_dictation_recording_tick(sid, 220, 42));
+        assert_eq!(backend.dictation_status().elapsed_ms, 220);
+
+        // Moving to Idle or advancing session_id blocks stale ticks.
+        backend.set_dictation_status(DictationStatusView::default());
+        assert!(!backend.update_dictation_recording_tick(sid, 340, 50));
+        assert_eq!(backend.dictation_status().phase, DictationPhase::Idle);
+
+        backend.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

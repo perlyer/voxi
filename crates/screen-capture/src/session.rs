@@ -13,7 +13,7 @@ use std::{
 use image::codecs::jpeg::JpegEncoder;
 use serde::{Deserialize, Serialize};
 use voxi_domain::{AnnotationsV1, ScreenshotInterval, ScreenshotTrigger, TrackRole};
-use voxi_storage::{DiskBudget, DiskBudgetState};
+use voxi_storage::{DiskBudget, DiskBudgetState, FreeSpaceProvider, SystemFreeSpaceProvider};
 
 use crate::{
     backend::{CaptureFrameError, RawScreenFrame, ScreenFrameProvider},
@@ -25,6 +25,50 @@ const AUTO_POLL_MS: u64 = 2_000;
 const SETTLE_POLL_MS: u64 = 1_000;
 const MAX_FRAMES_PER_HOUR: usize = 300;
 const JPEG_QUALITY: u8 = 92;
+const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
+fn join_worker_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let started = Instant::now();
+    while !handle.is_finished() && started.elapsed() < timeout {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    } else {
+        let _ = thread::Builder::new()
+            .name("voxi-screen-cap-reaper".to_owned())
+            .spawn(move || {
+                let _ = handle.join();
+            });
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpoolVisualFrame {
@@ -105,8 +149,10 @@ impl ScreenCaptureSession {
         settings: ScreenCaptureSettings,
         provider: Box<dyn ScreenFrameProvider>,
     ) -> Result<Self, String> {
+        create_private_dir_all(&spool_dir).map_err(|e| format!("Create visual spool dir: {e}"))?;
         let frames_dir = spool_dir.join("frames");
-        fs::create_dir_all(&frames_dir).map_err(|e| format!("Create visual spool dir: {e}"))?;
+        create_private_dir_all(&frames_dir)
+            .map_err(|e| format!("Create visual spool frames dir: {e}"))?;
         let events_path = spool_dir.join("events.jsonl");
 
         let shared = Arc::new(Mutex::new(SharedSessionState {
@@ -177,12 +223,6 @@ impl ScreenCaptureSession {
             .map_err(|_| "Screen capture worker stopped".to_owned())?;
         rx.recv_timeout(Duration::from_secs(6))
             .map_err(|_| "Timed out waiting for screenshot".to_owned())?
-    }
-
-    pub fn set_paused(&self, paused: bool) {
-        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        guard.paused = paused;
-        self.paused_flag.store(paused, Ordering::Release);
     }
 
     pub fn toggle_paused(&self) -> bool {
@@ -258,7 +298,7 @@ impl ScreenCaptureSession {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Stop);
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+            join_worker_bounded(handle, WORKER_JOIN_TIMEOUT);
         }
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let mut frames = guard.frames.clone();
@@ -278,7 +318,7 @@ impl Drop for ScreenCaptureSession {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Stop);
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+            join_worker_bounded(handle, WORKER_JOIN_TIMEOUT);
         }
     }
 }
@@ -482,6 +522,11 @@ fn handle_manual_capture(
     event_log_lock: &Arc<Mutex<()>>,
     elapsed_ms: u64,
 ) -> Result<SpoolVisualFrame, String> {
+    if let Some(free) = available_disk_bytes(frames_dir) {
+        if DiskBudget::new(free).state() == DiskBudgetState::Stop {
+            return Err("Low disk space: screen capture paused".to_owned());
+        }
+    }
     let raw = match provider.capture(
         settings.scope,
         settings.max_dimension,
@@ -539,7 +584,8 @@ fn persist_frame(
     let dst_path = frames_dir.join(&file_name);
 
     let jpeg_bytes = encode_rgba_to_jpeg(&raw.rgba, raw.width, raw.height, JPEG_QUALITY)?;
-    fs::write(&dst_path, &jpeg_bytes).map_err(|e| format!("Write screenshot JPEG: {e}"))?;
+    write_private_file(&dst_path, &jpeg_bytes)
+        .map_err(|e| format!("Write screenshot JPEG: {e}"))?;
 
     let frame = SpoolVisualFrame {
         id: id.clone(),
@@ -637,46 +683,7 @@ fn max_frames_for_elapsed(elapsed_ms: u64) -> usize {
 }
 
 pub fn available_disk_bytes(path: &Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
-            #[allow(clippy::unnecessary_cast)]
-            return Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64));
-        }
-        None
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut free_avail: u64 = 0;
-        let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut free_avail,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if ok != 0 {
-            Some(free_avail)
-        } else {
-            None
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        None
-    }
+    SystemFreeSpaceProvider::new(path).free_bytes().ok()
 }
 
 #[cfg(test)]
@@ -819,5 +826,68 @@ mod tests {
         for line in lines {
             let _: serde_json::Value = serde_json::from_str(line).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visual_spool_dirs_and_captured_frames_enforce_restrictive_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool-visual-priv");
+        let provider = MockScreenProvider::from_results(vec![Ok(MockScreenProvider::solid(
+            160,
+            90,
+            [30, 60, 90, 255],
+            "Browser",
+            "Slide",
+        ))]);
+        let settings = ScreenCaptureSettings {
+            mode: ScreenCaptureMode::Manual,
+            scope: CaptureScope::ActiveWindow,
+            max_dimension: 1920,
+            ..Default::default()
+        };
+        let session =
+            ScreenCaptureSession::start(spool.clone(), settings, Box::new(provider)).unwrap();
+        let frame = session.capture_manual(500).unwrap();
+        let _ = session.stop();
+
+        let spool_mode = fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
+        let frames_mode = fs::metadata(spool.join("frames"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let jpg_mode = fs::metadata(spool.join("frames").join(&frame.file_name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(spool_mode, 0o700);
+        assert_eq!(frames_mode, 0o700);
+        assert_eq!(jpg_mode, 0o600);
+    }
+
+    #[test]
+    fn join_worker_bounded_detaches_stalled_worker_within_timeout() {
+        use std::sync::Condvar;
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+        let handle = thread::spawn(move || {
+            let (lock, cvar) = &*gate_worker;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        });
+        let started = Instant::now();
+        join_worker_bounded(handle, Duration::from_millis(60));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 }

@@ -70,7 +70,6 @@ export function DiarizationTab({
     };
   }, []);
 
-  const isEn = draft.ui_language === "en";
   const diar: DiarizationSettings = {
     ...DEFAULT_DIARIZATION_SETTINGS,
     enabled: draft.diarization?.enabled ?? draft.diarize_other_track ?? false,
@@ -137,7 +136,7 @@ export function DiarizationTab({
                   </span>
                 )}
               </div>
-              <small>{isEn ? m.summaryEn : m.summaryRu}</small>
+              <small>{s.diarizeModelSummaries[m.id] ?? ""}</small>
             </div>
             <div className="diar-model-row__actions">
               {installed ? (
@@ -537,9 +536,15 @@ export function DiarizationTab({
                     label: n,
                   })),
                 ]}
-                onChange={(val) =>
-                  updateDiar({ min_speakers: Number(val) })
-                }
+                onChange={(val) => {
+                  const nextMin = Number(val);
+                  updateDiar({
+                    min_speakers: nextMin,
+                    ...(nextMin > 0 && nextMin > diar.max_speakers
+                      ? { max_speakers: nextMin }
+                      : {}),
+                  });
+                }}
               />
             </div>
 
@@ -562,9 +567,15 @@ export function DiarizationTab({
                   value: n,
                   label: n,
                 }))}
-                onChange={(val) =>
-                  updateDiar({ max_speakers: Number(val) })
-                }
+                onChange={(val) => {
+                  const nextMax = Number(val);
+                  updateDiar({
+                    max_speakers: nextMax,
+                    ...(diar.min_speakers > 0 && diar.min_speakers > nextMax
+                      ? { min_speakers: nextMax }
+                      : {}),
+                  });
+                }}
               />
             </div>
           </div>

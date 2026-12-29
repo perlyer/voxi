@@ -44,7 +44,7 @@ export function writeSavedSpeedIdx(idx: number): void {
   }
 }
 
-export function readPositionsMap(): Record<string, { ms: number; at: number }> {
+function readPositionsMap(): Record<string, { ms: number; at: number }> {
   try {
     const raw = window.localStorage.getItem(PLAYER_POSITIONS_KEY);
     if (!raw) return {};
@@ -99,7 +99,7 @@ export interface WaveBar {
   speaker: WaveSpeaker;
 }
 
-export function hashBarUnit(seed: string, index: number): number {
+function hashBarUnit(seed: string, index: number): number {
   let hash = 2166136261 ^ index;
   for (let i = 0; i < seed.length; i += 1) {
     hash ^= seed.charCodeAt(i);
@@ -109,7 +109,7 @@ export function hashBarUnit(seed: string, index: number): number {
   return ((hash >>> 0) % 1000) / 1000;
 }
 
-export function turnSpeaker(turn: TranscriptTurn): "you" | "other" {
+function turnSpeaker(turn: TranscriptTurn): "you" | "other" {
   const sp = turn.speaker.trim().toLowerCase();
   if (turn.track === "microphone" || sp === "you" || sp === "я") {
     return "you";

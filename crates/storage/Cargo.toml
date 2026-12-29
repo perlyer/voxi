@@ -13,5 +13,8 @@ flacenc.workspace = true
 claxon.workspace = true
 voxi-domain = { version = "=0.1.0", path = "../domain" }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile = "3.12"

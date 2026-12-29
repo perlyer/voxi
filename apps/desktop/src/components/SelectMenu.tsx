@@ -9,7 +9,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
-import { isTriggerOutOfView, usePopoverDismiss } from "../hooks/useFloatingPopover";
+import {
+  useAnchoredPopoverPosition,
+  usePopoverDismiss,
+} from "../hooks/useFloatingPopover";
 import { getStrings } from "../i18n";
 import { IconCheck, IconChevronRight } from "./icons";
 
@@ -31,15 +34,6 @@ export interface SelectMenuProps {
 }
 
 
-interface PopoverCoords {
-  left: number;
-  width: number;
-  maxWidth: number;
-  top?: number;
-  bottom?: number;
-  maxHeight: number;
-}
-
 export function SelectMenu({
   id,
   ariaLabel,
@@ -54,7 +48,6 @@ export function SelectMenu({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
-  const [coords, setCoords] = useState<PopoverCoords | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -82,79 +75,29 @@ export function SelectMenu({
         (typeof document !== "undefined" ? document.documentElement.lang : "en"),
     ).noSearchResultsShort;
 
-  const updatePosition = (closeIfDetached = false) => {
-    const el = triggerRef.current;
-    if (!el) return;
-    if (closeIfDetached && isTriggerOutOfView(el)) {
-      setOpen(false);
-      return;
-    }
-    const rect = el.getBoundingClientRect();
-    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
-    const spaceAbove = Math.max(0, rect.top - 12);
-    const viewportMax = Math.max(160, window.innerWidth - 16);
-    const width = Math.min(viewportMax, Math.max(rect.width, 220));
-    const left = Math.max(
-      8,
-      Math.min(rect.left, window.innerWidth - width - 8),
-    );
-    const maxWidth = Math.max(
-      width,
-      Math.min(viewportMax, window.innerWidth - left - 8),
-    );
-    const openUpward = spaceBelow < 190 && spaceAbove > spaceBelow;
-
-    if (openUpward) {
-      setCoords({
-        left,
-        width,
-        maxWidth,
-        bottom: window.innerHeight - rect.top + 6,
-        maxHeight: Math.min(280, Math.max(0, spaceAbove)),
-      });
-    } else {
-      setCoords({
-        left,
-        width,
-        maxWidth,
-        top: rect.bottom + 6,
-        maxHeight: Math.min(280, Math.max(0, spaceBelow)),
-      });
-    }
-  };
+  const closeMenu = useCallback(() => setOpen(false), []);
+  const coords = useAnchoredPopoverPosition({
+    open,
+    triggerRef,
+    popoverRef: listRef,
+    onDetach: closeMenu,
+    minWidth: 220,
+    flipThreshold: 190,
+    maxHeight: 280,
+    pad: 8,
+    gap: 6,
+  });
 
   useEffect(() => {
     if (!open) {
       setQuery("");
       return;
     }
-    updatePosition(false);
-    let focusTimer = 0;
-    if (searchable) {
-      focusTimer = window.setTimeout(() => searchInputRef.current?.focus(), 0);
-    }
-
-
-
-    const handleScroll = (event: Event) => {
-      if (listRef.current && event.target instanceof Node && listRef.current.contains(event.target)) {
-        return;
-      }
-      updatePosition(true);
-    };
-
-    const handleResize = () => updatePosition(true);
-
-    window.addEventListener("resize", handleResize);
-    window.addEventListener("scroll", handleScroll, true);
-    return () => {
-      if (focusTimer) window.clearTimeout(focusTimer);
-      window.removeEventListener("resize", handleResize);
-      window.removeEventListener("scroll", handleScroll, true);
-    };
+    if (!searchable) return;
+    const focusTimer = window.setTimeout(() => searchInputRef.current?.focus(), 0);
+    return () => window.clearTimeout(focusTimer);
   }, [open, searchable]);
 
-  const closeMenu = useCallback(() => setOpen(false), []);
   const popoverRefs = useMemo(() => [triggerRef, listRef], []);
   usePopoverDismiss({
     open,

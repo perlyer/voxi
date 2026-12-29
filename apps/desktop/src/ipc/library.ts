@@ -310,11 +310,3 @@ export function listPeople(): Promise<CalendarAttendee[]> {
   return invoke<CalendarAttendee[]>("list_people");
 }
 
-
-export function deletePerson(name: string): Promise<void> {
-  if (getDemoPreset() !== null) {
-    return Promise.resolve();
-  }
-  return invoke<void>("delete_person", { name });
-}
-

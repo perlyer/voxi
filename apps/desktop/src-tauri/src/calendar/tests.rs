@@ -152,3 +152,65 @@ fn skips_cancelled_applies_exdate_and_expands_weekly_byday() {
         "expected Mon after Fri"
     );
 }
+
+#[test]
+fn ignores_nested_valarm_and_handles_old_rrule_tzid_and_utf8_datetimes() {
+    let raw = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:valarm-test\r\n",
+        "SUMMARY:Architecture Review\r\n",
+        "DESCRIPTION:Review Q1 scaling plan\r\n",
+        "ATTENDEE;CN=Bob:mailto:bob@example.com\r\n",
+        "DTSTART;TZID=Europe/Moscow:20261229T120000\r\n",
+        "DTEND;TZID=Europe/Moscow:20261229T130000\r\n",
+        "BEGIN:VALARM\r\n",
+        "ACTION:DISPLAY\r\n",
+        "SUMMARY:Alarm Reminder\r\n",
+        "DESCRIPTION:This is an event reminder\r\n",
+        "ATTENDEE:mailto:alarm@example.com\r\n",
+        "END:VALARM\r\n",
+        "END:VEVENT\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:old-daily-standup\r\n",
+        "SUMMARY:Daily Standup\r\n",
+        "DTSTART:20250101T090000Z\r\n",
+        "DTEND:20250101T091500Z\r\n",
+        "RRULE:FREQ=DAILY;INTERVAL=1\r\n",
+        "END:VEVENT\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:malformed-utf8-dt\r\n",
+        "SUMMARY:Bad Date\r\n",
+        "DTSTART:202абxT000000Z\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n",
+    );
+    // Window covering 2026-12-29 00:00Z .. 2026-12-30 23:59Z
+    let from_ms = crate::storage_io::days_from_civil(2026, 12, 29) * 86_400_000;
+    let to_ms = from_ms + 2 * 86_400_000 - 1;
+    let events = parse_ics_events(raw, "Work", from_ms, to_ms);
+
+    let review = events
+        .iter()
+        .find(|e| e.uid == "valarm-test")
+        .expect("Architecture Review should be parsed");
+    assert_eq!(review.title, "Architecture Review");
+    assert_eq!(
+        review.notes_preview.as_deref(),
+        Some("Review Q1 scaling plan")
+    );
+    assert_eq!(review.attendees.len(), 1);
+    assert_eq!(review.attendees[0].name, "Bob");
+    // 12:00 Europe/Moscow (+03:00) == 09:00 UTC
+    assert_eq!(review.start_ms, from_ms + 9 * 3_600_000);
+
+    // Daily standup started nearly 2 years ago (>700 occurrences) must still appear in window.
+    let standups: Vec<_> = events
+        .iter()
+        .filter(|e| e.uid == "old-daily-standup")
+        .collect();
+    assert_eq!(standups.len(), 2);
+    assert_eq!(standups[0].start_ms, from_ms + 9 * 3_600_000);
+    // Malformed UTF-8 datetime must be skipped cleanly without panicking.
+    assert!(events.iter().all(|e| e.uid != "malformed-utf8-dt"));
+}

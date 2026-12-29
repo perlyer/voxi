@@ -11,13 +11,14 @@ use voxi_screen_capture::render::flatten_annotated_jpeg;
 use voxi_whisper::format_timestamp_mm_ss;
 
 use super::{
+    format_local_date,
     query::{
         list_action_items_for_lang, list_related_conversations_for_lang, ActionItemRecord,
         RelatedRecordingSummary,
     },
     schema::{default_untitled, load_entity_names_for_conversation},
 };
-use crate::storage_io::{escape_yaml_quoted, format_date_iso};
+use crate::storage_io::escape_yaml_quoted;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ObsidianExportResult {
@@ -48,17 +49,6 @@ pub(super) fn sanitize_obsidian_filename(raw: &str, fallback_id: &str) -> String
     }
 }
 
-fn format_date_iso_local(conn: &Connection, ms: i64) -> String {
-    conn.query_row(
-        "SELECT strftime('%Y-%m-%d', ?1 / 1000.0, 'unixepoch', 'localtime')",
-        params![ms],
-        |row| row.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|s| s.len() == 10)
-    .unwrap_or_else(|| format_date_iso(ms))
-}
-
 pub struct ObsidianCallExportRow {
     conv_id: String,
     title: String,
@@ -77,6 +67,7 @@ pub struct ObsidianExportData {
     is_single: bool,
 }
 
+#[cfg(test)]
 pub fn collect_obsidian_export_data(
     conn: &Connection,
     single_conversation_id: Option<&str>,
@@ -155,7 +146,7 @@ pub fn collect_obsidian_export_data_for_lang(
     for ((conv_id, title, created_at_ms, duration_ms, payload_json), stem) in
         raw_rows.into_iter().zip(all_stems)
     {
-        let date_str = format_date_iso_local(conn, created_at_ms);
+        let date_str = format_local_date(conn, created_at_ms);
         let entities = load_entity_names_for_conversation(conn, &conv_id);
         let related = list_related_conversations_for_lang(conn, &conv_id, ui_language);
         let conv_tasks = items_by_conv.remove(&conv_id).unwrap_or_default();

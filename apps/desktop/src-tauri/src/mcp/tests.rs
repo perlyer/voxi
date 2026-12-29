@@ -408,12 +408,15 @@ fn get_settings_redacts_ai_keys_ics_tokens_and_webhook_auth() {
         .push(crate::settings_store::WebhookConfig {
             id: "wh-1".to_owned(),
             name: "Hook".to_owned(),
-            url: "https://hooks.example.com/voxi".to_owned(),
+            url: "https://hooks.slack.com/services/T000/B000/supersecretwebhooktoken".to_owned(),
             enabled: true,
             trigger: crate::settings_store::WebhookTrigger::Both,
             project_filter: None,
             auth_header: Some("Bearer wh-super-secret".to_owned()),
         });
+    settings.diarization.api_key = Some("diar-secret-key-999".to_owned());
+    settings.diarization.endpoint_url =
+        Some("https://diaruser:diarpass@diar.example.com/v1/diarize?token=diar_tok".to_owned());
     crate::settings_store::save_settings_atomic(tmp.path(), &settings).unwrap();
 
     let resp = handle_jsonrpc_message(
@@ -434,6 +437,10 @@ fn get_settings_redacts_ai_keys_ics_tokens_and_webhook_auth() {
     assert!(!raw_text.contains("abc999"));
     assert!(!raw_text.contains("user:pass"));
     assert!(!raw_text.contains("wh-super-secret"));
+    assert!(!raw_text.contains("supersecretwebhooktoken"));
+    assert!(!raw_text.contains("diar-secret-key-999"));
+    assert!(!raw_text.contains("diaruser:diarpass"));
+    assert!(!raw_text.contains("diar_tok"));
     let parsed: Value = serde_json::from_str(raw_text).unwrap();
     assert_eq!(parsed["settings"]["ai"]["api_key"], "***REDACTED***");
     assert_eq!(
@@ -444,4 +451,48 @@ fn get_settings_redacts_ai_keys_ics_tokens_and_webhook_auth() {
         parsed["settings"]["webhooks"][0]["auth_header"],
         "***REDACTED***"
     );
+    assert_eq!(
+        parsed["settings"]["diarization"]["api_key"],
+        "***REDACTED***"
+    );
+}
+
+#[test]
+fn parse_ymd_ms_rejects_out_of_range_dates_and_malformed_mcp_date_filters_error() {
+    assert!(tools::parse_ymd_ms("2026-02-28", false).is_some());
+    assert!(tools::parse_ymd_ms("2026-02-29", false).is_none());
+    assert!(tools::parse_ymd_ms("2024-02-29", false).is_some());
+    assert!(tools::parse_ymd_ms("999999999999-01-01", false).is_none());
+    assert!(tools::parse_ymd_ms("1969-12-31", false).is_none());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_resp = handle_jsonrpc_message(
+        tmp.path(),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "voxi_search",
+                "arguments": { "query": "hello", "date_from": "2026-02-31" }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(bad_resp["result"]["isError"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_mcp_export_dir_rejects_ancestor_symlink_and_private_etc() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let real_target = tmp.path().join("real_target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let link_parent = tmp.path().join("link_parent");
+    symlink(&real_target, &link_parent).unwrap();
+    let nested = link_parent.join("sub").join("notes");
+    assert!(tools::validate_mcp_export_dir(&nested.to_string_lossy()).is_err());
+    assert!(tools::validate_mcp_export_dir("/private/etc/voxi").is_err());
 }

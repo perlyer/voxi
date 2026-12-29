@@ -139,8 +139,73 @@ pub(super) mod macos_core_audio {
     }
 
     #[repr(C)]
-    pub struct AudioBufferListHeader {
-        pub m_number_buffers: u32,
+    struct AudioBuffer {
+        m_number_channels: u32,
+        m_data_byte_size: u32,
+        m_data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferListPrefix {
+        m_number_buffers: u32,
+        m_first_buffer: AudioBuffer,
+    }
+
+    pub fn device_has_input_channels(id: u32) -> bool {
+        let cfg_addr = AudioObjectPropertyAddress {
+            m_selector: K_STREAM_CFG,
+            m_scope: K_SCOPE_INPUT,
+            m_element: 0,
+        };
+        let mut cfg_size: u32 = 0;
+        let ok_size = unsafe {
+            AudioObjectGetPropertyDataSize(id, &cfg_addr, 0, std::ptr::null(), &mut cfg_size)
+        };
+        if ok_size != 0 || (cfg_size as usize) < std::mem::size_of::<u32>() {
+            return false;
+        }
+        // Allocate an 8-byte aligned buffer for C AudioBufferList (contains pointer fields).
+        let words = (cfg_size as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut cfg_buf = vec![0_u64; words];
+        let mut io_cfg_size = (words * std::mem::size_of::<u64>()) as u32;
+        let ok_cfg = unsafe {
+            AudioObjectGetPropertyData(
+                id,
+                &cfg_addr,
+                0,
+                std::ptr::null(),
+                &mut io_cfg_size,
+                cfg_buf.as_mut_ptr().cast(),
+            )
+        };
+        if ok_cfg != 0 || (io_cfg_size as usize) < std::mem::size_of::<u32>() {
+            return false;
+        }
+        let first_word = cfg_buf[0].to_ne_bytes();
+        let num_buffers =
+            u32::from_ne_bytes([first_word[0], first_word[1], first_word[2], first_word[3]])
+                as usize;
+        if num_buffers == 0 {
+            return false;
+        }
+        let buf_offset = std::mem::offset_of!(AudioBufferListPrefix, m_first_buffer);
+        let buf_stride = std::mem::size_of::<AudioBuffer>();
+        let raw_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                cfg_buf.as_ptr().cast::<u8>(),
+                (io_cfg_size as usize).min(cfg_buf.len() * std::mem::size_of::<u64>()),
+            )
+        };
+        let mut total_channels: u32 = 0;
+        for idx in 0..num_buffers {
+            let off = buf_offset.saturating_add(idx.saturating_mul(buf_stride));
+            let Some(ch_bytes) = raw_bytes.get(off..off + 4) else {
+                break;
+            };
+            let ch = u32::from_ne_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], ch_bytes[3]]);
+            total_channels = total_channels.saturating_add(ch);
+        }
+        total_channels > 0
     }
 
     #[link(name = "CoreAudio", kind = "framework")]
@@ -222,17 +287,7 @@ pub(super) mod macos_core_audio {
         let actual = ((io_size as usize) / std::mem::size_of::<u32>()).min(ids.len());
         ids.truncate(actual);
         for id in ids {
-            let cfg_addr = AudioObjectPropertyAddress {
-                m_selector: K_STREAM_CFG,
-                m_scope: K_SCOPE_INPUT,
-                m_element: 0,
-            };
-            let mut cfg_size: u32 = 0;
-            if unsafe {
-                AudioObjectGetPropertyDataSize(id, &cfg_addr, 0, std::ptr::null(), &mut cfg_size)
-            } != 0
-                || cfg_size == 0
-            {
+            if !device_has_input_channels(id) {
                 continue;
             }
             let run_addr = AudioObjectPropertyAddress {
@@ -360,39 +415,7 @@ fn list_macos_audio_inputs() -> Vec<AudioInputDevice> {
 
     let mut out = Vec::new();
     for id in ids {
-        let cfg_addr = AudioObjectPropertyAddress {
-            m_selector: K_STREAM_CFG,
-            m_scope: K_SCOPE_INPUT,
-            m_element: 0,
-        };
-        let mut cfg_size: u32 = 0;
-        let ok_size = unsafe {
-            AudioObjectGetPropertyDataSize(id, &cfg_addr, 0, std::ptr::null(), &mut cfg_size)
-        };
-        if ok_size != 0 || (cfg_size as usize) < std::mem::size_of::<AudioBufferListHeader>() {
-            continue;
-        }
-        // Allocate an 8-byte aligned buffer for C AudioBufferList (which contains pointer fields).
-        let words = (cfg_size as usize).div_ceil(std::mem::size_of::<u64>());
-        let mut cfg_buf = vec![0_u64; words];
-        let mut io_cfg_size = (words * std::mem::size_of::<u64>()) as u32;
-        let ok_cfg = unsafe {
-            AudioObjectGetPropertyData(
-                id,
-                &cfg_addr,
-                0,
-                std::ptr::null(),
-                &mut io_cfg_size,
-                cfg_buf.as_mut_ptr().cast(),
-            )
-        };
-        if ok_cfg != 0 || (io_cfg_size as usize) < std::mem::size_of::<u32>() {
-            continue;
-        }
-        let first_word = cfg_buf[0].to_ne_bytes();
-        let num_buffers =
-            u32::from_ne_bytes([first_word[0], first_word[1], first_word[2], first_word[3]]);
-        if num_buffers == 0 {
+        if !device_has_input_channels(id) {
             continue;
         }
 

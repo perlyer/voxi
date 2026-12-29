@@ -113,10 +113,13 @@ pub async fn test_diarization_endpoint(
         });
     }
     tokio::task::spawn_blocking(move || {
-        let client = reqwest::blocking::Client::builder()
+        let mut builder = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .map_err(|e| e.to_string())?;
+            .redirect(reqwest::redirect::Policy::none());
+        if crate::ai_types::is_local_url(&trimmed) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|e| e.to_string())?;
         let mut req = client.get(&trimmed);
         if let Some(key) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             req = req.bearer_auth(key);
@@ -222,7 +225,7 @@ pub async fn install_update(
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        app_handle.exit(0);
+        crate::request_app_exit(&app_handle, 0);
     });
     Ok(())
 }
@@ -263,7 +266,7 @@ pub async fn test_webhook(
         event: "test".to_owned(),
         conversation_id: "00000000-0000-0000-0000-000000000000".to_owned(),
         title: "Voxi Webhook Test".to_owned(),
-        created_at: crate::storage_io::format_ymd_utc(now_ms),
+        created_at: crate::storage_io::format_date_iso(now_ms),
         created_at_ms: now_ms,
         duration_ms: 42_000,
         project: Some("demo".to_owned()),

@@ -118,27 +118,22 @@ pub fn is_safe_asset_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn is_allowed_release_download_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
+
 pub fn release_download_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("Too many redirects while downloading update");
-        }
-        let url = attempt.url();
-        let allowed_host = url.host_str().is_some_and(|h| {
-            matches!(
-                h.to_ascii_lowercase().as_str(),
-                "github.com"
-                    | "objects.githubusercontent.com"
-                    | "release-assets.githubusercontent.com"
-                    | "github-releases.githubusercontent.com"
-            )
-        });
-        if url.scheme() == "https" && allowed_host {
-            attempt.follow()
-        } else {
-            attempt.error("Blocked redirect to untrusted update host")
-        }
-    })
+    crate::ai::http::https_host_allowlist_redirect_policy(
+        10,
+        "update",
+        is_allowed_release_download_host,
+    )
 }
 
 pub fn parse_sha256_text(text: &str) -> Option<String> {
@@ -465,7 +460,7 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
             "  if mv \"$3\" \"$2\"; then ",
             "    rm -rf \"$BACKUP\"; ",
             "  else ",
-            "    mv \"$BACKUP\" \"$2\"; exit 1; ",
+            "    rm -rf \"$2\" && mv \"$BACKUP\" \"$2\"; exit 1; ",
             "  fi; ",
             "else exit 1; fi; ",
             "xattr -cr \"$2\" 2>/dev/null || true; ",
@@ -513,7 +508,7 @@ pub fn launch_staged_update(staged_file: &Path) -> Result<(), String> {
                 "{wait_parent}Start-Process -FilePath $env:VOXI_UPDATE_SRC -ArgumentList '/S' -Wait; Start-Process -FilePath $env:VOXI_UPDATE_DST"
             ),
             "msi" => format!(
-                "{wait_parent}Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $env:VOXI_UPDATE_SRC, '/passive') -Wait; Start-Process -FilePath $env:VOXI_UPDATE_DST"
+                "{wait_parent}Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('\"' + $env:VOXI_UPDATE_SRC + '\"'), '/passive') -Wait; Start-Process -FilePath $env:VOXI_UPDATE_DST"
             ),
             _ => return Err(format!("Unsupported Windows installer extension: .{ext}")),
         };

@@ -154,6 +154,7 @@ export function OnboardingView({
     updateSettingsField({
       asr_engine: nextEngine,
       model_id: installedForEngine ?? defaultModelForEngine(nextEngine),
+      custom_gguf_model_path: null,
     });
   };
 

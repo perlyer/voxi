@@ -209,9 +209,11 @@ export function SpeechTab({
                     disabled={unloadingModel}
                     onClick={() => {
                       setUnloadingModel(true);
-                      void unloadAsrModel().finally(() => {
-                        if (mountedRef.current) setUnloadingModel(false);
-                      });
+                      void unloadAsrModel()
+                        .catch(() => {})
+                        .finally(() => {
+                          if (mountedRef.current) setUnloadingModel(false);
+                        });
                     }}
                   >
                     <span>{s.unloadNowBtn}</span>

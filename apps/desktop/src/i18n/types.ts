@@ -27,7 +27,6 @@ export interface UiStrings {
   sidebar: {
     sidebarLabel: string;
     recordingsLabel: string;
-    viewRecordings: string;
     askVoxi: string;
     asrMenuLabel: string;
     asrMenuEmpty: string;
@@ -87,7 +86,6 @@ export interface UiStrings {
     upcomingRecordBtn: string;
     upcomingInMinutes: (m: number) => string;
     upcomingNow: string;
-    upcomingEmpty: string;
   };
   onboarding: {
     screenLabel: string;
@@ -189,7 +187,6 @@ export interface UiStrings {
     screenLabel: string;
     label: string;
     newRecording: string;
-    importAudio: string;
     settings: string;
   };
   transcript: {
@@ -277,8 +274,6 @@ export interface UiStrings {
     annotatorZoomReset: string;
     annotatorZoomSlider: string;
     annotatorFilmstripLabel: string;
-    analyzeBtn: string;
-    reAnalyzeBtn: string;
     templatesRunBtn: (count: number) => string;
     templatesAddBtn: string;
     templatesManageBtn: string;
@@ -292,12 +287,9 @@ export interface UiStrings {
     templatesExported: (dir: string) => string;
     templatesProjectRuleBadge: (name: string) => string;
     templatesCopiedNote: string;
-    templatesRawToggle: string;
-    templatesRenderedToggle: string;
     templatesDeleteNote: string;
     templatesDeleteNoteConfirm: string;
     templatesRegenerateNote: string;
-    templatesEmptyHint: string;
     templatesQuickHint: string;
     templatesEditNote: string;
     templatesSaveNote: string;
@@ -306,36 +298,24 @@ export interface UiStrings {
     templatesNoteSaved: string;
     templatesTasksProgress: (done: number, total: number) => string;
     templatesOutlineLabel: string;
-    templatesMultiSelect: string;
-    templatesSingleClickMode: string;
-    templatesRunDefaultsBtn: (count: number) => string;
     templatesCustomQuickPlaceholder: string;
-    templatesCustomRunBtn: string;
     templatesCopyMarkdown: string;
     renameSpeakerHint: string;
     renameSpeakerInlineHint: string;
     renameSpeakerSave: string;
     copyFailed: string;
-    analyzeTooltipReady: string;
-    analyzeTooltipSetup: string;
     analyzingTitle: string;
     analyzingCopy: string;
     cancelAnalyzeBtn: string;
     followPlayback: string;
     copyTurn: string;
-    copyActionsBtn: string;
-    actionsCopied: string;
     analysisEmptyCopy: string;
     analysisSetupAction: string;
-    analysisCopyBtn: string;
     copyAllBtn: string;
-    aiModelLabel: string;
     analysisApplyTitle: string;
     analysisSummaryHeading: string;
     analysisKeyPointsHeading: string;
-    analysisJumpHint: string;
     analysisActionsHeading: string;
-    analysisNoActions: string;
     analysisEntitiesHeading: string;
     jumpPlayTurn: string;
     playerLabel: string;
@@ -354,7 +334,6 @@ export interface UiStrings {
     askAboutCall: string;
     speakerFilterAll: string;
     speakerFilterLabel: string;
-    taskCheckboxLabel: (text: string) => string;
   };
   settings: {
     dialogLabel: string;
@@ -449,6 +428,7 @@ export interface UiStrings {
     diarizeCustomDirPlaceholder: string;
     diarizeInstalledBadge: string;
     diarizeModelSelectedBadge: string;
+    diarizeModelSummaries: Record<string, string>;
     dictationHeading: string;
     dictationEnabledLabel: string;
     dictationEnabledHint: string;
@@ -466,10 +446,17 @@ export interface UiStrings {
     dictationHistoryEmpty: string;
     dictationCopyBtn: string;
     dictationCopied: string;
-    dictationStatusRecording: string;
     dictationStatusTranscribing: string;
     dictationStatusDone: string;
     dictationStatusClipboard: string;
+    dictationHudError: string;
+    dictationHudStop: string;
+    dictationHudStopTitle: (hint: string) => string;
+    dictationHudCancel: string;
+    dictationHudCancelTitle: string;
+    engineBadgeSetupGigaAm: string;
+    engineBadgeSetupWhisper: string;
+    engineBadgeDownloadModel: string;
     modelFilterRecommended: string;
     modelFilterRu: string;
     modelFilterAll: string;
@@ -578,6 +565,8 @@ export interface UiStrings {
     aiTemplatesImportBtn: string;
     aiTemplatesResetBtn: string;
     aiTemplatesDeleteBtn: string;
+    aiTemplateDefaultName: string;
+    aiTemplateImportPrompt: (content: string) => string;
     aiTemplateNameLabel: string;
     aiTemplateFilenameLabel: string;
     aiTemplateDefaultLabel: string;
@@ -595,6 +584,7 @@ export interface UiStrings {
     aiRulesDesc: string;
     aiRulesAddBtn: string;
     aiRulesEmpty: string;
+    aiRuleDefaultName: string;
     aiRuleNameLabel: string;
     aiRuleNamePlaceholder: string;
     aiRuleKeywordsLabel: string;
@@ -620,7 +610,6 @@ export interface UiStrings {
     aiConfigDiscardBtn: string;
     aiConfigApplied: string;
     aiConfigDisabledHint: string;
-    aiConfigGoToAiBtn: string;
     aiManageProvidersBtn: string;
     aiMultiKeyHint: string;
     aiAgentHeading: string;
@@ -693,7 +682,6 @@ export interface UiStrings {
       shortcuts: string;
       general: string;
       system: string;
-      assistant: string;
     };
     screenHeading: string;
     screenDesc: string;

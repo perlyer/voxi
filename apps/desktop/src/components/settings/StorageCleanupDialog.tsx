@@ -1,4 +1,5 @@
 import type { Dispatch, RefObject, SetStateAction } from "react";
+import { createPortal } from "react-dom";
 
 import type { UiStrings } from "../../i18n";
 import { formatStorageSize, type StorageItem } from "../../model";
@@ -39,7 +40,7 @@ export function StorageCleanupDialog({
   selectUnusedCleanupItems,
   performCleanupDelete,
 }: StorageCleanupDialogProps) {
-  return (
+  const dialog = (
           <div
             className="cleanup-overlay"
             role="dialog"
@@ -181,4 +182,6 @@ export function StorageCleanupDialog({
             </div>
           </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
 }

@@ -28,8 +28,9 @@ use self::{
 #[cfg(test)]
 use crate::session::CapturedVisualSession;
 use crate::{
-    ocr::recognize_text_from_jpeg, session::SpoolVisualFrame, ScreenCaptureSettings,
-    VadSpeechMarker,
+    ocr::recognize_text_from_jpeg,
+    session::{create_private_dir_all, write_private_file, SpoolVisualFrame},
+    ScreenCaptureSettings, VadSpeechMarker,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,8 +51,8 @@ pub fn finalize_visual_session(
 ) -> Result<AlignmentResult, String> {
     let screenshots_dir = recording_dir.join("screenshots");
     let filmstrip_dir = recording_dir.join("filmstrip");
-    fs::create_dir_all(&screenshots_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&filmstrip_dir).map_err(|e| e.to_string())?;
+    create_private_dir_all(&screenshots_dir).map_err(|e| e.to_string())?;
+    create_private_dir_all(&filmstrip_dir).map_err(|e| e.to_string())?;
 
     if session.frames.is_empty() {
         let doc = ScreenshotsV1::new(conversation_id, Vec::new());
@@ -110,8 +111,17 @@ pub fn finalize_visual_session(
         let (rel_path, filmstrip_path, final_w, final_h) = if is_promoted {
             promoted_count += 1;
             let dst = screenshots_dir.join(&cand.frame.file_name);
-            if src_path.is_file() && fs::rename(&src_path, &dst).is_err() {
-                fs::copy(&src_path, &dst).map_err(|e| e.to_string())?;
+            if src_path.is_file() {
+                if fs::rename(&src_path, &dst).is_err() {
+                    let bytes = fs::read(&src_path).map_err(|e| e.to_string())?;
+                    write_private_file(&dst, &bytes).map_err(|e| e.to_string())?;
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                    }
+                }
             }
             (
                 format!("screenshots/{}", cand.frame.file_name),
@@ -127,7 +137,7 @@ pub fn finalize_visual_session(
                 let bytes = fs::read(&src_path).map_err(|e| e.to_string())?;
                 let (thumb, tw, th) = downscale_jpeg_for_filmstrip(&bytes)?;
                 dims = (tw, th);
-                fs::write(&dst, thumb).map_err(|e| e.to_string())?;
+                write_private_file(&dst, &thumb).map_err(|e| e.to_string())?;
             }
             let rel = format!("filmstrip/{}", cand.frame.file_name);
             (rel.clone(), Some(rel), dims.0, dims.1)
@@ -269,8 +279,8 @@ pub fn align_and_prune_recording_dir(
     if is_symlink_path(&screenshots_dir) || is_symlink_path(&filmstrip_dir) {
         return Err("Refusing to write into symlinked screenshot directory".to_owned());
     }
-    fs::create_dir_all(&screenshots_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&filmstrip_dir).map_err(|e| e.to_string())?;
+    create_private_dir_all(&screenshots_dir).map_err(|e| e.to_string())?;
+    create_private_dir_all(&filmstrip_dir).map_err(|e| e.to_string())?;
 
     let mut promoted_count = 0usize;
     let mut filmstrip_count = 0usize;
@@ -300,7 +310,9 @@ pub fn align_and_prune_recording_dir(
             if !is_symlink_path(&full_dst) {
                 if let Some(cur_src) = confined_cur_src {
                     if cur_src != full_dst && !full_dst.is_file() {
-                        let _ = fs::copy(&cur_src, &full_dst);
+                        if let Ok(bytes) = fs::read(&cur_src) {
+                            let _ = write_private_file(&full_dst, &bytes);
+                        }
                     }
                 }
                 if fs::symlink_metadata(&full_dst)
@@ -328,7 +340,7 @@ pub fn align_and_prune_recording_dir(
                 if let Some(src_path) = src_for_thumb {
                     if let Ok(bytes) = fs::read(&src_path) {
                         if let Ok((thumb, tw, th)) = downscale_jpeg_for_filmstrip(&bytes) {
-                            if fs::write(&film_dst, thumb).is_ok() {
+                            if write_private_file(&film_dst, &thumb).is_ok() {
                                 entry.width = tw;
                                 entry.height = th;
                             }

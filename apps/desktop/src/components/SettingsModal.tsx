@@ -1,14 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { openExternalUrl } from "../api";
-import {
-  AI_PRESETS,
-  aiProfileKey,
-  findAiPreset,
-  recordRecentModel,
-  type AiPreset,
-} from "../aiProviders";
-export { AI_PRESETS, aiProfileKey, findAiPreset, recordRecentModel, type AiPreset };
+import { AI_PRESETS, aiProfileKey } from "../aiProviders";
 import { FOCUSABLE_SELECTOR, useFocusTrap } from "../hooks/useFocusTrap";
 import { handleTabListKeyDown } from "../hooks/useTabListKeys";
 import { getStrings } from "../i18n";

@@ -386,8 +386,6 @@ export interface DiarizationModelInfo {
   kind: DiarizationModelKind;
   name: string;
   sizeMb: number;
-  summaryRu: string;
-  summaryEn: string;
   recommended?: boolean;
 }
 
@@ -425,7 +423,6 @@ export interface ModelInfo {
   engine: AsrEngine;
   name: string;
   sizeMb: number;
-  summary: string;
   badge?: string;
   supportsRu?: boolean;
   langGroup?: "ru" | "multi" | "en";

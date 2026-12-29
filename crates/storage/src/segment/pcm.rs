@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -189,7 +189,7 @@ pub(super) fn open_part(
     header.extend_from_slice(&buffer.sample_rate_hz.to_le_bytes());
     header.push(buffer.channels);
     let mut create_options = OpenOptions::new();
-    create_options.append(true).create_new(true);
+    create_options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -210,7 +210,7 @@ pub(super) fn open_part(
             })
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+            let mut file = OpenOptions::new().read(true).write(true).open(path)?;
             let invalid = || StorageError::InvalidSegment(path.display().to_string());
             let bytes = file.metadata()?.len();
             let frame_bytes = 2 * u64::from(buffer.channels);
@@ -222,6 +222,7 @@ pub(super) fn open_part(
             if existing[..] != header[..] {
                 return Err(invalid());
             }
+            file.seek(SeekFrom::End(0))?;
             let staged_frames = (bytes - PCM_HEADER_LEN as u64) / frame_bytes;
             Ok(PartWriter {
                 file,

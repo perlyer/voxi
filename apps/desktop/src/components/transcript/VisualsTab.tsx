@@ -3,10 +3,10 @@ import { useEffect, useState } from "react";
 import type { UiStrings } from "../../i18n";
 import {
   formatMmSs,
-  screenshotImageUrl,
   type ScreenshotEntry,
   type ScreenshotStatus,
 } from "../../model";
+import { screenshotThumbnailUrl } from "../annotator/AnnotatorFooter";
 import { IconCamera, IconCopy, IconPlay } from "../icons";
 import { ScreenshotDeleteButton } from "./helpers";
 
@@ -81,7 +81,7 @@ export function VisualsTab({
         <div className="visuals-grid">
           {promotedScreenshots.map((shot) => {
             const url = conversationId
-              ? screenshotImageUrl(audioBaseUrl, conversationId, shot.relative_path)
+              ? screenshotThumbnailUrl(audioBaseUrl, conversationId, shot)
               : undefined;
             return (
               <article key={shot.id} className="visual-card">
@@ -184,7 +184,7 @@ export function VisualsTab({
             <div className="filmstrip-strip">
               {filmstripScreenshots.map((shot) => {
                 const url = conversationId
-                  ? screenshotImageUrl(audioBaseUrl, conversationId, shot.relative_path)
+                  ? screenshotThumbnailUrl(audioBaseUrl, conversationId, shot)
                   : undefined;
                 return (
                   <div key={shot.id} className="filmstrip-card">

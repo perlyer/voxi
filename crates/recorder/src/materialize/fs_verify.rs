@@ -225,53 +225,8 @@ pub(super) fn verify_identity(
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) fn open_no_follow(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
-    };
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() || exceeds_single_link(meta.nlink()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path is not a single-linked regular file",
-        ));
-    }
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid, open file descriptor owned by `file`.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: clearing `O_NONBLOCK` after `fstat` confirmed a regular file is valid.
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-pub(super) fn open_no_follow(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    // If the path was swapped for a reparse point after `verify_regular_file`
-    // checked it, this opens the reparse point itself (which fails ordinary
-    // reads) instead of silently following it to an attacker-controlled
-    // target -- the same TOCTOU protection `O_NOFOLLOW` gives on Unix.
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn open_no_follow(path: &Path) -> std::io::Result<File> {
-    fs::OpenOptions::new().read(true).open(path)
+    voxi_storage::open_regular_no_follow(path, true)
 }
 
 /// Queries `(nNumberOfLinks, dwVolumeSerialNumber, file index)` for a path
@@ -317,47 +272,28 @@ fn opened_file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
     ))
 }
 
-pub(super) struct HashingReader<R> {
-    inner: R,
-    digest: Sha256,
-    bytes: u64,
-}
+pub(super) struct HashingReader<R>(voxi_storage::HashingReader<R>);
 
 impl<R> HashingReader<R> {
     pub(super) fn new(inner: R) -> Self {
-        Self {
-            inner,
-            digest: Sha256::new(),
-            bytes: 0,
-        }
+        Self(voxi_storage::HashingReader::new(inner))
     }
 
     pub(super) fn drain_to_eof(&mut self) -> Result<(), MaterializeError>
     where
         R: Read,
     {
-        let mut buf = [0_u8; 8 * 1024];
-        loop {
-            let count = self.read(&mut buf).map_err(|_| MaterializeError::Io)?;
-            if count == 0 {
-                return Ok(());
-            }
-        }
+        self.0.drain_to_eof().map_err(|_| MaterializeError::Io)
     }
 
     pub(super) fn finalize(self) -> (u64, [u8; 32], R) {
-        (self.bytes, self.digest.finalize().into(), self.inner)
+        self.0.finalize()
     }
 }
 
 impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.inner.read(buf)?;
-        if count > 0 {
-            self.digest.update(&buf[..count]);
-            self.bytes = self.bytes.saturating_add(count as u64);
-        }
-        Ok(count)
+        self.0.read(buf)
     }
 }
 

@@ -771,11 +771,12 @@ function MainApp() {
                 const app = detectedCall.app_name;
                 setDetectedCall(null);
                 setCallCountdown(null);
-                void ignoreCallDetectionApp(app)
-                  .then((next) => {
-                    void desktop.updateSettings(next.settings, { silent: true });
-                  })
-                  .catch(() => {});
+                void ignoreCallDetectionApp(app).catch((err) => {
+                  notifyLocalRef.current(
+                    err instanceof Error ? err.message : String(err),
+                    true,
+                  );
+                });
               }}
             >
               <span>{appStrings.settings.callDetectedIgnoreBtn(detectedCall.app_name)}</span>

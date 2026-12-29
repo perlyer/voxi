@@ -92,13 +92,13 @@ const mocks = vi.hoisted(() => ({
   getDictationHistory: vi.fn(),
   subscribeDictationState: vi.fn(),
   listPeople: vi.fn(),
-  deletePerson: vi.fn(),
   testWebhook: vi.fn(),
 }));
 
 vi.mock("./api", () => mocks);
 
 import { App } from "./App";
+import { DictationHud } from "./app/DictationHud";
 import { installScrambleHover } from "./asciiFx";
 import { AudioPlayer } from "./components/AudioPlayer";
 import { CopyPathMenu } from "./components/CopyPathMenu";
@@ -108,7 +108,12 @@ import { ScreenshotAnnotator } from "./components/ScreenshotAnnotator";
 import { SelectMenu } from "./components/SelectMenu";
 import { MemoTab } from "./components/transcript/MemoTab";
 import { getStrings, localizeBackendError } from "./i18n";
-import type { DesktopViewState } from "./model";
+import {
+  ASR_MODELS,
+  DIARIZATION_MODELS,
+  defaultAiTemplatesForLang,
+  type DesktopViewState,
+} from "./model";
 
 function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
   return {
@@ -241,7 +246,6 @@ describe("App", () => {
     mocks.getDictationHistory.mockResolvedValue([]);
     mocks.subscribeDictationState.mockResolvedValue(() => {});
     mocks.listPeople.mockResolvedValue([]);
-    mocks.deletePerson.mockResolvedValue(undefined);
     mocks.testWebhook.mockResolvedValue({ ok: true, status: 200, message: "HTTP 200" });
     mocks.downloadDiarizationModel.mockResolvedValue(makeView());
     mocks.pickDiarizationFile.mockResolvedValue(null);
@@ -4295,5 +4299,127 @@ describe("App", () => {
     expect(saved.diarization.provider).toBe("local_http");
     expect(saved.diarization.threshold_percent).toBe(68);
     expect(saved.diarize_other_track).toBe(true);
+  });
+
+  it("enforces diarization min<=max speakers, clears custom GGUF on ASR switch, and syncs live DictationTab status", async () => {
+    const viewWithCustomGguf = makeView();
+    viewWithCustomGguf.settings.asr_engine = "universal";
+    viewWithCustomGguf.settings.model_id = "parakeet_tdt_v3";
+    viewWithCustomGguf.settings.custom_gguf_model_path = "/tmp/custom.gguf";
+    mocks.getState.mockResolvedValue(viewWithCustomGguf);
+    mocks.getDictationStatus.mockResolvedValue({
+      phase: "recording",
+      elapsed_ms: 1500,
+      level: 40,
+      pasted: false,
+    });
+    mocks.updateSettings.mockImplementation(async (settings) =>
+      makeView({ settings }),
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+
+    // Switching ASR engine clears stale custom_gguf_model_path
+    fireEvent.click(screen.getByRole("tab", { name: "Распознавание" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Whisper (сервер)" }),
+    );
+
+    // DiarizationTab clamps max_speakers when raising min_speakers above max
+    fireEvent.click(screen.getByRole("tab", { name: "Диаризация" }));
+    fireEvent.click(
+      await screen.findByLabelText(/Включить диаризацию спикеров/i),
+    );
+    fireEvent.click(screen.getByRole("combobox", { name: "Мин. спикеров" }));
+    fireEvent.click(await screen.findByRole("option", { name: "6" }));
+    expect(
+      screen.getByRole("combobox", { name: "Макс. спикеров" }),
+    ).toHaveTextContent("6");
+
+    // Lowering max_speakers clamps min_speakers down
+    fireEvent.click(screen.getByRole("combobox", { name: "Макс. спикеров" }));
+    fireEvent.click(await screen.findByRole("option", { name: "3" }));
+    expect(
+      screen.getByRole("combobox", { name: "Мин. спикеров" }),
+    ).toHaveTextContent("3");
+
+    // DictationTab reflects active recording phase synced from getDictationStatus()
+    fireEvent.click(screen.getByRole("tab", { name: "Диктовка" }));
+    expect(
+      await screen.findByRole("button", { name: "Остановить" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledTimes(1);
+    });
+    const saved = mocks.updateSettings.mock.calls[0][0];
+    expect(saved.custom_gguf_model_path).toBeNull();
+    expect(saved.diarization.min_speakers).toBe(3);
+    expect(saved.diarization.max_speakers).toBe(3);
+  });
+
+  it("does not dirty Settings draft when background AI connection probe rejects", async () => {
+    const viewWithLocalAi = makeView();
+    viewWithLocalAi.settings.ai.provider = "local";
+    viewWithLocalAi.settings.ai.base_url = "http://127.0.0.1:11434/v1";
+    mocks.getState.mockResolvedValue(viewWithLocalAi);
+    mocks.testAiConnection.mockRejectedValue(new Error("IPC transport failed"));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(screen.getByRole("tab", { name: "ИИ-разбор" }));
+
+    await waitFor(() => {
+      expect(mocks.testAiConnection).toHaveBeenCalled();
+    });
+
+    // Closing Settings should close cleanly without showing an unsaved-changes discard prompt
+    fireEvent.click(screen.getByRole("button", { name: "Закрыть настройки" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Настройки Voxi" })).not.toBeInTheDocument();
+    });
+  });
+
+  it("loads canonical default AI templates, aligned GGUF display names, and localized DictationHud controls", async () => {
+    const ruTemplates = defaultAiTemplatesForLang("ru");
+    const enTemplates = defaultAiTemplatesForLang("en");
+    expect(ruTemplates.map((t) => t.id)).toEqual(["summary", "tasks", "roadmap"]);
+    expect(enTemplates.map((t) => t.id)).toEqual(["summary", "tasks", "roadmap"]);
+
+    expect(
+      ASR_MODELS.find((m) => m.id === "giga_am_v4_rnnt_gguf")?.name,
+    ).toBe("GigaAM v4 RNN-T (GGUF)");
+    expect(
+      ASR_MODELS.find((m) => m.id === "whisper_large_v3_turbo_gguf")?.name,
+    ).toBe("Whisper Large v3 Turbo (GGUF)");
+
+    const enStrings = getStrings("en");
+    const ruStrings = getStrings("ru");
+    for (const m of DIARIZATION_MODELS) {
+      expect(enStrings.settings.diarizeModelSummaries[m.id]).toBeTruthy();
+      expect(ruStrings.settings.diarizeModelSummaries[m.id]).toBeTruthy();
+    }
+
+    window.localStorage.setItem("voxi.ui_language", "en");
+    mocks.getDictationStatus.mockResolvedValue({
+      phase: "recording",
+      elapsed_ms: 2000,
+      level: 50,
+      pasted: false,
+    });
+    mocks.toggleDictation.mockRejectedValue(new Error("mic failed"));
+    mocks.cancelDictation.mockRejectedValue(new Error("cancel failed"));
+
+    render(<DictationHud />);
+    const stopBtn = await screen.findByRole("button", { name: "Stop & paste" });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    fireEvent.click(stopBtn);
+    fireEvent.click(cancelBtn);
+    await waitFor(() => {
+      expect(mocks.toggleDictation).toHaveBeenCalledTimes(1);
+      expect(mocks.cancelDictation).toHaveBeenCalledTimes(1);
+    });
   });
 });

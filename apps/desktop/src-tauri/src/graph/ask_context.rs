@@ -9,6 +9,7 @@ use voxi_domain::{AnalysisNotesV1, AnalysisV1, ConversationId, TranscriptTurn};
 use voxi_whisper::format_timestamp_mm_ss;
 
 use super::{
+    format_local_date,
     query::{build_fts_or_query, extract_search_tokens},
     schema::{default_untitled, load_entity_names_for_conversation},
 };
@@ -17,22 +18,11 @@ use crate::{
         AiProjectRule, AskCallContext, AskCitation, AskMessageRecord, AskScope, AskSessionDetail,
         AskSessionSummary,
     },
-    storage_io::{format_date_iso, NOTES_FILE},
+    storage_io::NOTES_FILE,
 };
 
 const MAX_OVERVIEW_CALLS: usize = 24;
 const MAX_DEEP_EXCERPT_CALLS: usize = 8;
-
-fn format_local_date(conn: &Connection, ms: i64) -> String {
-    conn.query_row(
-        "SELECT strftime('%Y-%m-%d', ?1 / 1000.0, 'unixepoch', 'localtime')",
-        params![ms],
-        |row| row.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|s| s.len() == 10)
-    .unwrap_or_else(|| format_date_iso(ms))
-}
 
 fn load_notes_fallback_summary(recordings_root: &Path, conversation_id: &str) -> String {
     let notes_path = recordings_root.join(conversation_id).join(NOTES_FILE);
@@ -338,6 +328,7 @@ fn select_screenshot_excerpts(
         .collect()
 }
 
+#[cfg(test)]
 pub fn gather_ask_context(
     conn: &Connection,
     recordings_root: &Path,

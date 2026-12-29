@@ -151,6 +151,12 @@
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65);
 }
 
+.template-icon-btn:first-child[data-tooltip]:hover::after,
+.template-icon-btn:first-child[data-tooltip]:focus-visible::after {
+  left: 0;
+  right: auto;
+}
+
 .transcript-icon-btn.is-spinning svg {
   animation: spin-slow 0.9s linear infinite;
 }
@@ -449,6 +455,34 @@
   display: inline-flex;
   align-items: center;
   gap: 0.38rem;
+}
+
+@media (max-width: 880px) {
+  .transcript-tabs {
+    gap: 0.14rem;
+    padding: 0.18rem;
+  }
+
+  .transcript-tab {
+    font-size: 0.7rem;
+    padding: 0.28rem 0.4rem;
+  }
+
+  .transcript-tab__inner {
+    gap: 0.24rem;
+  }
+
+  .transcript-tab__inner svg {
+    width: 0.78rem;
+    height: 0.78rem;
+  }
+}
+
+@media (max-width: 480px) {
+  .transcript-tabs {
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 18px), transparent 100%);
+  }
 }
 
 .transcript-tab__inner svg {

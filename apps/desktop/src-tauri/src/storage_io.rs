@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex, PoisonError,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use voxi_domain::{AnalysisNoteV1, AnalysisNotesV1, ConversationId, TranscriptTurn, TranscriptV1};
@@ -27,6 +27,81 @@ pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, 
 
 pub(crate) static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
+pub(crate) fn set_private_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_private_dir_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+pub(crate) fn set_private_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_private_file_permissions(_path: &Path) {}
+
+pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    set_private_dir_permissions(path);
+    Ok(())
+}
+
+/// Cross-process advisory lockfile around `settings.json` read-modify-write so
+/// concurrent `Voxi --mcp` invocations and the desktop app cannot clobber edits.
+pub(crate) struct SettingsFileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for SettingsFileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) fn acquire_settings_file_lock(
+    data_root: &Path,
+) -> Result<SettingsFileLockGuard, String> {
+    create_private_dir_all(data_root).map_err(|e| format!("Create data_root: {e}"))?;
+    let lock_path = data_root.join(format!("{SETTINGS_FILE}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Ok(SettingsFileLockGuard { path: lock_path });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reap stale lockfiles left by a crashed process (>15s old).
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().unwrap_or_default() > Duration::from_secs(15) {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for settings.json lock".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => return Err(format!("Acquire settings lock: {err}")),
+        }
+    }
+}
+
 pub(crate) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = dest
         .parent()
@@ -36,10 +111,14 @@ pub(crate) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String>
     let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!("{name}.{}.{seq}.part", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -157,7 +236,7 @@ pub(crate) fn write_notes_export_dir(
         return Err("No AI notes to export for this recording".to_owned());
     }
 
-    let date_prefix = format_ymd_utc(created_ms);
+    let date_prefix = format_date_iso(created_ms);
     let safe_title = sanitize_folder_segment(title);
     let base_folder = format!("{date_prefix} - {safe_title}");
     let mut dest_dir = base_dir.join(&base_folder);
@@ -216,10 +295,6 @@ pub(crate) fn write_notes_export_dir(
     Ok(dest_dir.to_string_lossy().into_owned())
 }
 
-pub(crate) fn format_ymd_utc(unix_ms: i64) -> String {
-    format_date_iso(unix_ms)
-}
-
 pub(crate) fn sanitize_folder_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(64));
     for ch in raw.trim().chars() {
@@ -251,19 +326,52 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
-pub(crate) fn format_date_iso(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    // Civil date (YYYY-MM-DD) from Unix seconds in UTC without external chrono dep.
-    let z = secs.div_euclid(86_400) + 719_468;
+/// Days since Unix epoch (1970-01-01) for a civil calendar date (Howard Hinnant's algorithm).
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Civil calendar date `(year, month, day)` from days since Unix epoch (Howard Hinnant's algorithm).
+pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+pub(crate) fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+pub(crate) fn format_date_iso(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (year, m, d) = civil_from_days(secs.div_euclid(86_400));
     format!("{year:04}-{m:02}-{d:02}")
 }
 

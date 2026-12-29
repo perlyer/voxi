@@ -4,6 +4,46 @@ import type { UiStrings } from "../../i18n";
 import { formatMmSs, screenshotImageUrl, type ScreenshotEntry } from "../../model";
 import { MAX_ZOOM, MIN_ZOOM, ZOOM_STEP } from "./geometry";
 
+export function appendScreenshotQueryParam(
+  url: string | undefined,
+  key: string,
+  value: string,
+): string | undefined {
+  if (!url || url.startsWith("data:") || url.startsWith("blob:")) {
+    return url;
+  }
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+}
+
+export function screenshotAnnotationRevision(
+  shot: Pick<ScreenshotEntry, "annotations">,
+): string | null {
+  const items = shot.annotations?.items;
+  if (!items || items.length === 0) return null;
+  let redactions = 0;
+  for (const item of items) {
+    if (item.kind === "redact") redactions += 1;
+  }
+  const serialized = JSON.stringify(items);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < serialized.length; i += 1) {
+    hash ^= serialized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${items.length}-${redactions}-${(hash >>> 0).toString(36)}`;
+}
+
+export function screenshotThumbnailUrl(
+  audioBaseUrl: string | null,
+  conversationId: string,
+  shot: Pick<ScreenshotEntry, "relative_path" | "annotations">,
+): string | undefined {
+  const base = screenshotImageUrl(audioBaseUrl, conversationId, shot.relative_path);
+  const rev = screenshotAnnotationRevision(shot);
+  return rev ? appendScreenshotQueryParam(base, "v", rev) : base;
+}
+
 export interface AnnotatorZoomControlsProps {
   zoom: number;
   zoomRef: MutableRefObject<number>;
@@ -105,10 +145,10 @@ export function AnnotatorFooter({
         >
           {navList.map((entry) => {
             const isActive = entry.id === activeScreenshotId;
-            const thumbUrl = screenshotImageUrl(
+            const thumbUrl = screenshotThumbnailUrl(
               audioBaseUrl,
               conversationId,
-              entry.relative_path,
+              entry,
             );
             return (
               <button

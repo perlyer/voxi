@@ -583,10 +583,6 @@ fn index_conversation_analysis_inner(
     )
 }
 
-pub fn backfill_from_storage(conn: &Connection, recordings_root: &Path) -> Result<(), String> {
-    backfill_from_storage_for_lang(conn, recordings_root, "ru")
-}
-
 pub fn backfill_from_storage_for_lang(
     conn: &Connection,
     recordings_root: &Path,

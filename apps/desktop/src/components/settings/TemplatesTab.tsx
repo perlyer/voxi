@@ -122,10 +122,7 @@ export function TemplatesTab({
                             const id = `tpl_${Date.now().toString(36)}`;
                             const created: AiTemplate = {
                               id,
-                              name:
-                                draft.ui_language === "en"
-                                  ? "New Template"
-                                  : "Новый шаблон",
+                              name: s.aiTemplateDefaultName,
                               filename: "custom.md",
                               prompt: "",
                               run_by_default: false,
@@ -158,10 +155,7 @@ export function TemplatesTab({
                                   id,
                                   name: file.name,
                                   filename: file.filename,
-                                  prompt:
-                                    draft.ui_language === "en"
-                                      ? `Produce a Markdown document following this exact structure and style:\n\n${file.content}`
-                                      : `Сформируй Markdown-документ строго по этой структуре и стилю:\n\n${file.content}`,
+                                  prompt: s.aiTemplateImportPrompt(file.content),
                                   run_by_default: false,
                                 };
                                 setDraft((prev) => {
@@ -357,10 +351,7 @@ export function TemplatesTab({
                               .map((t) => t.id);
                             const created: AiProjectRule = {
                               id,
-                              name:
-                                draft.ui_language === "en"
-                                  ? "New Project"
-                                  : "Новый проект",
+                              name: s.aiRuleDefaultName,
                               enabled: true,
                               match_keywords: [],
                               template_ids:

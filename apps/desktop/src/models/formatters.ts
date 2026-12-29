@@ -1,3 +1,4 @@
+import { getStrings } from "../i18n";
 import {
   ASR_MODELS,
   DEFAULT_AI_SETTINGS,
@@ -116,19 +117,19 @@ export function formatRecordingDateTime(unixMs: number, lang = "ru"): string {
 }
 
 export function engineBadgeLabel(view: DesktopViewState): string {
-  const isEn = view.settings.ui_language === "en";
+  const s = getStrings(view.settings.ui_language).settings;
   const engine = view.settings.asr_engine ?? "universal";
   const isGigaAm = engine === "giga_am";
   const isUniversal = engine === "universal";
 
   if (!isActiveEngineFound(view)) {
     if (isGigaAm) {
-      return isEn ? "Setup GigaAM" : "Настроить GigaAM";
+      return s.engineBadgeSetupGigaAm;
     }
-    return isEn ? "Setup Whisper" : "Настроить Whisper";
+    return s.engineBadgeSetupWhisper;
   }
   if (!view.engine.active_model_installed) {
-    return isEn ? "Download Model" : "Скачать модель";
+    return s.engineBadgeDownloadModel;
   }
 
   if (isUniversal && view.settings.custom_gguf_model_path) {

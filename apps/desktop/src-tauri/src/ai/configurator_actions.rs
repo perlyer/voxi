@@ -246,7 +246,7 @@ pub fn apply_config_actions(
                         format!("Запуск свёрнутым: {}", if *v { "вкл" } else { "выкл" })
                     });
                 }
-                if *clear_retention == Some(true) {
+                if *clear_retention == Some(true) || *retention_days == Some(0) {
                     next.retention_days = None;
                     changes.push(if is_en {
                         "Recording auto-cleanup disabled".to_owned()
@@ -254,11 +254,12 @@ pub fn apply_config_actions(
                         "Автоочистка записей отключена".to_owned()
                     });
                 } else if let Some(days) = retention_days {
-                    next.retention_days = Some((*days).clamp(1, 3650));
+                    let clamped = (*days).clamp(1, 3650);
+                    next.retention_days = Some(clamped);
                     changes.push(if is_en {
-                        format!("Recording auto-cleanup: {days} d.")
+                        format!("Recording auto-cleanup: {clamped} d.")
                     } else {
-                        format!("Автоочистка записей: {days} дн.")
+                        format!("Автоочистка записей: {clamped} дн.")
                     });
                 }
                 if let Some(lang) = ui_language.as_deref() {

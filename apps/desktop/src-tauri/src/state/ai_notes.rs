@@ -326,29 +326,34 @@ impl AppBackend {
                     Some(&ai_log_path),
                 ) {
                     Ok((markdown, model_used)) => {
-                        if !this.is_active_analysis_run(run_id)
-                            || this.analysis_cancel.is_canceled()
-                        {
-                            break;
-                        }
-                        let mut existing_notes = this.load_notes(&conversation_id);
-                        let new_note = AnalysisNoteV1 {
-                            id: note_id.clone(),
-                            template_id: template_id.clone(),
-                            title: title.clone(),
-                            filename: filename.clone(),
-                            model: model_used,
-                            generated_at_ms: now_unix_ms(),
-                            prompt_used: prompt.clone(),
-                            markdown,
+                        let save_res = {
+                            let _notes_guard = lock_or_recover(&this.notes_io_lock);
+                            if !this.is_active_analysis_run(run_id)
+                                || this.analysis_cancel.is_canceled()
+                            {
+                                break;
+                            }
+                            let mut existing_notes = this.load_notes(&conversation_id);
+                            let new_note = AnalysisNoteV1 {
+                                id: note_id.clone(),
+                                template_id: template_id.clone(),
+                                title: title.clone(),
+                                filename: filename.clone(),
+                                model: model_used,
+                                generated_at_ms: now_unix_ms(),
+                                prompt_used: prompt.clone(),
+                                markdown,
+                            };
+                            if let Some(pos) = existing_notes.iter().position(|n| n.id == *note_id)
+                            {
+                                existing_notes[pos] = new_note;
+                            } else {
+                                existing_notes.push(new_note);
+                            }
+                            let doc = AnalysisNotesV1::new(conv_id, existing_notes);
+                            this.save_notes_doc(&conversation_id, &doc)
                         };
-                        if let Some(pos) = existing_notes.iter().position(|n| n.id == *note_id) {
-                            existing_notes[pos] = new_note;
-                        } else {
-                            existing_notes.push(new_note);
-                        }
-                        let doc = AnalysisNotesV1::new(conv_id, existing_notes);
-                        if let Err(err) = this.save_notes_doc(&conversation_id, &doc) {
+                        if let Err(err) = save_res {
                             if report_error_as_last_error && this.is_active_analysis_run(run_id) {
                                 *lock_or_recover(&this.last_error) = Some(err);
                             }
@@ -471,26 +476,30 @@ impl AppBackend {
         note_id: String,
     ) -> Result<DesktopViewState, String> {
         let conv_id = ConversationId::parse(&conversation_id).map_err(|e| e.to_string())?;
-        let mut notes = self.load_notes(&conversation_id);
-        let Some(pos) = notes.iter().position(|n| n.id == note_id) else {
-            return Err("AI note not found".to_owned());
-        };
-        let removed = notes.remove(pos);
-        let removed_fname = ai::sanitize_template_filename(&removed.filename, &removed.id);
-        let still_referenced = notes.iter().any(|n| {
-            ai::sanitize_template_filename(&n.filename, &n.id).eq_ignore_ascii_case(&removed_fname)
-        });
-        if !still_referenced {
-            let note_file = self
-                .recording_dir(&conversation_id)
-                .join(NOTES_DIR)
-                .join(&removed_fname);
-            if note_file.is_file() {
-                let _ = fs::remove_file(&note_file);
+        {
+            let _notes_guard = lock_or_recover(&self.notes_io_lock);
+            let mut notes = self.load_notes(&conversation_id);
+            let Some(pos) = notes.iter().position(|n| n.id == note_id) else {
+                return Err("AI note not found".to_owned());
+            };
+            let removed = notes.remove(pos);
+            let removed_fname = ai::sanitize_template_filename(&removed.filename, &removed.id);
+            let still_referenced = notes.iter().any(|n| {
+                ai::sanitize_template_filename(&n.filename, &n.id)
+                    .eq_ignore_ascii_case(&removed_fname)
+            });
+            if !still_referenced {
+                let note_file = self
+                    .recording_dir(&conversation_id)
+                    .join(NOTES_DIR)
+                    .join(&removed_fname);
+                if note_file.is_file() {
+                    let _ = fs::remove_file(&note_file);
+                }
             }
+            let doc = AnalysisNotesV1::new(conv_id, notes);
+            self.save_notes_doc(&conversation_id, &doc)?;
         }
-        let doc = AnalysisNotesV1::new(conv_id, notes);
-        self.save_notes_doc(&conversation_id, &doc)?;
         self.refresh_recording_storage_bytes(&conversation_id);
         Ok(self.emit_current())
     }
@@ -502,13 +511,16 @@ impl AppBackend {
         markdown: String,
     ) -> Result<DesktopViewState, String> {
         let conv_id = ConversationId::parse(&conversation_id).map_err(|e| e.to_string())?;
-        let mut notes = self.load_notes(&conversation_id);
-        let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
-            return Err("AI note not found".to_owned());
-        };
-        note.markdown = markdown;
-        let doc = AnalysisNotesV1::new(conv_id, notes);
-        self.save_notes_doc(&conversation_id, &doc)?;
+        {
+            let _notes_guard = lock_or_recover(&self.notes_io_lock);
+            let mut notes = self.load_notes(&conversation_id);
+            let Some(note) = notes.iter_mut().find(|n| n.id == note_id) else {
+                return Err("AI note not found".to_owned());
+            };
+            note.markdown = markdown;
+            let doc = AnalysisNotesV1::new(conv_id, notes);
+            self.save_notes_doc(&conversation_id, &doc)?;
+        }
         self.refresh_recording_storage_bytes(&conversation_id);
         Ok(self.emit_current())
     }

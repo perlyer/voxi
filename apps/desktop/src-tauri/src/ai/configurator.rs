@@ -105,7 +105,12 @@ printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"
 ## 3. Available MCP Tools\n\
 - `voxi_get_settings` — read current Voxi settings (templates, project rules, export folders, speech, screen capture, general flags; API keys are redacted).\n\
 - `voxi_apply_config_actions` — atomically update `settings.json` (open Voxi windows pick up changes automatically; API keys are preserved).\n\
-- `voxi_list_recordings` — list recent recordings (`query`, `limit`).\n\
+- `voxi_list_recordings` — list recent recordings (`query`, `project`, `date_from`, `date_to`, `limit`).\n\
+- `voxi_search` — full-text search across transcripts, user notes, and screenshot OCR (`query`, `project`, `date_from`, `date_to`, `include_ocr`, `limit`).\n\
+- `voxi_get_timeline` — inspect chronological call timeline and summaries (`project`, `date_from`, `date_to`, `limit`).\n\
+- `voxi_list_action_items` — list extracted action items (`owner`, `done`, `date_from`, `date_to`, `limit`).\n\
+- `voxi_list_projects` — list configured project rules and call counts.\n\
+- `voxi_get_screenshots` — inspect captured screenshots, timestamps, OCR, and captions for a call (`conversation_id`).\n\
 - `voxi_get_recording` — read a call's transcript and Markdown AI notes (`conversation_id`, `include_transcript`).\n\
 - `voxi_export_notes` — export a call's AI notes to Markdown files (`conversation_id`, optional `target_dir`).\n\n\
 ## 4. Supported `actions` for `voxi_apply_config_actions`\n\
@@ -134,7 +139,12 @@ printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"
 ## 3. Доступные MCP-инструменты\n\
 - `voxi_get_settings` — прочитать текущие настройки Voxi (шаблоны, правила проектов, папки экспорта, распознавание, экран, общие флаги; API-ключи скрыты).\n\
 - `voxi_apply_config_actions` — атомарно обновить `settings.json` (открытое окно Voxi подхватывает изменения автоматически, API-ключи сохраняются).\n\
-- `voxi_list_recordings` — список последних созвонов (`query`, `limit`).\n\
+- `voxi_list_recordings` — список последних созвонов (`query`, `project`, `date_from`, `date_to`, `limit`).\n\
+- `voxi_search` — полнотекстовый поиск по транскриптам, заметкам и OCR экранов (`query`, `project`, `date_from`, `date_to`, `include_ocr`, `limit`).\n\
+- `voxi_get_timeline` — хронология созвонов и саммари (`project`, `date_from`, `date_to`, `limit`).\n\
+- `voxi_list_action_items` — список задач из созвонов (`owner`, `done`, `date_from`, `date_to`, `limit`).\n\
+- `voxi_list_projects` — список правил проектов и количества созвонов.\n\
+- `voxi_get_screenshots` — список скриншотов созвона с таймкодами, OCR и подписями (`conversation_id`).\n\
 - `voxi_get_recording` — прочитать транскрипт и Markdown-заметки созвона (`conversation_id`, `include_transcript`).\n\
 - `voxi_export_notes` — экспортировать заметки созвона в `.md` (`conversation_id`, опционально `target_dir`).\n\n\
 ## 4. Допустимые `actions` для `voxi_apply_config_actions`\n\

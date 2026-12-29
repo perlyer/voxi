@@ -699,6 +699,7 @@ pub(super) fn load_projects_by_conversation(conn: &Connection) -> HashMap<String
     projects
 }
 
+#[cfg(test)]
 pub fn list_action_items(conn: &Connection) -> Vec<ActionItemRecord> {
     list_action_items_for_lang(conn, "ru")
 }

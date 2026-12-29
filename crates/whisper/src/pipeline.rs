@@ -528,8 +528,29 @@ where
 }
 
 enum LiveMsg {
-    Audio { track: TrackRole, samples: Vec<f32> },
+    Audio {
+        track: TrackRole,
+        samples: Vec<f32>,
+        /// Interleaved 48 kHz samples dropped on this track immediately before this frame.
+        dropped_before: usize,
+    },
     Finish,
+}
+
+fn process_live_audio_msg(
+    vad_tracker: &mut LiveVadTracker,
+    channels: usize,
+    samples: &[f32],
+    dropped_before: usize,
+) -> Vec<SpeechSegment> {
+    let mut out = Vec::new();
+    if dropped_before > 0 {
+        if let Some(flushed) = vad_tracker.advance_dropped_48k_pcm(dropped_before, channels) {
+            out.push(flushed);
+        }
+    }
+    out.extend(vad_tracker.push_48k_pcm(samples, channels));
+    out
 }
 
 /// Real-time background transcriber fed by non-blocking PCM frames during a call.
@@ -558,8 +579,6 @@ impl LiveTranscriber {
 
         let aborted_worker = Arc::clone(&aborted);
         let dedup_echo_worker = options.deduplicate_echo;
-        let dropped_mic_worker = Arc::clone(&dropped_mic_samples);
-        let dropped_sys_worker = Arc::clone(&dropped_sys_samples);
 
         let spawned = thread::Builder::new()
             .name("voxi-live-asr".to_owned())
@@ -607,23 +626,21 @@ impl LiveTranscriber {
                         return Ok(assemble_dialogue(collected));
                     }
                     match msg {
-                        LiveMsg::Audio { track, samples } => {
-                            let (vad_tracker, dropped_counter, channels) = match track {
-                                TrackRole::Microphone => (&mut mic_vad, &dropped_mic_worker, 1),
-                                TrackRole::System => (&mut sys_vad, &dropped_sys_worker, 2),
+                        LiveMsg::Audio {
+                            track,
+                            samples,
+                            dropped_before,
+                        } => {
+                            let (vad_tracker, channels) = match track {
+                                TrackRole::Microphone => (&mut mic_vad, 1),
+                                TrackRole::System => (&mut sys_vad, 2),
                             };
-                            let dropped = dropped_counter.swap(0, Ordering::AcqRel) as usize;
-                            if dropped > 0 {
-                                if let Some(flushed) =
-                                    vad_tracker.advance_dropped_48k_pcm(dropped, channels)
-                                {
-                                    if aborted_worker.load(Ordering::Acquire) {
-                                        return Ok(assemble_dialogue(collected));
-                                    }
-                                    process_segment(track, flushed);
-                                }
-                            }
-                            let segments = vad_tracker.push_48k_pcm(&samples, channels);
+                            let segments = process_live_audio_msg(
+                                vad_tracker,
+                                channels,
+                                &samples,
+                                dropped_before,
+                            );
                             for seg in segments {
                                 if aborted_worker.load(Ordering::Acquire) {
                                     return Ok(assemble_dialogue(collected));
@@ -697,15 +714,26 @@ impl LiveTranscriber {
         let Some(tx) = self.tx.as_ref() else {
             return;
         };
-        if let Err(TrySendError::Full(_)) = tx.try_send(LiveMsg::Audio {
+        let counter = match track {
+            TrackRole::Microphone => &self.dropped_mic_samples,
+            TrackRole::System => &self.dropped_sys_samples,
+        };
+        // Attach any previously dropped samples directly onto the next successfully enqueued
+        // message so pre-drop queued frames are processed at their true original timestamps.
+        let pending_dropped = counter.swap(0, Ordering::AcqRel);
+        match tx.try_send(LiveMsg::Audio {
             track,
             samples: samples.to_vec(),
+            dropped_before: usize::try_from(pending_dropped).unwrap_or(usize::MAX),
         }) {
-            let counter = match track {
-                TrackRole::Microphone => &self.dropped_mic_samples,
-                TrackRole::System => &self.dropped_sys_samples,
-            };
-            counter.fetch_add(samples.len() as u64, Ordering::Relaxed);
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                counter.fetch_add(
+                    pending_dropped.saturating_add(samples.len() as u64),
+                    Ordering::AcqRel,
+                );
+            }
+            Err(TrySendError::Disconnected(_)) => {}
         }
     }
 
@@ -799,5 +827,56 @@ mod tests {
         };
         let live = LiveTranscriber::start(WhisperServerManager::new(), opts, |_| {});
         drop(live);
+    }
+
+    #[test]
+    fn live_audio_drop_advances_timeline_at_drop_point_not_before_queued_frames() {
+        let mut vad = LiveVadTracker::new(VadConfig {
+            min_silence_ms: 400,
+            max_segment_ms: 15_000,
+            ..VadConfig::default()
+        });
+
+        // Pre-drop queued speech (0.5s active + 0.6s silence) carries dropped_before = 0.
+        let mut segs = Vec::new();
+        segs.extend(process_live_audio_msg(
+            &mut vad,
+            1,
+            &vec![0.5_f32; 24_000],
+            0,
+        ));
+        segs.extend(process_live_audio_msg(
+            &mut vad,
+            1,
+            &vec![0.0_f32; 28_800],
+            0,
+        ));
+        assert_eq!(segs.len(), 1);
+        assert!(
+            segs[0].start_ms < 500,
+            "pre-drop queued frame must keep original timestamp, got {}ms",
+            segs[0].start_ms
+        );
+
+        // Next frame after a 5-second drop carries dropped_before = 5 * 48_000 mono samples.
+        let mut post_segs = Vec::new();
+        post_segs.extend(process_live_audio_msg(
+            &mut vad,
+            1,
+            &vec![0.5_f32; 24_000],
+            5 * 48_000,
+        ));
+        post_segs.extend(process_live_audio_msg(
+            &mut vad,
+            1,
+            &vec![0.0_f32; 28_800],
+            0,
+        ));
+        assert_eq!(post_segs.len(), 1);
+        assert!(
+            post_segs[0].start_ms >= 5_800,
+            "post-drop frame must advance past pre-drop audio + 5s drop, got {}ms",
+            post_segs[0].start_ms
+        );
     }
 }

@@ -44,10 +44,24 @@ export function QuickAnnotateHud({
     }
   };
 
+  const showFallback = Boolean(err) || !ctx;
+
+  useEffect(() => {
+    if (!showFallback) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeHud();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showFallback]);
+
   if (err) {
     const hudStrings = getStrings(readInitialUiLanguage());
     return (
-      <div className="annotator-hud quick-annotate-error" style={{ padding: 24 }}>
+      <div className="annotator-hud quick-annotate-error" role="alert" style={{ padding: 24 }}>
         <p>{err}</p>
         <button type="button" className="btn btn--ghost" onClick={closeHud}>
           {hudStrings.transcript.annotatorClose}
@@ -57,7 +71,12 @@ export function QuickAnnotateHud({
   }
   if (!ctx) {
     return (
-      <div className="annotator-hud" style={{ alignItems: "center", justifyContent: "center" }}>
+      <div
+        className="annotator-hud"
+        role="status"
+        aria-busy="true"
+        style={{ alignItems: "center", justifyContent: "center" }}
+      >
         <BrandMark mood="idle" />
       </div>
     );

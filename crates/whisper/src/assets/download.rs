@@ -15,18 +15,16 @@ use crate::types::{AssetError, DownloadProgress};
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "huggingface.co",
+    "hf.co",
     "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "cdn-lfs.hf.co",
-    "cdn-lfs-us-1.hf.co",
+    "githubusercontent.com",
 ];
 
 pub(super) fn is_allowed_asset_url(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -36,6 +34,19 @@ pub(super) fn is_allowed_asset_url(url: &str) -> bool {
     ALLOWED_DOWNLOAD_HOSTS
         .iter()
         .any(|allowed| lower == *allowed || lower.ends_with(&format!(".{allowed}")))
+}
+
+fn asset_download_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects while downloading asset");
+        }
+        if is_allowed_asset_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("blocked redirect to untrusted asset host")
+        }
+    })
 }
 
 pub(super) async fn download_file_with_optional_sha256<F>(
@@ -61,6 +72,7 @@ where
         .user_agent("Voxi/0.5")
         .connect_timeout(std::time::Duration::from_secs(30))
         .read_timeout(std::time::Duration::from_secs(60))
+        .redirect(asset_download_redirect_policy())
         .build()
         .map_err(|e| AssetError::Network(e.to_string()))?;
 
@@ -367,30 +379,117 @@ pub(super) fn validate_rel_symlink(
     dest_dir: &Path,
     target: &Path,
 ) -> Result<(), AssetError> {
+    validate_rel_symlink_depth(out_path, dest_dir, target, 0)
+}
+
+fn validate_rel_symlink_depth(
+    out_path: &Path,
+    dest_dir: &Path,
+    target: &Path,
+    depth: usize,
+) -> Result<(), AssetError> {
+    const MAX_SYMLINK_DEPTH: usize = 16;
+    if depth > MAX_SYMLINK_DEPTH {
+        return Err(AssetError::Archive(
+            "symlink chain exceeds maximum depth".to_owned(),
+        ));
+    }
     if target.is_absolute() {
         return Err(AssetError::Archive(
             "absolute symlink target rejected".to_owned(),
         ));
     }
     let parent = out_path.parent().unwrap_or(dest_dir);
-    let mut normalized = PathBuf::new();
-    for component in parent.join(target).components() {
+    let target_components: Vec<Component<'_>> = target.components().collect();
+
+    // Reject `..` after any normal path segment (e.g. `a/up/../outside`), which is only
+    // needed to pivot through an intermediate directory symlink (regardless of archive order).
+    let mut seen_normal = false;
+    for comp in &target_components {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => seen_normal = true,
+            Component::ParentDir if seen_normal => {
+                return Err(AssetError::Archive(
+                    "symlink target with parent traversal after path segment rejected".to_owned(),
+                ));
+            }
+            Component::ParentDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(AssetError::Archive(
+                    "absolute symlink target rejected".to_owned(),
+                ));
+            }
+        }
+    }
+
+    // Walk `parent` -> `target`, verifying every step stays confined within `dest_dir` and
+    // resolving any existing symlink already extracted on disk.
+    let mut cur = PathBuf::new();
+    for component in parent.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !normalized.pop() {
+                if !cur.pop() {
                     return Err(AssetError::Archive(
                         "symlink escapes destination".to_owned(),
                     ));
                 }
             }
-            other => normalized.push(other),
+            other => cur.push(other),
         }
     }
-    if !normalized.starts_with(dest_dir) {
+    if !cur.starts_with(dest_dir) {
+        return Err(AssetError::Archive(
+            "symlink parent escapes destination".to_owned(),
+        ));
+    }
+
+    let last_idx = target_components.len().saturating_sub(1);
+    for (idx, component) in target_components.iter().enumerate() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() || !cur.starts_with(dest_dir) {
+                    return Err(AssetError::Archive(
+                        "symlink escapes destination".to_owned(),
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        if idx < last_idx {
+                            return Err(AssetError::Archive(
+                                "symlink target traverses existing symlink".to_owned(),
+                            ));
+                        }
+                        let next_target = fs::read_link(&cur)?;
+                        validate_rel_symlink_depth(&cur, dest_dir, &next_target, depth + 1)?;
+                    }
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(AssetError::Archive(
+                    "absolute symlink target rejected".to_owned(),
+                ));
+            }
+        }
+    }
+
+    if !cur.starts_with(dest_dir) {
         return Err(AssetError::Archive(
             "symlink escapes destination".to_owned(),
         ));
+    }
+    if let (Ok(canon_dest), Ok(canon_target)) = (fs::canonicalize(dest_dir), fs::canonicalize(&cur))
+    {
+        if !canon_target.starts_with(&canon_dest) {
+            return Err(AssetError::Archive(
+                "symlink resolves outside destination".to_owned(),
+            ));
+        }
     }
     Ok(())
 }

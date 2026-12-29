@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { isTriggerOutOfView, usePopoverDismiss } from "../hooks/useFloatingPopover";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useAnchoredPopoverPosition,
+  usePopoverDismiss,
+} from "../hooks/useFloatingPopover";
 import { handleTabListKeyDown } from "../hooks/useTabListKeys";
 import { createPortal } from "react-dom";
 
@@ -42,13 +45,6 @@ export function AiModelPicker({
   const [search, setSearch] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [activeTabKey, setActiveTabKey] = useState<string>("");
-  const [coords, setCoords] = useState<{
-    top?: number;
-    bottom?: number;
-    left: number;
-    minWidth: number;
-    maxHeight: number;
-  } | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -79,59 +75,20 @@ export function AiModelPicker({
     return () => window.clearTimeout(timer);
   }, [open, currentProvider?.key]);
 
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current) return;
-    const updatePosition = (closeIfDetached = false) => {
-      const el = triggerRef.current;
-      if (!el) return;
-      if (closeIfDetached && isTriggerOutOfView(el)) {
-        setOpen(false);
-        return;
-      }
-      const rect = el.getBoundingClientRect();
-      const viewportMaxW = Math.max(200, window.innerWidth - 24);
-      const menuWidth = Math.min(viewportMaxW, Math.max(rect.width, 280));
-      const maxLeft = Math.max(12, window.innerWidth - menuWidth - 12);
-      const rawLeft = align === "right" ? rect.right - menuWidth : rect.left;
-      const clampedLeft = Math.min(Math.max(12, rawLeft), maxLeft);
-      const spaceAbove = Math.max(0, rect.top - 12);
-      const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
-      const preferUp =
-        (openUpward && (spaceAbove >= 220 || spaceAbove >= spaceBelow)) ||
-        (!openUpward && spaceBelow < 260 && spaceAbove > spaceBelow);
-      const availSpace = preferUp ? spaceAbove : spaceBelow;
-      const maxHeight = Math.min(340, Math.max(0, availSpace));
-      if (preferUp) {
-        setCoords({
-          bottom: window.innerHeight - rect.top + 6,
-          left: clampedLeft,
-          minWidth: menuWidth,
-          maxHeight,
-        });
-      } else {
-        setCoords({
-          top: rect.bottom + 6,
-          left: clampedLeft,
-          minWidth: menuWidth,
-          maxHeight,
-        });
-      }
-    };
-    const handleScroll = (event: Event) => {
-      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) {
-        return;
-      }
-      updatePosition(true);
-    };
-    const handleResize = () => updatePosition(true);
-    updatePosition(false);
-    window.addEventListener("resize", handleResize);
-    window.addEventListener("scroll", handleScroll, true);
-    return () => {
-      window.removeEventListener("resize", handleResize);
-      window.removeEventListener("scroll", handleScroll, true);
-    };
-  }, [open, align, openUpward]);
+  const closePicker = useCallback(() => setOpen(false), []);
+  const coords = useAnchoredPopoverPosition({
+    open,
+    triggerRef,
+    popoverRef: menuRef,
+    onDetach: closePicker,
+    align,
+    openUpward,
+    minWidth: 280,
+    flipThreshold: 260,
+    maxHeight: 340,
+    pad: 12,
+    gap: 6,
+  });
 
   const filteredModels = useMemo(() => {
     if (!selectedProvider) return [];
@@ -145,7 +102,6 @@ export function AiModelPicker({
   }, [activeTabKey, search, open]);
 
   const pickerRefs = useMemo(() => [menuRef, triggerRef], []);
-  const closePicker = useCallback(() => setOpen(false), []);
   usePopoverDismiss({
     open,
     refs: pickerRefs,
@@ -250,7 +206,7 @@ export function AiModelPicker({
               top: coords.top,
               bottom: coords.bottom,
               left: coords.left,
-              minWidth: coords.minWidth,
+              minWidth: coords.width,
               maxHeight: coords.maxHeight,
             }}
           >

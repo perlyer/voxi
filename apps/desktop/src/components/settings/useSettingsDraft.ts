@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 
 import {
   AI_PRESETS,
@@ -102,7 +109,6 @@ export function useSettingsDraft({
 
   const lastProviderKeyRef = useRef<Partial<Record<AiProvider, string>>>({});
   const draftAiRef = useRef(draft.ai);
-  const initialSnapshotRef = useRef<string | null>(null);
   const rebaseBaselinePendingRef = useRef(false);
   const hasChangesRef = useRef(false);
 
@@ -128,12 +134,18 @@ export function useSettingsDraft({
     ],
   );
 
-  if (initialSnapshotRef.current === null || rebaseBaselinePendingRef.current) {
-    initialSnapshotRef.current = currentSnapshot;
-    rebaseBaselinePendingRef.current = false;
-  }
+  const [baselineSnapshot, setBaselineSnapshot] = useState<string>(
+    () => currentSnapshot,
+  );
 
-  const hasChanges = currentSnapshot !== initialSnapshotRef.current;
+  useLayoutEffect(() => {
+    if (rebaseBaselinePendingRef.current) {
+      rebaseBaselinePendingRef.current = false;
+      setBaselineSnapshot(currentSnapshot);
+    }
+  });
+
+  const hasChanges = currentSnapshot !== baselineSnapshot;
 
   useEffect(() => {
     draftAiRef.current = draft.ai;
@@ -340,6 +352,7 @@ export function useSettingsDraft({
       ...prev,
       asr_engine: nextEngine,
       model_id: nextModel,
+      custom_gguf_model_path: null,
       engine_models: {
         ...(prev.engine_models ?? {}),
         [currentEngine]: prev.model_id,

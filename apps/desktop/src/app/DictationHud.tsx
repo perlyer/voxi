@@ -59,7 +59,7 @@ export function DictationHud() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        void cancelDictation();
+        void cancelDictation().catch(() => {});
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -74,7 +74,6 @@ export function DictationHud() {
       lang = "ru";
     }
   }
-  const isEn = lang.toLowerCase().startsWith("en");
   const isMac =
     typeof navigator !== "undefined" &&
     /mac/i.test(navigator.platform || navigator.userAgent);
@@ -91,7 +90,7 @@ export function DictationHud() {
   const errorText =
     status.phase === "error" && status.error
       ? localizeBackendError(status.error, lang)
-      : (isEn ? "Error" : "Ошибка");
+      : s.dictationHudError;
 
   return (
     <div className="dictation-hud-shell">
@@ -152,22 +151,18 @@ export function DictationHud() {
             <button
               type="button"
               className="dictation-hud__stop"
-              aria-label={isEn ? "Stop & paste" : "Остановить и вставить"}
-              title={
-                isEn
-                  ? `Stop & paste (${stopShortcutHint})`
-                  : `Остановить и вставить (${stopShortcutHint})`
-              }
-              onClick={() => void toggleDictation()}
+              aria-label={s.dictationHudStop}
+              title={s.dictationHudStopTitle(stopShortcutHint)}
+              onClick={() => void toggleDictation().catch(() => {})}
             >
               <span className="dictation-hud__stop-square" aria-hidden="true" />
             </button>
             <button
               type="button"
               className="dictation-hud__cancel"
-              aria-label={isEn ? "Cancel" : "Отмена"}
-              title={isEn ? "Cancel (Esc)" : "Отмена (Esc)"}
-              onClick={() => void cancelDictation()}
+              aria-label={s.dictationHudCancel}
+              title={s.dictationHudCancelTitle}
+              onClick={() => void cancelDictation().catch(() => {})}
             >
               ×
             </button>

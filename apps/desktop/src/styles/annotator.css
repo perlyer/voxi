@@ -598,6 +598,29 @@
 
 .annotator-foot__btns {
   display: flex;
+  flex-shrink: 0;
   gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .annotator-quick-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .annotator-foot {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .annotator-caption {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .annotator-foot__btns {
+    margin-left: auto;
+  }
 }
 

@@ -75,11 +75,11 @@ fn platform_capture(
 
 #[cfg(target_os = "linux")]
 fn platform_capture(
-    _scope: CaptureScope,
+    scope: CaptureScope,
     max_dimension: u32,
     excluded_apps: &[String],
 ) -> Result<RawScreenFrame, CaptureFrameError> {
-    linux_capture::capture_cli(max_dimension, excluded_apps)
+    linux_capture::capture_cli(scope, max_dimension, excluded_apps)
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
@@ -122,6 +122,164 @@ fn matches_exclusion_pattern(
         }
     }
     false
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn should_fail_closed_for_exclusions(
+    has_foreground: bool,
+    app_name: Option<&str>,
+    window_title: Option<&str>,
+    excluded: &[String],
+) -> bool {
+    !excluded.is_empty() && (!has_foreground || (app_name.is_none() && window_title.is_none()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_capture_candidates(
+    scope: CaptureScope,
+    active_window_id: Option<&str>,
+    out_path: &str,
+) -> Result<Vec<(&'static str, Vec<String>)>, CaptureFrameError> {
+    match scope {
+        CaptureScope::ActiveWindow => {
+            let Some(xid) = active_window_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            else {
+                return Err(CaptureFrameError::Unavailable(
+                    "Active-window capture requires X11 window metadata (install xdotool) or Display scope".to_owned(),
+                ));
+            };
+            Ok(vec![
+                (
+                    "import",
+                    vec!["-window".to_owned(), xid.to_owned(), out_path.to_owned()],
+                ),
+                (
+                    "maim",
+                    vec!["-i".to_owned(), xid.to_owned(), out_path.to_owned()],
+                ),
+                (
+                    "gnome-screenshot",
+                    vec!["-w".to_owned(), "-f".to_owned(), out_path.to_owned()],
+                ),
+                (
+                    "spectacle",
+                    vec![
+                        "-a".to_owned(),
+                        "-b".to_owned(),
+                        "-n".to_owned(),
+                        "-o".to_owned(),
+                        out_path.to_owned(),
+                    ],
+                ),
+            ])
+        }
+        CaptureScope::Display => Ok(vec![
+            ("grim", vec![out_path.to_owned()]),
+            (
+                "gnome-screenshot",
+                vec!["-f".to_owned(), out_path.to_owned()],
+            ),
+            (
+                "spectacle",
+                vec![
+                    "-b".to_owned(),
+                    "-n".to_owned(),
+                    "-o".to_owned(),
+                    out_path.to_owned(),
+                ],
+            ),
+            ("scrot", vec!["-o".to_owned(), out_path.to_owned()]),
+            (
+                "import",
+                vec!["-window".to_owned(), "root".to_owned(), out_path.to_owned()],
+            ),
+        ]),
+    }
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn run_cmd_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(max_bytes as u64).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return status.success().then_some(bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(reader);
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(reader);
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn run_cmd_status_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -212,6 +370,15 @@ mod windows_capture {
         let fg = unsafe { GetForegroundWindow() };
         let mut app_name = if fg != 0 { read_process_name(fg) } else { None };
         let mut window_title = if fg != 0 { read_window_title(fg) } else { None };
+
+        if should_fail_closed_for_exclusions(
+            fg != 0,
+            app_name.as_deref(),
+            window_title.as_deref(),
+            excluded_apps,
+        ) {
+            return Err(CaptureFrameError::ExcludedApp);
+        }
 
         let fg_is_voxi = app_name
             .as_deref()
@@ -414,9 +581,13 @@ impl Drop for PrivateTempDir {
 
 #[cfg(target_os = "linux")]
 mod linux_capture {
-    use std::process::{Command, Stdio};
+    use std::{process::Command, time::Duration};
 
     use super::*;
+
+    const META_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+    const CAPTURE_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_META_STDOUT_BYTES: usize = 64 * 1024;
 
     fn parse_xprop_wm_class(raw: &str) -> Option<String> {
         let after_eq = raw.split_once('=')?.1;
@@ -428,60 +599,61 @@ mod linux_capture {
             .filter(|s| !s.is_empty())
     }
 
-    fn active_window_meta() -> (Option<String>, Option<String>) {
-        let win_id = Command::new("xdotool")
-            .arg("getactivewindow")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty());
+    fn active_window_meta() -> (Option<String>, Option<String>, Option<String>) {
+        let win_id = run_cmd_output_with_timeout(
+            Command::new("xdotool").arg("getactivewindow"),
+            META_CMD_TIMEOUT,
+            MAX_META_STDOUT_BYTES,
+        )
+        .map(|o| String::from_utf8_lossy(&o).trim().to_owned())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
 
         let Some(win_id) = win_id else {
-            return (None, None);
+            return (None, None, None);
         };
 
-        let title = Command::new("xdotool")
-            .args(["getwindowname", &win_id])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let title = run_cmd_output_with_timeout(
+            Command::new("xdotool").args(["getwindowname", &win_id]),
+            META_CMD_TIMEOUT,
+            MAX_META_STDOUT_BYTES,
+        )
+        .map(|o| String::from_utf8_lossy(&o).trim().to_owned())
+        .filter(|s| !s.is_empty());
 
-        let app_from_pid = Command::new("xdotool")
-            .args(["getwindowpid", &win_id])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            })
-            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let app_from_pid = run_cmd_output_with_timeout(
+            Command::new("xdotool").args(["getwindowpid", &win_id]),
+            META_CMD_TIMEOUT,
+            MAX_META_STDOUT_BYTES,
+        )
+        .and_then(|o| String::from_utf8_lossy(&o).trim().parse::<u32>().ok())
+        .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
         let app_name = app_from_pid.or_else(|| {
-            Command::new("xprop")
-                .args(["-id", &win_id, "WM_CLASS"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| parse_xprop_wm_class(&String::from_utf8_lossy(&o.stdout)))
+            run_cmd_output_with_timeout(
+                Command::new("xprop").args(["-id", &win_id, "WM_CLASS"]),
+                META_CMD_TIMEOUT,
+                MAX_META_STDOUT_BYTES,
+            )
+            .and_then(|o| parse_xprop_wm_class(&String::from_utf8_lossy(&o)))
         });
 
-        (app_name, title)
+        (Some(win_id), app_name, title)
     }
 
     pub fn capture_cli(
+        scope: CaptureScope,
         max_dimension: u32,
         excluded_apps: &[String],
     ) -> Result<RawScreenFrame, CaptureFrameError> {
-        let (app_name, window_title) = active_window_meta();
-        if !excluded_apps.is_empty() && app_name.is_none() && window_title.is_none() {
+        let (win_id, app_name, window_title) = active_window_meta();
+        if should_fail_closed_for_exclusions(
+            win_id.is_some(),
+            app_name.as_deref(),
+            window_title.as_deref(),
+            excluded_apps,
+        ) {
             // Fail closed when privacy exclusions are configured but active window metadata
             // cannot be inspected (e.g. Wayland without portal metadata or missing xdotool).
             return Err(CaptureFrameError::ExcludedApp);
@@ -495,24 +667,14 @@ mod linux_capture {
         })?;
         let tmp = tmp_dir.path().join("snap.png");
         let path_str = tmp.to_string_lossy().into_owned();
-        let candidates: &[(&str, &[&str])] = &[
-            ("grim", &[path_str.as_str()]),
-            ("gnome-screenshot", &["-f", path_str.as_str()]),
-            ("spectacle", &["-b", "-n", "-o", path_str.as_str()]),
-            ("scrot", &["-o", path_str.as_str()]),
-            ("import", &["-window", "root", path_str.as_str()]),
-        ];
+        let candidates = build_linux_capture_candidates(scope, win_id.as_deref(), &path_str)?;
 
         let mut captured = false;
-        for (bin, args) in candidates {
+        for (bin, args) in &candidates {
             let _ = std::fs::remove_file(&tmp);
-            if let Ok(status) = Command::new(bin)
-                .args(*args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
+            let mut cmd = Command::new(bin);
+            cmd.args(args);
+            if let Some(status) = run_cmd_status_with_timeout(&mut cmd, CAPTURE_CMD_TIMEOUT) {
                 if status.success()
                     && std::fs::symlink_metadata(&tmp)
                         .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
@@ -524,9 +686,15 @@ mod linux_capture {
             }
         }
         if !captured {
-            return Err(CaptureFrameError::Unavailable(
-                "No Linux screenshot utility found (install grim, gnome-screenshot, spectacle, or scrot)".to_owned(),
-            ));
+            let hint = match scope {
+                CaptureScope::ActiveWindow => {
+                    "No Linux active-window screenshot utility succeeded (install imagemagick import, maim, gnome-screenshot, or spectacle)"
+                }
+                CaptureScope::Display => {
+                    "No Linux screenshot utility found (install grim, gnome-screenshot, spectacle, or scrot)"
+                }
+            };
+            return Err(CaptureFrameError::Unavailable(hint.to_owned()));
         }
 
         let bytes = std::fs::read(&tmp)
@@ -652,5 +820,90 @@ mod tests {
             dir.path().to_path_buf()
         };
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn linux_active_window_candidates_never_fall_back_to_full_root_capture() {
+        let active = build_linux_capture_candidates(
+            CaptureScope::ActiveWindow,
+            Some("4194305"),
+            "/tmp/s.png",
+        )
+        .unwrap();
+        assert!(!active.is_empty());
+        assert!(active
+            .iter()
+            .all(|(bin, args)| { *bin != "grim" && !args.iter().any(|a| a == "root") }));
+        assert!(active
+            .iter()
+            .any(|(bin, args)| *bin == "import" && args == &["-window", "4194305", "/tmp/s.png"]));
+        assert!(active
+            .iter()
+            .any(|(bin, args)| *bin == "maim" && args == &["-i", "4194305", "/tmp/s.png"]));
+
+        // Missing or invalid XID under ActiveWindow must fail closed.
+        assert!(
+            build_linux_capture_candidates(CaptureScope::ActiveWindow, None, "/tmp/s.png").is_err()
+        );
+        assert!(build_linux_capture_candidates(
+            CaptureScope::ActiveWindow,
+            Some("--bad"),
+            "/tmp/s.png"
+        )
+        .is_err());
+
+        let display =
+            build_linux_capture_candidates(CaptureScope::Display, None, "/tmp/s.png").unwrap();
+        assert!(display.iter().any(|(bin, _)| *bin == "grim"));
+    }
+
+    #[test]
+    fn exclusions_fail_closed_when_foreground_or_metadata_missing() {
+        let excluded = vec!["1Password".to_owned()];
+        assert!(should_fail_closed_for_exclusions(
+            false, None, None, &excluded
+        ));
+        assert!(should_fail_closed_for_exclusions(
+            true, None, None, &excluded
+        ));
+        assert!(!should_fail_closed_for_exclusions(
+            true,
+            Some("Chrome"),
+            None,
+            &excluded
+        ));
+        assert!(!should_fail_closed_for_exclusions(false, None, None, &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_cmd_timeout_helpers_kill_hung_subprocesses() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let out = run_cmd_output_with_timeout(
+            Command::new("sh").args(["-c", "printf 42"]),
+            Duration::from_secs(2),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(out, b"42");
+
+        let started = Instant::now();
+        assert!(run_cmd_output_with_timeout(
+            Command::new("sh").args(["-c", "exec sleep 10"]),
+            Duration::from_millis(120),
+            1024,
+        )
+        .is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let started2 = Instant::now();
+        assert!(run_cmd_status_with_timeout(
+            Command::new("sh").args(["-c", "exec sleep 10"]),
+            Duration::from_millis(120),
+        )
+        .is_none());
+        assert!(started2.elapsed() < Duration::from_secs(2));
     }
 }

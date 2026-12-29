@@ -1,8 +1,12 @@
 use std::{
     f32::consts::PI,
+    fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use voxi_domain::{TrackRole, TranscriptTurn};
@@ -16,6 +20,183 @@ use crate::{
 const EMB_DIM: usize = 16;
 const SAMPLE_RATE: f32 = 16_000.0;
 const DEFAULT_MERGE_THRESHOLD: f32 = 0.08;
+const INTER_SEGMENT_PAD_SAMPLES: usize = 3_200; // 200 ms @ 16 kHz
+const MAX_COMPACT_DIARIZATION_SAMPLES: usize = 16_000 * 60 * 60 * 6; // 6 hours of voiced audio
+const MAX_DIARIZATION_STDOUT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+const MAX_HTTP_DIARIZATION_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+static DIAR_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct DiarTempDirGuard {
+    path: PathBuf,
+}
+
+impl DiarTempDirGuard {
+    fn create() -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = DIAR_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("voxi-diar-{pid}-{nanos:x}-{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create private diarization temp dir",
+        ))
+    }
+
+    fn write_private_file(&self, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        let path = self.path.join(name);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        file.write_all(bytes)?;
+        Ok(path)
+    }
+}
+
+impl Drop for DiarTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct CompactedDiarizationAudio {
+    wav_bytes: Vec<u8>,
+    /// `(compact_start_ms, compact_end_ms)` for each input segment in original order.
+    segment_windows: Vec<(u64, u64)>,
+}
+
+fn assemble_compact_wav_from_segments(
+    segments: &[DiarizationSegment],
+) -> Option<CompactedDiarizationAudio> {
+    if segments.is_empty() {
+        return None;
+    }
+    let estimated: usize = segments
+        .iter()
+        .map(|s| s.pcm.len().saturating_add(INTER_SEGMENT_PAD_SAMPLES))
+        .sum::<usize>()
+        .min(MAX_COMPACT_DIARIZATION_SAMPLES);
+    let mut compact_pcm: Vec<i16> = Vec::with_capacity(estimated);
+    let mut segment_windows: Vec<(u64, u64)> = Vec::with_capacity(segments.len());
+
+    for seg in segments {
+        if !compact_pcm.is_empty() {
+            let pad = INTER_SEGMENT_PAD_SAMPLES
+                .min(MAX_COMPACT_DIARIZATION_SAMPLES.saturating_sub(compact_pcm.len()));
+            compact_pcm.resize(compact_pcm.len() + pad, 0);
+        }
+        let start_sample = compact_pcm.len();
+        let remaining = MAX_COMPACT_DIARIZATION_SAMPLES.saturating_sub(start_sample);
+        let take = seg.pcm.len().min(remaining);
+        compact_pcm.extend_from_slice(&seg.pcm[..take]);
+        let end_sample = compact_pcm.len();
+        let start_ms = (start_sample as u64).saturating_mul(1_000) / 16_000;
+        let end_ms = (end_sample as u64).saturating_mul(1_000) / 16_000;
+        segment_windows.push((start_ms, end_ms));
+    }
+
+    if compact_pcm.is_empty() {
+        return None;
+    }
+    Some(CompactedDiarizationAudio {
+        wav_bytes: encode_wav_16k_mono(&compact_pcm),
+        segment_windows,
+    })
+}
+
+fn map_spans_to_windows(segment_windows: &[(u64, u64)], spans: &[(u64, u64, usize)]) -> Vec<usize> {
+    segment_windows
+        .iter()
+        .map(|&(win_start, win_end)| {
+            let mut overlap_by_speaker: std::collections::HashMap<usize, u64> =
+                std::collections::HashMap::new();
+            for &(st, en, id) in spans {
+                let ov = win_end.min(en).saturating_sub(win_start.max(st));
+                if ov > 0 {
+                    *overlap_by_speaker.entry(id).or_insert(0) += ov;
+                }
+            }
+            if let Some((best_id, _)) = overlap_by_speaker
+                .into_iter()
+                .max_by(|(id_a, ov_a), (id_b, ov_b)| ov_a.cmp(ov_b).then_with(|| id_b.cmp(id_a)))
+            {
+                return best_id;
+            }
+            let mid = win_start.saturating_add(win_end.saturating_sub(win_start) / 2);
+            spans
+                .iter()
+                .find(|(st, en, _)| mid >= *st && mid <= *en)
+                .map(|(_, _, id)| *id)
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn run_diarization_child_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let stdout_pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe
+            .take(MAX_DIARIZATION_STDOUT_BYTES as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return status.success().then_some(bytes);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(reader);
+                return None;
+            }
+        }
+    }
+}
+
+fn read_bounded_json_value<R: Read>(reader: R, max_bytes: usize) -> Option<serde_json::Value> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
 
 #[derive(Clone, Debug)]
 pub struct DiarizationOptions {
@@ -400,44 +581,6 @@ pub fn cluster_speaker_segments_with_params(
     labels
 }
 
-fn assemble_wav_from_segments(segments: &[DiarizationSegment]) -> Option<Vec<u8>> {
-    if segments.is_empty() {
-        return None;
-    }
-    let total_ms = segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
-    let total_samples = ((total_ms as f64 * 16.0) as usize).min(16_000 * 60 * 60);
-    if total_samples == 0 {
-        return None;
-    }
-    let mut full_pcm = vec![0_i16; total_samples];
-    for seg in segments {
-        let start_idx = (seg.start_ms as f64 * 16.0) as usize;
-        for (k, &s) in seg.pcm.iter().enumerate() {
-            if let Some(dst) = full_pcm.get_mut(start_idx + k) {
-                *dst = s;
-            }
-        }
-    }
-    Some(encode_wav_16k_mono(&full_pcm))
-}
-
-fn map_spans_to_segments(
-    segments: &[DiarizationSegment],
-    spans: &[(u64, u64, usize)],
-) -> Vec<usize> {
-    segments
-        .iter()
-        .map(|seg| {
-            let mid = (seg.start_ms + seg.end_ms) / 2;
-            spans
-                .iter()
-                .find(|(st, en, _)| mid >= *st && mid <= *en)
-                .map(|(_, _, id)| *id)
-                .unwrap_or(0)
-        })
-        .collect()
-}
-
 fn try_run_sherpa_diarization(
     opts: &DiarizationOptions,
     segments: &[DiarizationSegment],
@@ -477,14 +620,11 @@ fn try_run_sherpa_diarization(
                 .map(|d| d.join("embedding.onnx"))
                 .filter(|p| p.is_file())
         })?;
-    let wav_bytes = assemble_wav_from_segments(segments)?;
-    let tmp_dir = std::env::temp_dir().join(format!("voxi-diar-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let wav_path = tmp_dir.join("input.wav");
-    if std::fs::write(&wav_path, wav_bytes).is_err() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return None;
-    }
+    let compact = assemble_compact_wav_from_segments(segments)?;
+    let tmp_dir = DiarTempDirGuard::create().ok()?;
+    let wav_path = tmp_dir
+        .write_private_file("input.wav", &compact.wav_bytes)
+        .ok()?;
 
     let mut cmd = Command::new(&bin);
     configure_sherpa_library_env(&mut cmd, &bin);
@@ -501,33 +641,18 @@ fn try_run_sherpa_diarization(
             (opts.threshold * 4.0).clamp(0.25, 1.50)
         ));
     }
-    let mut child = cmd
+    let child = cmd
         .arg(&wav_path)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
 
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let output = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break child.wait_with_output().ok(),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let out = output?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout_bytes = run_diarization_child_with_timeout(child, Duration::from_secs(90))?;
+    drop(tmp_dir);
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut spans: Vec<(u64, u64, usize)> = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -546,7 +671,7 @@ fn try_run_sherpa_diarization(
     if spans.is_empty() {
         return None;
     }
-    Some(map_spans_to_segments(segments, &spans))
+    Some(map_spans_to_windows(&compact.segment_windows, &spans))
 }
 
 fn try_run_http_diarization(
@@ -558,7 +683,7 @@ fn try_run_http_diarization(
     if !is_allowed_diarization_url(raw_url, allow_local) {
         return None;
     }
-    let wav_bytes = assemble_wav_from_segments(segments)?;
+    let compact = assemble_compact_wav_from_segments(segments)?;
     let mut parsed_url = reqwest::Url::parse(raw_url).ok()?;
     {
         let mut q = parsed_url.query_pairs_mut();
@@ -570,12 +695,13 @@ fn try_run_http_diarization(
     }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
     let mut req = client
         .post(parsed_url)
         .header("Content-Type", "audio/wav")
-        .body(wav_bytes);
+        .body(compact.wav_bytes);
     if let Some(key) = opts
         .api_key
         .as_deref()
@@ -588,7 +714,7 @@ fn try_run_http_diarization(
     if !resp.status().is_success() {
         return None;
     }
-    let val: serde_json::Value = resp.json().ok()?;
+    let val = read_bounded_json_value(resp, MAX_HTTP_DIARIZATION_RESPONSE_BYTES)?;
     let arr = val
         .get("segments")
         .and_then(|v| v.as_array())
@@ -614,7 +740,7 @@ fn try_run_http_diarization(
     if spans.is_empty() {
         return None;
     }
-    Some(map_spans_to_segments(segments, &spans))
+    Some(map_spans_to_windows(&compact.segment_windows, &spans))
 }
 
 fn try_run_custom_sherpa_diarization(
@@ -873,5 +999,103 @@ mod tests {
             "http://127.0.0.1:8080/diarize",
             false
         ));
+    }
+
+    #[test]
+    fn compact_wav_assembly_preserves_segments_beyond_60_minutes() {
+        let segs = vec![
+            DiarizationSegment {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                pcm: synth_voice(120.0, 1000, 0.7),
+            },
+            // 75 minutes into the call (4,500,000 ms > 60-minute legacy cap).
+            DiarizationSegment {
+                start_ms: 4_500_000,
+                end_ms: 4_501_000,
+                pcm: synth_voice(250.0, 1000, 0.7),
+            },
+            // 130 minutes into the call.
+            DiarizationSegment {
+                start_ms: 7_800_000,
+                end_ms: 7_801_000,
+                pcm: synth_voice(125.0, 1000, 0.7),
+            },
+        ];
+
+        let compact = assemble_compact_wav_from_segments(&segs).unwrap();
+        assert_eq!(compact.segment_windows.len(), 3);
+        // Compact WAV is ~3.4s instead of a >200 MB sparse 130-minute WAV.
+        assert!(compact.wav_bytes.len() < 200_000);
+        assert_eq!(compact.segment_windows[0], (0, 1_000));
+        assert_eq!(compact.segment_windows[1], (1_200, 2_200));
+        assert_eq!(compact.segment_windows[2], (2_400, 3_400));
+
+        // Simulate diarizer output spans in compact WAV timeline coordinates.
+        let spans = vec![(0, 1_000, 0), (1_200, 2_200, 1), (2_400, 3_400, 0)];
+        let mapped = map_spans_to_windows(&compact.segment_windows, &spans);
+        assert_eq!(mapped, vec![0, 1, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diar_temp_dir_guard_enforces_private_perms_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir_path, file_path) = {
+            let guard1 = DiarTempDirGuard::create().unwrap();
+            let guard2 = DiarTempDirGuard::create().unwrap();
+            assert_ne!(guard1.path, guard2.path);
+
+            let dir_mode = fs::symlink_metadata(&guard1.path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+
+            let wav = guard1.write_private_file("input.wav", b"RIFF").unwrap();
+            let file_mode = fs::symlink_metadata(&wav).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            (guard1.path.clone(), wav)
+        };
+        assert!(!file_path.exists());
+        assert!(!dir_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_diarization_child_drains_large_stdout_without_deadlock_and_kills_slow_child() {
+        // Emit 256 KiB (> macOS 16 KiB and Linux 64 KiB pipe buffers) to prove no stdout deadlock.
+        let chatty = Command::new("sh")
+            .args(["-c", "head -c 262144 /dev/zero | tr '\\0' 'a'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = run_diarization_child_with_timeout(chatty, Duration::from_secs(5)).unwrap();
+        assert_eq!(out.len(), 262_144);
+
+        let slow = Command::new("sh")
+            .args(["-c", "exec sleep 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        assert!(run_diarization_child_with_timeout(slow, Duration::from_millis(120)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn read_bounded_json_value_rejects_oversized_response() {
+        let valid = br#"{"segments":[{"start":0.0,"end":1.0,"speaker":"A"}]}"#;
+        let parsed = read_bounded_json_value(&valid[..], 1024).unwrap();
+        assert!(parsed.get("segments").is_some());
+
+        // Exceeds cap -> rejected cleanly.
+        assert!(read_bounded_json_value(&valid[..], 16).is_none());
     }
 }

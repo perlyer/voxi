@@ -89,13 +89,31 @@ export function useAnnotatorDrawing({
           ),
         );
 
+      const inTextPopover = Boolean(target?.closest?.(".annotator-text-popover"));
+      const isNonCaptionInteractive =
+        target?.tagName === "TEXTAREA" ||
+        (target?.tagName === "INPUT" && !target.classList.contains("annotator-caption")) ||
+        Boolean(target?.isContentEditable) ||
+        Boolean(
+          target?.closest?.(
+            'button, select, a, [role="button"], [role="option"], [role="tab"]',
+          ),
+        );
+
       if (e.key === "Escape") {
+        if (inTextPopover) return;
         e.preventDefault();
         e.stopPropagation();
         handleRequestClose();
         return;
       }
-      if (quickMode && e.key === "Enter" && !e.shiftKey) {
+      if (
+        quickMode &&
+        e.key === "Enter" &&
+        !e.shiftKey &&
+        !inTextPopover &&
+        !isNonCaptionInteractive
+      ) {
         e.preventDefault();
         void saveAndOptionallyClose(true);
         return;
@@ -195,6 +213,8 @@ export function useAnnotatorDrawing({
       return;
     }
     if (activeTool === "text") {
+      e.preventDefault();
+      e.stopPropagation();
       setTextDraft({ x, y, value: "" });
       return;
     }

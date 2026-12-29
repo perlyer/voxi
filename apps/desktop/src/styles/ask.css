@@ -446,9 +446,17 @@
   border-radius: var(--radius-md);
   background: rgba(16, 16, 20, 0.96);
   padding: 0.55rem 0.65rem;
-  max-height: 13rem;
+  max-height: min(13rem, 32vh);
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+@media (max-height: 620px) {
+  .ask-call-picker,
+  .ask-history-panel {
+    max-height: 6.5rem;
+  }
 }
 
 .ask-call-picker__bar {
@@ -497,12 +505,27 @@
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  min-width: 0;
+  overflow: hidden;
   font-size: 0.8rem;
   cursor: pointer;
 }
 
+.ask-call-picker__item input[type="checkbox"] {
+  flex-shrink: 0;
+}
+
+.ask-call-picker__item > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ask-call-picker__item small {
   margin-left: auto;
+  flex-shrink: 0;
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: 0.72rem;
@@ -518,10 +541,14 @@
   display: flex;
   align-items: center;
   gap: 0.35rem;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .ask-history-item__btn {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -537,6 +564,14 @@
   cursor: pointer;
 }
 
+.ask-history-item__btn > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ask-history-item.is-active .ask-history-item__btn,
 .ask-history-item__btn:hover {
   background: rgba(255, 255, 255, 0.06);
@@ -544,12 +579,14 @@
 }
 
 .ask-history-item__btn small {
+  flex-shrink: 0;
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: 0.72rem;
 }
 
 .ask-history-item__del {
+  flex-shrink: 0;
   background: transparent;
   border: 0;
   color: var(--muted);

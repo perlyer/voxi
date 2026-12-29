@@ -2,7 +2,6 @@ import {
   useCallback,
   useEffect,
   useId,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,7 +10,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
-import { isTriggerOutOfView, usePopoverDismiss } from "../hooks/useFloatingPopover";
+import {
+  useAnchoredPopoverPosition,
+  usePopoverDismiss,
+} from "../hooks/useFloatingPopover";
 import { getStrings } from "../i18n";
 import type { ResultPathKind } from "../model";
 import { IconCheck, IconPath } from "./icons";
@@ -53,7 +55,6 @@ export function CopyPathMenu({
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [copied, setCopied] = useState(false);
-  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -85,66 +86,20 @@ export function CopyPathMenu({
     focusOnEscapeRef: buttonRef,
   });
 
-  useLayoutEffect(() => {
-    if (!open) {
-      setCoords(null);
-      return;
-    }
-    const updatePosition = (closeIfDetached = false) => {
-      const btn = buttonRef.current;
-      if (!btn) return;
-      if (closeIfDetached && isTriggerOutOfView(btn)) {
-        setOpen(false);
-        return;
-      }
-      const rect = btn.getBoundingClientRect();
-      const menuRect = menuRef.current?.getBoundingClientRect();
-      const width = menuRect?.width ?? 220;
-      const height = menuRect?.height ?? kinds.length * 34 + 10;
-      const pad = 8;
-
-      let left = rect.right - width;
-      if (left < pad) left = pad;
-      if (left + width > window.innerWidth - pad) {
-        left = Math.max(pad, window.innerWidth - width - pad);
-      }
-
-      const spaceBelow = window.innerHeight - rect.bottom - pad;
-      const spaceAbove = rect.top - pad;
-      let top =
-        spaceBelow < height && spaceAbove > spaceBelow
-          ? rect.top - height - 6
-          : rect.bottom + 6;
-      if (top + height > window.innerHeight - pad) {
-        top = Math.max(pad, window.innerHeight - height - pad);
-      }
-      if (top < pad) top = pad;
-
-      setCoords((prev) =>
-        prev && prev.left === left && prev.top === top ? prev : { left, top },
-      );
-    };
-
-    const handleScroll = (event: Event) => {
-      if (
-        menuRef.current &&
-        event.target instanceof Node &&
-        menuRef.current.contains(event.target)
-      ) {
-        return;
-      }
-      updatePosition(true);
-    };
-    const handleResize = () => updatePosition(true);
-
-    updatePosition(false);
-    window.addEventListener("resize", handleResize);
-    window.addEventListener("scroll", handleScroll, true);
-    return () => {
-      window.removeEventListener("resize", handleResize);
-      window.removeEventListener("scroll", handleScroll, true);
-    };
-  }, [open, kinds.length]);
+  const coords = useAnchoredPopoverPosition({
+    open,
+    triggerRef: buttonRef,
+    popoverRef: menuRef,
+    onDetach: dismiss,
+    align: "right",
+    minWidth: 220,
+    flipThreshold: kinds.length * 34 + 10,
+    maxHeight: 360,
+    pad: 8,
+    gap: 6,
+    measurePopoverSize: true,
+    repositionKey: kinds.length,
+  });
 
   const close = () => {
     setOpen(false);
@@ -227,7 +182,11 @@ export function CopyPathMenu({
             className="copy-path-menu__list"
             style={{
               left: `${coords?.left ?? 8}px`,
-              top: `${coords?.top ?? 8}px`,
+              top: coords?.top !== undefined ? `${coords.top}px` : undefined,
+              bottom:
+                coords?.bottom !== undefined ? `${coords.bottom}px` : undefined,
+              maxHeight:
+                coords?.maxHeight !== undefined ? `${coords.maxHeight}px` : undefined,
             }}
             onKeyDown={onMenuKeyDown}
             onBlur={onFocusLeave}

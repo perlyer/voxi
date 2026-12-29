@@ -335,6 +335,7 @@ impl AppBackend {
         Err("No AI analysis exists for this recording yet".to_owned())
     }
 
+    #[cfg(test)]
     pub fn selected_full_note_markdown(&self) -> Result<String, String> {
         self.selected_full_note_markdown_for(None)
     }

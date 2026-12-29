@@ -13,7 +13,10 @@ use crate::{
     ai_types::ConfigAction,
     graph,
     settings_store::{load_settings, save_settings_atomic, AppSettings},
-    storage_io::{format_ymd_utc, load_turns_from_dir, write_notes_export_dir},
+    storage_io::{
+        acquire_settings_file_lock, days_from_civil, days_in_month, format_date_iso,
+        load_turns_from_dir, write_notes_export_dir,
+    },
 };
 
 const ANALYSIS_FILE: &str = "analysis.json";
@@ -25,27 +28,46 @@ pub(crate) fn parse_ymd_ms(raw: &str, end_of_day: bool) -> Option<i64> {
     let y: i64 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     let d: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if parts.next().is_some()
+        || !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=days_in_month(y, m)).contains(&d)
+    {
         return None;
     }
-    // Howard Hinnant civil_from_days inverse.
-    let y_adj = y - i64::from(m <= 2);
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = (y_adj - era * 400) as u64;
-    let m_u64 = u64::from(m);
-    let d_u64 = u64::from(d);
-    let doy = (153 * (if m_u64 > 2 { m_u64 - 3 } else { m_u64 + 9 }) + 2) / 5 + d_u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + (doe as i64) - 719_468;
-    let base_ms = days.saturating_mul(86_400_000);
-    Some(if end_of_day {
-        base_ms.saturating_add(86_399_999)
+    let days = days_from_civil(y, m, d);
+    let base_ms = days.checked_mul(86_400_000)?;
+    if end_of_day {
+        base_ms.checked_add(86_399_999)
     } else {
-        base_ms
-    })
+        Some(base_ms)
+    }
 }
 
-fn redact_ics_url(raw: &str) -> String {
+fn parse_optional_date_arg(
+    args: &Value,
+    key: &str,
+    end_of_day: bool,
+) -> Result<Option<i64>, String> {
+    let Some(raw) = args.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = raw.as_str() else {
+        return Err(format!("Invalid {key} (expected YYYY-MM-DD)"));
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_ymd_ms(trimmed, end_of_day)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid {key} '{trimmed}' (expected YYYY-MM-DD)"))
+}
+
+fn redact_secret_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return raw.to_owned();
@@ -60,24 +82,31 @@ fn redact_ics_url(raw: &str) -> String {
     if parsed.query().is_some() {
         parsed.set_query(Some("REDACTED"));
     }
-    // Mask long opaque path segments (e.g. Google/Apple private ICS URLs).
-    let segments: Vec<String> = parsed
+    // Mask opaque path tokens (e.g. Google/Apple private ICS URLs, Slack/Discord/Zapier webhook secrets).
+    let seg_list: Vec<String> = parsed
         .path_segments()
-        .map(|segs| {
-            segs.map(|seg| {
-                if seg.len() >= 16
-                    && seg
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                {
-                    "***".to_owned()
-                } else {
-                    seg.to_owned()
-                }
-            })
-            .collect()
-        })
+        .map(|segs| segs.map(str::to_owned).collect())
         .unwrap_or_default();
+    let multi_seg_secret_path = seg_list.len() >= 3
+        && seg_list.iter().any(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("webhook") || lower.contains("hook") || lower == "services"
+        });
+    let segments: Vec<String> = seg_list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            let looks_opaque = seg.len() >= 16
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if looks_opaque || (multi_seg_secret_path && idx >= 1 && !seg.is_empty()) {
+                "***".to_owned()
+            } else {
+                seg
+            }
+        })
+        .collect();
     if !segments.is_empty() {
         parsed.set_path(&format!("/{}", segments.join("/")));
     }
@@ -93,10 +122,26 @@ fn mask_settings_for_mcp(mut settings: AppSettings) -> Value {
             profile.api_key = "***REDACTED***".to_owned();
         }
     }
+    if settings
+        .diarization
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty())
+    {
+        settings.diarization.api_key = Some("***REDACTED***".to_owned());
+    }
+    if let Some(ref mut endpoint) = settings.diarization.endpoint_url {
+        if !endpoint.trim().is_empty() {
+            *endpoint = redact_secret_url(endpoint);
+        }
+    }
     for source in &mut settings.calendar.ics_sources {
-        source.url_or_path = redact_ics_url(&source.url_or_path);
+        source.url_or_path = redact_secret_url(&source.url_or_path);
     }
     for hook in &mut settings.webhooks {
+        if !hook.url.trim().is_empty() {
+            hook.url = redact_secret_url(&hook.url);
+        }
         if hook
             .auth_header
             .as_deref()
@@ -118,15 +163,7 @@ pub(super) fn tool_get_settings(data_root: &Path) -> Result<Value, String> {
 
 const MIN_MCP_RETENTION_DAYS: u32 = 7;
 
-pub(super) fn validate_mcp_export_dir(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Export folder path is empty".to_owned());
-    }
-    let path = PathBuf::from(trimmed);
-    if !path.is_absolute() {
-        return Err("Export folder path must be absolute".to_owned());
-    }
+fn check_export_path_denylist(path: &Path) -> Result<(), String> {
     let mut normal_components: Vec<String> = Vec::new();
     for comp in path.components() {
         match comp {
@@ -149,6 +186,7 @@ pub(super) fn validate_mcp_export_dir(raw: &str) -> Result<PathBuf, String> {
         return Err("Refusing export into filesystem root".to_owned());
     }
     let first = normal_components[0].as_str();
+    let second = normal_components.get(1).map(String::as_str);
     let blocked_top = matches!(
         first,
         "etc"
@@ -164,21 +202,79 @@ pub(super) fn validate_mcp_export_dir(raw: &str) -> Result<PathBuf, String> {
             | "windows"
             | "program files"
             | "program files (x86)"
-    ) || (first == "var"
-        && normal_components.get(1).map(String::as_str) == Some("root"));
+    ) || (first == "var" && second == Some("root"))
+        || (first == "private"
+            && matches!(second, Some("etc" | "var"))
+            && (second == Some("etc")
+                || normal_components.get(2).map(String::as_str) == Some("root")));
     if blocked_top {
         return Err(format!(
             "Refusing export into system directory: {}",
             path.display()
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
-            return Err("Refusing export into symlink target directory".to_owned());
+    Ok(())
+}
+
+pub(super) fn validate_mcp_export_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Export folder path is empty".to_owned());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("Export folder path must be absolute".to_owned());
+    }
+    check_export_path_denylist(&path)?;
+
+    // Walk existing prefix components: reject user-owned symlinks (tolerating OS root
+    // aliases like macOS `/var -> /private/var` and `/tmp -> /private/tmp`) and
+    // canonicalize the deepest existing ancestor to re-run the denylist.
+    let mut cur = PathBuf::new();
+    let mut deepest_existing: Option<PathBuf> = None;
+    let mut tail_components: Vec<std::ffi::OsString> = Vec::new();
+    let mut depth = 0usize;
+    for comp in path.components() {
+        if deepest_existing.is_some() && !tail_components.is_empty() {
+            if let Component::Normal(seg) = comp {
+                tail_components.push(seg.to_os_string());
+            }
+            continue;
         }
-        if !meta.is_dir() {
-            return Err("Export target path exists and is not a directory".to_owned());
+        cur.push(comp);
+        if matches!(comp, Component::Normal(_)) {
+            depth += 1;
         }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let is_os_root_alias = cfg!(target_os = "macos")
+                        && depth == 1
+                        && matches!(cur.to_str(), Some("/tmp") | Some("/var") | Some("/etc"));
+                    if !is_os_root_alias {
+                        return Err("Refusing export into symlink target directory".to_owned());
+                    }
+                } else if !meta.is_dir() {
+                    return Err("Export target path exists and is not a directory".to_owned());
+                }
+                deepest_existing = Some(cur.clone());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Component::Normal(seg) = comp {
+                    tail_components.push(seg.to_os_string());
+                }
+            }
+            Err(err) => return Err(format!("Inspect export directory: {err}")),
+        }
+    }
+
+    if let Some(existing) = deepest_existing {
+        let mut resolved = fs::canonicalize(&existing)
+            .map_err(|e| format!("Canonicalize export directory: {e}"))?;
+        for seg in &tail_components {
+            resolved.push(seg);
+        }
+        check_export_path_denylist(&resolved)?;
     }
     Ok(path)
 }
@@ -223,6 +319,7 @@ pub(super) fn tool_apply_config_actions(data_root: &Path, args: &Value) -> Resul
     }
     validate_mcp_config_actions(&actions)?;
 
+    let _lock = acquire_settings_file_lock(data_root)?;
     let settings_path = data_root.join(SETTINGS_FILE);
     let current = load_settings(&settings_path);
     let (next_settings, changes) = ai::apply_config_actions(&current, &actions);
@@ -266,14 +363,8 @@ pub fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, Str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let date_from_ms = args
-        .get("date_from")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, false));
-    let date_to_ms = args
-        .get("date_to")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, true));
+    let date_from_ms = parse_optional_date_arg(args, "date_from", false)?;
+    let date_to_ms = parse_optional_date_arg(args, "date_to", true)?;
     let has_analysis_filter = args.get("has_analysis").and_then(Value::as_bool);
 
     let settings = load_settings(&data_root.join(SETTINGS_FILE));
@@ -386,7 +477,7 @@ pub fn tool_list_recordings(data_root: &Path, args: &Value) -> Result<Value, Str
         items.push(json!({
             "conversation_id": id,
             "title": display_title,
-            "date": format_ymd_utc(created_at_ms),
+            "date": format_date_iso(created_at_ms),
             "created_at_ms": created_at_ms,
             "duration_ms": duration_ms,
             "status": status,
@@ -423,14 +514,8 @@ pub fn tool_search(data_root: &Path, args: &Value) -> Result<Value, String> {
         .get("include_ocr")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let date_from_ms = args
-        .get("date_from")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, false));
-    let date_to_ms = args
-        .get("date_to")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, true));
+    let date_from_ms = parse_optional_date_arg(args, "date_from", false)?;
+    let date_to_ms = parse_optional_date_arg(args, "date_to", true)?;
 
     let settings = load_settings(&data_root.join(SETTINGS_FILE));
     let conn = open_db_readonly(data_root)?;
@@ -459,7 +544,7 @@ pub fn tool_search(data_root: &Path, args: &Value) -> Result<Value, String> {
         results.push(json!({
             "conversation_id": hit.conversation_id,
             "title": title,
-            "date": format_ymd_utc(created_at_ms),
+            "date": format_date_iso(created_at_ms),
             "source": hit.source,
             "timestamp_ms": hit.timestamp_ms,
             "snippet": hit.snippet,
@@ -481,14 +566,8 @@ pub fn tool_get_timeline(data_root: &Path, args: &Value) -> Result<Value, String
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-    let date_from_ms = args
-        .get("date_from")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, false));
-    let date_to_ms = args
-        .get("date_to")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, true));
+    let date_from_ms = parse_optional_date_arg(args, "date_from", false)?;
+    let date_to_ms = parse_optional_date_arg(args, "date_to", true)?;
 
     let settings = load_settings(&data_root.join(SETTINGS_FILE));
     let conn = open_db_readonly(data_root)?;
@@ -553,14 +632,8 @@ pub fn tool_list_action_items(data_root: &Path, args: &Value) -> Result<Value, S
     let owner = args.get("owner").and_then(Value::as_str);
     let done = args.get("done").and_then(Value::as_bool);
     let project = args.get("project").and_then(Value::as_str);
-    let date_from_ms = args
-        .get("date_from")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, false));
-    let date_to_ms = args
-        .get("date_to")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_ymd_ms(s, true));
+    let date_from_ms = parse_optional_date_arg(args, "date_from", false)?;
+    let date_to_ms = parse_optional_date_arg(args, "date_to", true)?;
 
     let settings = load_settings(&data_root.join(SETTINGS_FILE));
     let conn = open_db_readonly(data_root)?;
@@ -581,7 +654,7 @@ pub fn tool_list_action_items(data_root: &Path, args: &Value) -> Result<Value, S
                 "id": it.id,
                 "conversation_id": it.conversation_id,
                 "conversation_title": it.conversation_title,
-                "date": format_ymd_utc(it.created_at_ms),
+                "date": format_date_iso(it.created_at_ms),
                 "owner": it.owner,
                 "task": it.task,
                 "done": it.done,
@@ -804,7 +877,7 @@ pub fn tool_get_recording(data_root: &Path, args: &Value) -> Result<Value, Strin
     Ok(json!({
         "conversation_id": conv_id,
         "title": title,
-        "date": format_ymd_utc(created_at_ms),
+        "date": format_date_iso(created_at_ms),
         "created_at_ms": created_at_ms,
         "duration_ms": duration_ms,
         "project_id": project_id,

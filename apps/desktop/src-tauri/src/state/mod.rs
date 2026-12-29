@@ -43,10 +43,10 @@ pub use self::types::{
 pub(crate) use crate::settings_store::{load_settings, save_settings_atomic};
 pub use crate::settings_store::{AppSettings, ShortcutsSettings, TranscriptionMode};
 pub(crate) use crate::storage_io::{
-    load_turns_from_dir, lock_or_recover, notes_json_has_entries, read_file_fingerprint,
-    resolve_safe_recording_path, write_file_atomic, write_notes_export_dir, DB_FILE, NOTES_DIR,
-    NOTES_FILE, RECORDINGS_DIR, SCREENSHOTS_FILE, SETTINGS_FILE, SPOOL_DIR, SPOOL_VISUAL_DIR,
-    WHISPER_DIR,
+    create_private_dir_all, load_turns_from_dir, lock_or_recover, notes_json_has_entries,
+    read_file_fingerprint, resolve_safe_recording_path, set_private_file_permissions,
+    write_file_atomic, write_notes_export_dir, DB_FILE, NOTES_DIR, NOTES_FILE, RECORDINGS_DIR,
+    SCREENSHOTS_FILE, SETTINGS_FILE, SPOOL_DIR, SPOOL_VISUAL_DIR, WHISPER_DIR,
 };
 use crate::{
     ai::{self, CancelSignal},
@@ -70,6 +70,7 @@ pub struct AppBackend {
     pub(in crate::state) settings: Mutex<AppSettings>,
     pub(in crate::state) settings_fingerprint: Mutex<Option<(SystemTime, u64)>>,
     pub(in crate::state) settings_write_lock: Mutex<()>,
+    pub(in crate::state) notes_io_lock: Mutex<()>,
     pub(in crate::state) snapshot_emit_lock: Mutex<()>,
     pub(in crate::state) analysis_claim_lock: Mutex<()>,
     pub(in crate::state) cached_preflight: Mutex<PreflightReport>,
@@ -102,13 +103,15 @@ pub struct AppBackend {
 
 impl AppBackend {
     pub fn open(data_root: PathBuf, emitter: Arc<dyn StateEmitter>) -> Result<Arc<Self>, String> {
-        fs::create_dir_all(&data_root).map_err(|e| e.to_string())?;
-        fs::create_dir_all(data_root.join(RECORDINGS_DIR)).map_err(|e| e.to_string())?;
-        fs::create_dir_all(data_root.join(SPOOL_DIR)).map_err(|e| e.to_string())?;
-        fs::create_dir_all(data_root.join(SPOOL_VISUAL_DIR)).map_err(|e| e.to_string())?;
+        create_private_dir_all(&data_root).map_err(|e| e.to_string())?;
+        create_private_dir_all(&data_root.join(RECORDINGS_DIR)).map_err(|e| e.to_string())?;
+        create_private_dir_all(&data_root.join(SPOOL_DIR)).map_err(|e| e.to_string())?;
+        create_private_dir_all(&data_root.join(SPOOL_VISUAL_DIR)).map_err(|e| e.to_string())?;
 
         let assets = WhisperAssets::new(data_root.join(WHISPER_DIR));
-        let conn = Connection::open(data_root.join(DB_FILE)).map_err(|e| e.to_string())?;
+        let db_path = data_root.join(DB_FILE);
+        let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+        set_private_file_permissions(&db_path);
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
             PRAGMA busy_timeout = 5000;
@@ -190,6 +193,7 @@ impl AppBackend {
             settings: Mutex::new(settings),
             settings_fingerprint: Mutex::new(settings_fingerprint),
             settings_write_lock: Mutex::new(()),
+            notes_io_lock: Mutex::new(()),
             snapshot_emit_lock: Mutex::new(()),
             analysis_claim_lock: Mutex::new(()),
             cached_preflight: Mutex::new(cached_preflight),
@@ -359,12 +363,22 @@ impl AppBackend {
         })
     }
 
+    pub fn is_tray_memory_saver_enabled(&self) -> bool {
+        lock_or_recover(&self.settings).tray_memory_saver
+    }
+
+    pub fn dictation_hud_position(&self) -> String {
+        lock_or_recover(&self.settings)
+            .dictation_hud_position
+            .clone()
+    }
+
     pub fn is_idle_for_tray_saver(&self) -> bool {
         lock_or_recover(&self.active_recording).is_none()
             && lock_or_recover(&self.processing).is_none()
             && lock_or_recover(&self.analyzing_id).is_none()
             && lock_or_recover(&self.batch_progress).is_none()
-            && *lock_or_recover(&self.dictation.phase) == DictationPhase::Idle
+            && !self.is_dictation_active()
     }
 
     pub fn get_upcoming_meetings(
@@ -375,14 +389,15 @@ impl AppBackend {
         let now_ms = now_unix_ms();
         let from_ms = now_ms.saturating_sub(30 * 60 * 1000);
         let to_ms = now_ms.saturating_add(48 * 3600 * 1000);
-        let conn = lock_or_recover(&self.db);
-        crate::calendar::fetch_upcoming_meetings(
+        let mut meetings = crate::calendar::fetch_upcoming_meetings_unlocked(
             &cal_settings,
-            &conn,
             from_ms,
             to_ms,
             request_access,
-        )
+        )?;
+        let conn = lock_or_recover(&self.db);
+        crate::calendar::attach_cached_briefs(&conn, &mut meetings);
+        Ok(meetings)
     }
 
     pub fn generate_meeting_brief(
@@ -394,14 +409,22 @@ impl AppBackend {
             let _ = self.ensure_managed_llama_running(&mut settings.ai, settings.backend);
         }
         let ai_log_path = self.data_root.join("ai.log");
-        let conn = lock_or_recover(&self.db);
-        crate::calendar::brief::generate_pre_meeting_brief(
-            &conn,
+        let ctx = {
+            let conn = lock_or_recover(&self.db);
+            crate::calendar::brief::collect_brief_context(&conn, &meeting)
+        };
+        let brief = crate::calendar::brief::render_pre_meeting_brief(
             &meeting,
+            &ctx,
             &settings.ai,
             &settings.ui_language,
             Some(&ai_log_path),
-        )
+        )?;
+        {
+            let conn = lock_or_recover(&self.db);
+            crate::calendar::brief::save_cached_brief(&conn, &meeting, &brief, &ctx.related_ids)?;
+        }
+        Ok((brief, ctx.related_ids))
     }
 
     /// Periodically generates pre-meeting briefs for upcoming meetings with attendees.
@@ -710,7 +733,7 @@ impl AppBackend {
         self.batch_cancel.cancel();
         self.analysis_cancel.cancel();
         self.ask_cancel.cancel();
-        self.dictation.stop_ticker.store(true, Ordering::Release);
+        self.shutdown_dictation();
         if let Some(ctx) = self
             .active_recording
             .lock()

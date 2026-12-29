@@ -9,6 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+import type { AnchoredPopoverCoords } from "../../hooks/useFloatingPopover";
 import { getStrings, type UiStrings } from "../../i18n";
 import type {
   AppSettings,
@@ -20,11 +21,7 @@ import type {
 import { IconCheck, IconCpu, IconOpenAi, IconSber, IconSettings } from "../icons";
 import type { SettingsCategory } from "../SettingsModal";
 
-export interface AsrMenuCoords {
-  top: number;
-  left: number;
-  width: number;
-}
+export type AsrMenuCoords = AnchoredPopoverCoords;
 
 export interface LibraryContextMenuState {
   recording: RecordingSummary;
@@ -63,6 +60,21 @@ export function AsrQuickMenu({
   onOpenSettings,
   onClose,
 }: AsrQuickMenuProps) {
+  asrItemRefs.current.length = installedAsrModels.length + 1;
+
+  useEffect(() => {
+    if (!open || !coords) return;
+    const timer = window.setTimeout(() => {
+      const items = asrItemRefs.current.filter(
+        (el): el is HTMLButtonElement => el !== null && !el.disabled,
+      );
+      if (items.length === 0) return;
+      const selected = items.find((el) => el.getAttribute("aria-checked") === "true");
+      (selected ?? items[0])?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [open, coords !== null, asrItemRefs]);
+
   if (!open || !coords) return null;
   return createPortal(
     <div
@@ -72,9 +84,13 @@ export function AsrQuickMenu({
       aria-label={s.asrMenuLabel}
       style={
         {
-          "--quick-menu-top": `${coords.top}px`,
+          "--quick-menu-top":
+            coords.top !== undefined ? `${coords.top}px` : "auto",
+          "--quick-menu-bottom":
+            coords.bottom !== undefined ? `${coords.bottom}px` : "auto",
           "--quick-menu-left": `${coords.left}px`,
           "--quick-menu-width": `${coords.width}px`,
+          maxHeight: `${Math.max(120, coords.maxHeight)}px`,
         } as CSSProperties
       }
     >

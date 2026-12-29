@@ -328,7 +328,6 @@
           <button type="button" class="tour-tab" role="tab" id="tab-recording" aria-selected="false" aria-controls="tour-panel" data-slide="recording" data-i18n="tab_recording">Live Call Capture</button>
           <button type="button" class="tour-tab" role="tab" id="tab-visuals" aria-selected="false" aria-controls="tour-panel" data-slide="visuals" data-i18n="tab_visuals">Screen &amp; Annotations</button>
           <button type="button" class="tour-tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="tour-panel" data-slide="settings" data-i18n="tab_settings">Universal GGUF Engine</button>
-          <button type="button" class="tour-tab" role="tab" id="tab-graph" aria-selected="false" aria-controls="tour-panel" data-slide="graph" data-i18n="tab_graph">Knowledge Graph &amp; AI</button>
         </div>
 
         <div class="tour-panel" id="tour-panel" role="tabpanel" aria-labelledby="tab-hero">
@@ -337,7 +336,6 @@
             <img class="tour-slide" data-slide="recording" src="./assets/recording.webp" width="1024" height="720" decoding="async" alt="Voxi dual-track live recording view with quick screenshot and annotation controls" />
             <img class="tour-slide" data-slide="visuals" src="./assets/visuals.webp" width="1024" height="720" decoding="async" alt="Voxi Screen tab showing annotated screenshots aligned to transcript timestamps and filmstrip" />
             <img class="tour-slide" data-slide="settings" src="./assets/settings.webp" width="1024" height="720" decoding="async" alt="Voxi Universal GGUF Speech Engine settings with 15 curated models and RAM auto-unload" />
-            <img class="tour-slide" data-slide="graph" src="./assets/graph.webp" width="1024" height="720" decoding="async" alt="Interactive Knowledge Graph connecting calls, projects, people, and topics" />
           </div>
           <div class="tour-caption">
             <h3 id="tour-cap-title">Transcript &amp; Playback</h3>
@@ -393,7 +391,7 @@
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
             </div>
             <h3 data-i18n="f5_t">Ask Voxi &amp; Obsidian Export</h3>
-            <p data-i18n-html="f5_d">Instant <code>SQLite FTS5</code> search across spoken transcripts and on-screen OCR, Q&amp;A with clickable <code>[MM:SS]</code> citations, optional Knowledge Graph, and Obsidian notes with embedded screenshots.</p>
+            <p data-i18n-html="f5_d">Instant <code>SQLite FTS5</code> search across spoken transcripts and on-screen OCR, Q&amp;A with clickable <code>[MM:SS]</code> citations, batch archive AI analysis, and Obsidian notes with embedded screenshots.</p>
           </article>
 
           <article class="card">
@@ -609,14 +607,6 @@
           titleRu: "Встроенный движок GGUF",
           descEn: "15 curated SHA-256 verified models (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo), custom .gguf support, and automatic idle RAM/VRAM unloading.",
           descRu: "15 проверенных по SHA-256 моделей (Parakeet v3, GigaAM v4, Qwen3-ASR, Whisper Turbo), загрузка своих .gguf и автовыгрузка из RAM/VRAM."
-        },
-        graph: {
-          altEn: "Interactive Knowledge Graph connecting calls, projects, people, and topics",
-          altRu: "Интерактивный граф знаний, связывающий звонки, проекты, людей и темы",
-          titleEn: "Knowledge Graph & Batch AI",
-          titleRu: "Граф знаний и пакетный ИИ",
-          descEn: "Optional HTML5 Canvas Knowledge Graph connecting calls, people, projects, and topics, alongside batch archive analysis and Obsidian Markdown export.",
-          descRu: "Опциональный граф знаний на HTML5 Canvas, связывающий звонки, людей и проекты, пакетный анализ архива и экспорт в Obsidian."
         }
       };
 
@@ -629,7 +619,7 @@
           cta_github: "View on GitHub", cta_releases: "All Releases",
           stat_models: "Built-in GGUF models", stat_tracks: "Lossless FLAC tracks", stat_diff: "Visual frame diff", stat_bots: "Meeting bots or cloud",
           tour_eyebrow: "Visual Tour", tour_title: "Every call, slide, and insight in one offline workspace", tour_sub: "Zero terminal setup on macOS, Windows, and Linux — just pick a speech model and hit record.",
-          tab_hero: "Transcript & Playback", tab_recording: "Live Call Capture", tab_visuals: "Screen & Annotations", tab_settings: "Universal GGUF Engine", tab_graph: "Knowledge Graph & AI",
+          tab_hero: "Transcript & Playback", tab_recording: "Live Call Capture", tab_visuals: "Screen & Annotations", tab_settings: "Universal GGUF Engine",
           feat_eyebrow: "Capabilities", feat_title: "Private by default, engineered for daily calls", feat_sub: "Audio, screenshots, OCR text, SQLite FTS5 indexes, and local AI summaries never leave your device.",
           f1_t: "Built-in 15-Model GGUF Engine",
           f1_d: 'Ships with <code>transcribe-cpp</code> (Apple Metal on Apple Silicon, CPU everywhere), SHA-256 verified models, custom <code>.gguf</code> loading, and automatic idle RAM/VRAM unloading.',
@@ -640,7 +630,7 @@
           f4_t: "AI Templates, Rules & MCP Server",
           f4_d: 'Editable Markdown templates, keyword-based Project Rules with auto-export, a built-in AI configurator with diff preview, and a local stdio MCP server (<code>Voxi --mcp</code>) for Cursor & Claude Desktop.',
           f5_t: "Ask Voxi & Obsidian Export",
-          f5_d: 'Instant <code>SQLite FTS5</code> search across spoken transcripts and on-screen OCR, Q&A with clickable <code>[MM:SS]</code> citations, optional Knowledge Graph, and Obsidian notes with embedded screenshots.',
+          f5_d: 'Instant <code>SQLite FTS5</code> search across spoken transcripts and on-screen OCR, Q&A with clickable <code>[MM:SS]</code> citations, batch archive AI analysis, and Obsidian notes with embedded screenshots.',
           f6_t: "Global Hotkeys & System Tray",
           f6_d: 'Rebindable shortcuts (<code>⌘⇧0</code> record, <code>⌘⇧9</code> snap, <code>⌘⇧8</code> annotate HUD, <code>⌘⇧7</code> pause capture), autostart, CLI <code>--toggle-recording</code>, and automatic retention cleanup.',
           mod_eyebrow: "Speech Models", mod_title: "Pick the right offline ASR model in one click", mod_sub: "Every downloadable model is checked against pinned SHA-256 hashes — or load any custom .gguf file.",
@@ -681,7 +671,7 @@
           cta_github: "Открыть на GitHub", cta_releases: "Все релизы",
           stat_models: "Встроенных GGUF-моделей", stat_tracks: "FLAC-дорожки без потерь", stat_diff: "Визуальный diff кадра", stat_bots: "Ботов и облака",
           tour_eyebrow: "Обзор интерфейса", tour_title: "Все звонки, слайды и заметки в одном оффлайн-приложении", tour_sub: "Без терминала и Homebrew на macOS, Windows и Linux — выберите модель и нажмите запись.",
-          tab_hero: "Транскрипт и плеер", tab_recording: "Живая запись", tab_visuals: "Скриншоты и аннотации", tab_settings: "Движок GGUF", tab_graph: "Граф знаний и ИИ",
+          tab_hero: "Транскрипт и плеер", tab_recording: "Живая запись", tab_visuals: "Скриншоты и аннотации", tab_settings: "Движок GGUF",
           feat_eyebrow: "Возможности", feat_title: "Приватность по умолчанию, скорость для ежедневных звонков", feat_sub: "Аудио, скриншоты, OCR, индекс SQLite FTS5 и локальные ИИ-саммари не покидают ваше устройство.",
           f1_t: "Встроенный движок GGUF (15 моделей)",
           f1_d: 'В комплекте <code>transcribe-cpp</code> (Apple Metal на Apple Silicon, CPU везде), проверка моделей по SHA-256, загрузка своих <code>.gguf</code> и автовыгрузка из RAM/VRAM при простое.',
@@ -692,7 +682,7 @@
           f4_t: "Шаблоны ИИ, правила и MCP-сервер",
           f4_d: 'Редактируемые Markdown-шаблоны, правила проектов с автоэкспортом, ИИ-конфигуратор с предпросмотром diff и локальный MCP-сервер (<code>Voxi --mcp</code>) для Cursor и Claude Desktop.',
           f5_t: "Ask Voxi и экспорт в Obsidian",
-          f5_d: 'Мгновенный поиск <code>SQLite FTS5</code> по речи и OCR на экране, ответы с кликабельными ссылками <code>[MM:SS]</code>, граф знаний и заметки Obsidian со встроенными скриншотами.',
+          f5_d: 'Мгновенный поиск <code>SQLite FTS5</code> по речи и OCR на экране, ответы с кликабельными ссылками <code>[MM:SS]</code>, пакетный ИИ-анализ архива и заметки Obsidian со встроенными скриншотами.',
           f6_t: "Горячие клавиши и системный трей",
           f6_d: 'Переназначаемые клавиши (<code>⌘⇧0</code> запись, <code>⌘⇧9</code> снимок, <code>⌘⇧8</code> аннотации, <code>⌘⇧7</code> пауза захвата), автозапуск, CLI <code>--toggle-recording</code> и автоочистка старых записей.',
           mod_eyebrow: "Модели речи", mod_title: "Выберите оффлайн-модель ASR в один клик", mod_sub: "Каждая модель проверяется по SHA-256 — или загрузите любой свой файл .gguf.",

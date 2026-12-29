@@ -200,7 +200,10 @@ impl LlamaServerManager {
             let _ = fs::create_dir_all(parent);
         }
         let stderr_cfg = File::create(&log_path)
-            .map(Stdio::from)
+            .map(|f| {
+                crate::storage_io::set_private_file_permissions(&log_path);
+                Stdio::from(f)
+            })
             .unwrap_or_else(|_| Stdio::null());
 
         let port = voxi_whisper::pick_free_port()
@@ -482,18 +485,7 @@ fn is_allowed_llama_host(host: &str) -> bool {
 }
 
 fn llama_download_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("Too many redirects while downloading GGUF model");
-        }
-        let url = attempt.url();
-        let host_ok = url.host_str().is_some_and(is_allowed_llama_host);
-        if url.scheme() == "https" && host_ok {
-            attempt.follow()
-        } else {
-            attempt.error("Blocked redirect to untrusted GGUF host")
-        }
-    })
+    crate::ai::http::https_host_allowlist_redirect_policy(10, "GGUF", is_allowed_llama_host)
 }
 
 fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {

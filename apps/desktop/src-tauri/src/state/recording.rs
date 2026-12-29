@@ -22,7 +22,7 @@ impl AppBackend {
     pub(super) fn acquire_recording_transition(&self) -> Result<ResetFlag<'_>, String> {
         if self
             .recording_starting
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return Err("Recording transition is already in progress".to_owned());
@@ -78,6 +78,9 @@ impl AppBackend {
             .is_some()
         {
             return Err("Wait for current transcription to finish".to_owned());
+        }
+        if self.is_dictation_active() {
+            return Err("Finish or cancel voice dictation before recording".to_owned());
         }
         *self
             .last_error
@@ -549,9 +552,22 @@ impl AppBackend {
 
             match finished {
                 Ok(turns) => {
-                    self.save_transcript_files(&id_str, &default_title, &turns, true)?;
+                    if let Err(err) =
+                        self.save_transcript_files(&id_str, &default_title, &turns, true)
+                    {
+                        let _ = self.update_recording_status(&id_str, "error", Some(&err));
+                        *lock_or_recover(&self.last_error) = Some(err.clone());
+                        self.invalidate_recordings_cache();
+                        self.emit_current();
+                        return Err(err);
+                    }
                     let _ = self.align_recording_screenshots(&id_str, &turns);
-                    self.update_recording_status(&id_str, "ready", None)?;
+                    if let Err(err) = self.update_recording_status(&id_str, "ready", None) {
+                        *lock_or_recover(&self.last_error) = Some(err.clone());
+                        self.invalidate_recordings_cache();
+                        self.emit_current();
+                        return Err(err);
+                    }
                     self.invalidate_recordings_cache();
                     let settings = self
                         .settings
@@ -577,8 +593,8 @@ impl AppBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if self.build_transcribe_options(&settings).is_some() {
-            self.spawn_post_call_transcription(id_str);
+        if let Some(opts) = self.build_transcribe_options(&settings) {
+            self.spawn_post_call_transcription(id_str, opts, settings.ui_language);
         } else {
             *self
                 .processing

@@ -74,10 +74,6 @@
   scrollbar-width: thin;
 }
 
-.model-size-badge {
-  font-variant-numeric: tabular-nums;
-}
-
 .model-select-btn {
   white-space: nowrap;
 }
@@ -216,8 +212,9 @@
 
 .call-detect-banner {
   position: fixed;
+  top: 3.5rem;
   right: 18px;
-  bottom: 18px;
+  bottom: auto;
   z-index: var(--z-quick-menu);
   width: min(360px, calc(100vw - 36px));
   display: flex;
@@ -575,10 +572,6 @@ body.voxi-hud-transparent::after {
   flex: 1;
 }
 
-.speech-error-banner {
-  margin-bottom: 0.5rem;
-}
-
 .quick-annotate-error {
   color: var(--danger);
 }
@@ -604,10 +597,22 @@ body.voxi-hud-transparent::after {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  min-width: 0;
   font-size: 0.8rem;
   color: var(--foreground);
   padding: 0.35rem 0.5rem;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
+}
+
+.dictation-history-item > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.dictation-history-item > button {
+  flex-shrink: 0;
 }
 

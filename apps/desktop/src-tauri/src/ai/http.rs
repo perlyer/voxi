@@ -73,7 +73,7 @@ pub(crate) fn append_ai_log(log_path: Option<&Path>, entry: &str) {
             if let Ok(existing) = fs::read_to_string(path) {
                 let tail: Vec<&str> = existing.lines().rev().take(120).collect();
                 let kept: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-                let _ = fs::write(path, format!("{kept}\n"));
+                let _ = crate::storage_io::write_file_atomic(path, format!("{kept}\n").as_bytes());
             }
         }
     }
@@ -81,7 +81,15 @@ pub(crate) fn append_ai_log(log_path: Option<&Path>, entry: &str) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    if let Ok(mut file) = open_opts.open(path) {
+        crate::storage_io::set_private_file_permissions(path);
         let sanitized = entry.replace(['\r', '\n'], " ");
         let _ = writeln!(file, "[{secs}] {sanitized}");
     }
@@ -164,6 +172,50 @@ struct ModelsListResponse {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: Option<String>,
+}
+
+/// Shared HTTPS-or-localhost URL validator for webhooks, remote ICS feeds, and endpoints.
+pub(crate) fn validate_https_or_local_url(
+    raw: &str,
+    label: &str,
+    allow_credentials: bool,
+) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} URL is empty"));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid {label} URL: {e}"))?;
+    if !allow_credentials && (!parsed.username().is_empty() || parsed.password().is_some()) {
+        return Err(format!("{label} URL must not embed credentials"));
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if crate::ai_types::is_local_url(trimmed) => Ok(parsed),
+        "http" => Err(format!(
+            "{label} URLs must use https:// (http:// is allowed only for localhost)"
+        )),
+        other => Err(format!("Unsupported {label} URL scheme: {other}")),
+    }
+}
+
+/// Shared redirect policy enforcing HTTPS and a host allowlist across up to `max_hops` redirects.
+pub(crate) fn https_host_allowlist_redirect_policy(
+    max_hops: usize,
+    label: &'static str,
+    is_allowed_host: fn(&str) -> bool,
+) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_hops {
+            return attempt.error(format!("Too many redirects while downloading {label}"));
+        }
+        let url = attempt.url();
+        let host_ok = url.host_str().is_some_and(is_allowed_host);
+        if url.scheme() == "https" && host_ok {
+            attempt.follow()
+        } else {
+            attempt.error(format!("Blocked redirect to untrusted {label} host"))
+        }
+    })
 }
 
 pub(super) fn is_safe_ai_redirect(origin: &reqwest::Url, target: &reqwest::Url) -> bool {

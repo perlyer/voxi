@@ -47,6 +47,11 @@ use crate::{
     },
 };
 
+pub(crate) fn request_app_exit(app: &tauri::AppHandle, code: i32) {
+    EXIT_ALLOWED.store(true, Ordering::SeqCst);
+    app.exit(code);
+}
+
 fn start_tray_memory_reaper(app: tauri::AppHandle, backend: Arc<AppBackend>) {
     let weak = Arc::downgrade(&backend);
     tauri::async_runtime::spawn(async move {
@@ -57,7 +62,7 @@ fn start_tray_memory_reaper(app: tauri::AppHandle, backend: Arc<AppBackend>) {
             let Some(backend) = weak.upgrade() else {
                 break;
             };
-            if !backend.snapshot().settings.tray_memory_saver {
+            if !backend.is_tray_memory_saver_enabled() {
                 continue;
             }
             if !backend.is_idle_for_tray_saver() {
@@ -342,7 +347,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_dictation_status,
             commands::get_dictation_history,
             commands::list_people,
-            commands::delete_person,
             commands::re_transcribe,
             commands::analyze_recording,
             commands::run_ai_templates,
@@ -421,10 +425,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     app.run(|handle, event| match event {
         RunEvent::ExitRequested { api, .. } => {
-            if !EXIT_ALLOWED.load(Ordering::Acquire) {
+            if !EXIT_ALLOWED.load(Ordering::SeqCst) {
                 if let Some(backend) = handle.try_state::<Arc<AppBackend>>() {
                     let is_rec = backend.is_recording();
-                    let tray_saver = backend.snapshot().settings.tray_memory_saver;
+                    let tray_saver = backend.is_tray_memory_saver_enabled();
                     if is_rec {
                         api.prevent_exit();
                         quit_gracefully(handle);

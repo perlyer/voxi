@@ -20,7 +20,25 @@ use symphonia::core::{
 const MIN_VALID_SAMPLE_RATE: u32 = 4_000;
 const MAX_VALID_SAMPLE_RATE: u32 = 384_000;
 const MAX_FFMPEG_PCM_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_SYMPHONIA_MONO_SAMPLES: usize = MAX_FFMPEG_PCM_BYTES / std::mem::size_of::<f32>();
+const MAX_IMPORT_DURATION_SECS: u64 = 6 * 3600;
 const FFMPEG_DECODE_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn max_symphonia_mono_samples_for_rate(sample_rate: u32) -> usize {
+    let by_duration = u64::from(sample_rate).saturating_mul(MAX_IMPORT_DURATION_SECS);
+    usize::try_from(by_duration)
+        .unwrap_or(usize::MAX)
+        .min(MAX_SYMPHONIA_MONO_SAMPLES)
+}
+
+fn check_decoded_sample_cap(current: usize, incoming: usize, cap: usize) -> Result<(), String> {
+    if current.saturating_add(incoming) > cap {
+        return Err(format!(
+            "Decoded audio exceeds maximum allowed size ({cap} mono samples)"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct DecodedAudioImport {
@@ -36,7 +54,7 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudioImport, String> {
     match decode_with_symphonia(path) {
         Ok(decoded) => Ok(decoded),
         Err(symphonia_err) => {
-            if !path.is_file() {
+            if !path.is_file() || symphonia_err.contains("exceeds maximum allowed size") {
                 return Err(symphonia_err);
             }
             decode_with_ffmpeg(path, &symphonia_err)
@@ -88,6 +106,7 @@ fn decode_with_symphonia(path: &Path) -> Result<DecodedAudioImport, String> {
 
     let mut mono_samples: Vec<f32> = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let max_mono_samples = max_symphonia_mono_samples_for_rate(sample_rate);
 
     loop {
         let packet = match format.next_packet() {
@@ -114,10 +133,12 @@ fn decode_with_symphonia(path: &Path) -> Result<DecodedAudioImport, String> {
 
         let spec = *decoded.spec();
         let channels = spec.channels.count().max(1);
+        let frames = decoded.frames();
+        check_decoded_sample_cap(mono_samples.len(), frames, max_mono_samples)?;
         let capacity = decoded.capacity() as u64;
 
         let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(capacity, spec));
-        if buf.capacity() < decoded.frames() * channels {
+        if buf.capacity() < frames * channels {
             *buf = SampleBuffer::<f32>::new(capacity, spec);
         }
         buf.copy_interleaved_ref(decoded);
@@ -140,6 +161,7 @@ fn decode_with_symphonia(path: &Path) -> Result<DecodedAudioImport, String> {
 
     let pcm_48k_mono = resample_mono(&mono_samples, sample_rate, 48_000)?;
     let pcm_16k_f32 = resample_mono(&mono_samples, sample_rate, 16_000)?;
+    drop(mono_samples);
     let pcm_16k_i16: Vec<i16> = pcm_16k_f32
         .iter()
         .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
@@ -447,5 +469,20 @@ mod tests {
         slow.args(["-c", "exec sleep 10"]);
         let err = run_command_stdout_bounded(slow, 1024, Duration::from_millis(120)).unwrap_err();
         assert!(matches!(err, Ok(msg) if msg.contains("timed out")));
+    }
+
+    #[test]
+    fn symphonia_sample_cap_bounds_high_rate_and_long_files() {
+        assert_eq!(
+            max_symphonia_mono_samples_for_rate(384_000),
+            MAX_SYMPHONIA_MONO_SAMPLES
+        );
+        assert_eq!(
+            max_symphonia_mono_samples_for_rate(8_000),
+            8_000 * MAX_IMPORT_DURATION_SECS as usize
+        );
+        assert!(check_decoded_sample_cap(100, 50, 150).is_ok());
+        let err = check_decoded_sample_cap(100, 51, 150).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed size"), "got {err}");
     }
 }

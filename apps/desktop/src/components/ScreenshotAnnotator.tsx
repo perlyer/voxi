@@ -1,5 +1,9 @@
 import { AnnotationSvgLayer } from "./annotator/AnnotationSvgLayer";
-import { AnnotatorFooter, AnnotatorZoomControls } from "./annotator/AnnotatorFooter";
+import {
+  AnnotatorFooter,
+  AnnotatorZoomControls,
+  appendScreenshotQueryParam,
+} from "./annotator/AnnotatorFooter";
 import { AnnotatorHeader } from "./annotator/AnnotatorHeader";
 import { AnnotatorToolbar } from "./annotator/AnnotatorToolbar";
 import {
@@ -140,10 +144,14 @@ export function ScreenshotAnnotator({
   const hasPrev = Boolean(navList && currentIndex > 0);
   const hasNext = Boolean(navList && currentIndex >= 0 && currentIndex < navList.length - 1);
 
-  const imgUrl = screenshotImageUrl(
-    audioBaseUrl,
-    conversationId,
-    screenshot.relative_path,
+  const imgUrl = appendScreenshotQueryParam(
+    screenshotImageUrl(
+      audioBaseUrl,
+      conversationId,
+      screenshot.relative_path,
+    ),
+    "raw",
+    "1",
   );
 
   // Full editor reset ONLY when switching to a different screenshot ID.
@@ -559,6 +567,7 @@ export function ScreenshotAnnotator({
             {textDraft && (
               <div
                 className="annotator-text-popover"
+                onPointerDown={(e) => e.stopPropagation()}
                 style={{
                   left: `${Math.min(75, Math.max(2, textDraft.x * 100))}%`,
                   top: `${Math.min(85, Math.max(2, textDraft.y * 100))}%`,
@@ -580,9 +589,11 @@ export function ScreenshotAnnotator({
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
+                      e.stopPropagation();
                       commitTextDraft();
                     } else if (e.key === "Escape") {
                       e.preventDefault();
+                      e.stopPropagation();
                       setTextDraft(null);
                     }
                   }}

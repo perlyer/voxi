@@ -9,7 +9,7 @@ use crate::{
     ai_types::{
         is_local_url, resolve_ai_runtime, AiProvider, AiSettings, APPLE_INTELLIGENCE_SENTINEL,
     },
-    storage_io::format_ymd_utc,
+    storage_io::format_date_iso,
 };
 
 struct RelatedMeetingHit {
@@ -181,7 +181,7 @@ fn find_related_calls(conn: &Connection, meeting: &CalendarMeeting) -> Vec<Relat
         hits.push(RelatedMeetingHit {
             id,
             title,
-            date: format_ymd_utc(created_ms),
+            date: format_date_iso(created_ms),
             summary,
             open_tasks,
             screen_hints,
@@ -268,38 +268,52 @@ fn build_fallback_brief(
     lines.join("\n")
 }
 
-pub fn generate_pre_meeting_brief(
+pub struct PreMeetingBriefContext {
+    hits: Vec<RelatedMeetingHit>,
+    pub related_ids: Vec<String>,
+}
+
+pub fn collect_brief_context(
     conn: &Connection,
     meeting: &CalendarMeeting,
+) -> PreMeetingBriefContext {
+    let hits = find_related_calls(conn, meeting);
+    let related_ids = hits.iter().map(|h| h.id.clone()).collect();
+    PreMeetingBriefContext { hits, related_ids }
+}
+
+pub fn render_pre_meeting_brief(
+    meeting: &CalendarMeeting,
+    ctx: &PreMeetingBriefContext,
     ai_settings: &AiSettings,
     ui_language: &str,
     log_path: Option<&Path>,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<String, String> {
     let is_en = ui_language.eq_ignore_ascii_case("en");
-    let hits = find_related_calls(conn, meeting);
-    let related_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+    let hits = &ctx.hits;
 
     let brief = if ai_settings.provider != AiProvider::Disabled && !hits.is_empty() {
-        let fallback = build_fallback_brief(meeting, &hits, is_en);
+        let fallback = build_fallback_brief(meeting, hits, is_en);
         match resolve_ai_runtime(ai_settings, true, true) {
             Ok(runtime) => {
                 let is_local = runtime.base_url == APPLE_INTELLIGENCE_SENTINEL
                     || is_local_url(&runtime.base_url);
                 let client =
                     build_async_client(Duration::from_secs(if is_local { 90 } else { 45 }))?;
-                let mut ctx = String::new();
-                for hit in &hits {
-                    ctx.push_str(&format!("CALL date={} title=\"{}\"\n", hit.date, hit.title));
+                let mut prompt_ctx = String::new();
+                for hit in hits {
+                    prompt_ctx
+                        .push_str(&format!("CALL date={} title=\"{}\"\n", hit.date, hit.title));
                     if !hit.summary.trim().is_empty() {
-                        ctx.push_str(&format!("Summary: {}\n", hit.summary.trim()));
+                        prompt_ctx.push_str(&format!("Summary: {}\n", hit.summary.trim()));
                     }
                     for t in &hit.open_tasks {
-                        ctx.push_str(&format!("Open task: {t}\n"));
+                        prompt_ctx.push_str(&format!("Open task: {t}\n"));
                     }
                     for sc in &hit.screen_hints {
-                        ctx.push_str(&format!("Screen: {sc}\n"));
+                        prompt_ctx.push_str(&format!("Screen: {sc}\n"));
                     }
-                    ctx.push('\n');
+                    prompt_ctx.push('\n');
                 }
                 let system = if is_en {
                     "Create a crisp 1-screen pre-meeting brief in Markdown with 3 sections: 1) Last meeting context, 2) Open promises/tasks, 3) Suggested questions for today. Stick strictly to facts provided."
@@ -307,7 +321,7 @@ pub fn generate_pre_meeting_brief(
                     "Составь лаконичный бриф на один экран в Markdown с 3 разделами: 1) Контекст последней встречи, 2) Открытые обещания и задачи, 3) Что стоит уточнить сегодня. Используй только факты из контекста."
                 };
                 let user = format!(
-                    "Upcoming meeting: {}\nAttendees: {}\n\nPast calls:\n{ctx}",
+                    "Upcoming meeting: {}\nAttendees: {}\n\nPast calls:\n{prompt_ctx}",
                     meeting.title,
                     meeting
                         .attendees
@@ -343,10 +357,18 @@ pub fn generate_pre_meeting_brief(
             Err(_) => fallback,
         }
     } else {
-        build_fallback_brief(meeting, &hits, is_en)
+        build_fallback_brief(meeting, hits, is_en)
     };
+    Ok(brief)
+}
 
-    let related_json = serde_json::to_string(&related_ids).unwrap_or_else(|_| "[]".to_owned());
+pub fn save_cached_brief(
+    conn: &Connection,
+    meeting: &CalendarMeeting,
+    brief: &str,
+    related_ids: &[String],
+) -> Result<(), String> {
+    let related_json = serde_json::to_string(related_ids).unwrap_or_else(|_| "[]".to_owned());
     let now_ms = crate::storage_io::now_unix_ms();
     conn.execute(
         "INSERT OR REPLACE INTO calendar_briefs (event_uid, event_title, start_ms, brief_markdown, related_ids_json, generated_at_ms)
@@ -361,6 +383,19 @@ pub fn generate_pre_meeting_brief(
         ],
     )
     .map_err(|e| format!("Save calendar brief: {e}"))?;
+    Ok(())
+}
 
-    Ok((brief, related_ids))
+#[cfg(test)]
+pub fn generate_pre_meeting_brief(
+    conn: &Connection,
+    meeting: &CalendarMeeting,
+    ai_settings: &AiSettings,
+    ui_language: &str,
+    log_path: Option<&Path>,
+) -> Result<(String, Vec<String>), String> {
+    let ctx = collect_brief_context(conn, meeting);
+    let brief = render_pre_meeting_brief(meeting, &ctx, ai_settings, ui_language, log_path)?;
+    save_cached_brief(conn, meeting, &brief, &ctx.related_ids)?;
+    Ok((brief, ctx.related_ids))
 }

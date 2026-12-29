@@ -6,8 +6,8 @@ pub(crate) fn strip_think_tags_preserving_edges(raw: &str) -> String {
         let lower = text.to_ascii_lowercase();
         lower.contains("<think>") || lower.contains("<thought>")
     };
-    strip_tag_block_empty(&mut text, "<think>", "</think>");
-    strip_tag_block_empty(&mut text, "<thought>", "</thought>");
+    strip_tag_block(&mut text, "<think>", "</think>", "");
+    strip_tag_block(&mut text, "<thought>", "</thought>", "");
     if had_tag {
         text.trim_start_matches(['\r', '\n']).to_owned()
     } else {
@@ -100,7 +100,12 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
     }
 }
 
-pub(super) fn strip_tag_block(text: &mut String, open_tag: &str, close_tag: &str) {
+pub(super) fn strip_tag_block(
+    text: &mut String,
+    open_tag: &str,
+    close_tag: &str,
+    replacement: &str,
+) {
     loop {
         let lower = text.to_ascii_lowercase();
         let Some(start) = lower.find(open_tag) else {
@@ -108,23 +113,7 @@ pub(super) fn strip_tag_block(text: &mut String, open_tag: &str, close_tag: &str
         };
         if let Some(rel_end) = lower[start..].find(close_tag) {
             let end = start + rel_end + close_tag.len();
-            text.replace_range(start..end, " ");
-        } else {
-            text.truncate(start);
-            break;
-        }
-    }
-}
-
-pub(super) fn strip_tag_block_empty(text: &mut String, open_tag: &str, close_tag: &str) {
-    loop {
-        let lower = text.to_ascii_lowercase();
-        let Some(start) = lower.find(open_tag) else {
-            break;
-        };
-        if let Some(rel_end) = lower[start..].find(close_tag) {
-            let end = start + rel_end + close_tag.len();
-            text.replace_range(start..end, "");
+            text.replace_range(start..end, replacement);
         } else {
             text.truncate(start);
             break;
@@ -134,8 +123,8 @@ pub(super) fn strip_tag_block_empty(text: &mut String, open_tag: &str, close_tag
 
 pub(super) fn strip_think_and_fences(raw: &str) -> String {
     let mut text = raw.to_owned();
-    strip_tag_block(&mut text, "<think>", "</think>");
-    strip_tag_block(&mut text, "<thought>", "</thought>");
+    strip_tag_block(&mut text, "<think>", "</think>", " ");
+    strip_tag_block(&mut text, "<thought>", "</thought>", " ");
     let trimmed = text.trim();
 
     let mut search_from = 0_usize;

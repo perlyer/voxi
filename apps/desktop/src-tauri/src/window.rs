@@ -1,6 +1,9 @@
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -258,6 +261,83 @@ pub fn spawn_dictation_hud_window(app: &AppHandle, position: &str) -> Result<(),
     Ok(())
 }
 
+static DICTATION_HUD_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn bump_dictation_hud_generation() -> u64 {
+    DICTATION_HUD_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn should_auto_hide_dictation_hud(
+    expected_gen: u64,
+    current_gen: u64,
+    phase: crate::state::DictationPhase,
+) -> bool {
+    current_gen == expected_gen
+        && matches!(
+            phase,
+            crate::state::DictationPhase::Idle
+                | crate::state::DictationPhase::Done
+                | crate::state::DictationPhase::Error
+        )
+}
+
+pub(crate) async fn run_toggle_dictation_with_hud(
+    app: &AppHandle,
+    backend: &Arc<crate::state::AppBackend>,
+) -> Result<crate::state::DictationStatusView, String> {
+    let hud_pos = backend.dictation_hud_position();
+    bump_dictation_hud_generation();
+    match backend.toggle_dictation().await {
+        Ok(st) => {
+            if st.phase == crate::state::DictationPhase::Idle {
+                bump_dictation_hud_generation();
+                hide_dictation_hud_window(app);
+                return Ok(st);
+            }
+            let hide_gen = bump_dictation_hud_generation();
+            let _ = spawn_dictation_hud_window(app, &hud_pos);
+            let delay_ms = match st.phase {
+                crate::state::DictationPhase::Done => Some(1_100_u64),
+                crate::state::DictationPhase::Error => Some(2_500_u64),
+                _ => None,
+            };
+            if let Some(ms) = delay_ms {
+                let h = app.clone();
+                let b = Arc::clone(backend);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    if should_auto_hide_dictation_hud(
+                        hide_gen,
+                        DICTATION_HUD_GEN.load(Ordering::Acquire),
+                        b.dictation_status().phase,
+                    ) {
+                        hide_dictation_hud_window(&h);
+                    }
+                });
+            }
+            Ok(st)
+        }
+        Err(err) => {
+            backend.emit_dictation_error(err.clone());
+            let hide_gen = bump_dictation_hud_generation();
+            let _ = spawn_dictation_hud_window(app, &hud_pos);
+            let h = app.clone();
+            let b = Arc::clone(backend);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+                if should_auto_hide_dictation_hud(
+                    hide_gen,
+                    DICTATION_HUD_GEN.load(Ordering::Acquire),
+                    b.dictation_status().phase,
+                ) {
+                    hide_dictation_hud_window(&h);
+                }
+            });
+            Err(err)
+        }
+    }
+}
+
 pub fn hide_dictation_hud_window(app: &AppHandle) {
     if let Some(existing) = app.get_webview_window("dictation-hud") {
         let _ = existing.hide();
@@ -270,5 +350,29 @@ pub fn sync_autostart(app: &AppHandle, enabled: bool) {
         let _ = autostart.enable();
     } else {
         let _ = autostart.disable();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::DictationPhase;
+
+    #[test]
+    fn dictation_hud_auto_hide_guard_rejects_stale_gen_and_active_phases() {
+        assert!(should_auto_hide_dictation_hud(5, 5, DictationPhase::Done));
+        assert!(should_auto_hide_dictation_hud(5, 5, DictationPhase::Error));
+        assert!(should_auto_hide_dictation_hud(5, 5, DictationPhase::Idle));
+        assert!(!should_auto_hide_dictation_hud(5, 6, DictationPhase::Done));
+        assert!(!should_auto_hide_dictation_hud(
+            5,
+            5,
+            DictationPhase::Recording
+        ));
+        assert!(!should_auto_hide_dictation_hud(
+            5,
+            5,
+            DictationPhase::Transcribing
+        ));
     }
 }

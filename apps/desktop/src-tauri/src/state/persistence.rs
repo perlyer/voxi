@@ -296,13 +296,6 @@ impl AppBackend {
         out
     }
 
-    pub fn delete_person(&self, name: &str) -> Result<(), String> {
-        let conn = lock_or_recover(&self.db);
-        conn.execute("DELETE FROM people WHERE name = ?1", params![name.trim()])
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_webhook_payload(
         &self,
@@ -348,7 +341,7 @@ impl AppBackend {
             event: event.to_owned(),
             conversation_id: id.to_owned(),
             title: title.to_owned(),
-            created_at: crate::storage_io::format_ymd_utc(created_at_ms),
+            created_at: crate::storage_io::format_date_iso(created_at_ms),
             created_at_ms,
             duration_ms,
             project,
@@ -642,6 +635,9 @@ impl AppBackend {
             .is_some()
         {
             return Err("Wait for transcription to finish before cleaning storage".to_owned());
+        }
+        if self.is_dictation_active() {
+            return Err("Wait for voice dictation to finish before cleaning storage".to_owned());
         }
         if self
             .download_progress

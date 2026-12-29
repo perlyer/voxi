@@ -107,16 +107,27 @@ impl SessionHandles {
         self.running.store(false, Ordering::Release);
     }
 
+    pub fn stop_and_join(&self, threads: &mut Vec<JoinHandle<()>>) {
+        self.stop();
+        let handles = std::mem::take(threads);
+        if !handles.is_empty() {
+            join_threads_bounded(handles, DEFAULT_THREAD_JOIN_TIMEOUT);
+        }
+    }
+
     pub fn levels(&self) -> CaptureLevels {
         CaptureLevels {
             system_rms: load_level(&self.system_level),
             microphone_rms: load_level(&self.microphone_level),
         }
     }
+}
 
-    pub fn running_flag(&self) -> &Arc<AtomicBool> {
-        &self.running
-    }
+/// Trims an optional microphone device identifier, treating empty/whitespace values as `None`.
+pub fn normalize_device_id(device_id: Option<String>) -> Option<String> {
+    device_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

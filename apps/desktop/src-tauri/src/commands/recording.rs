@@ -172,39 +172,7 @@ pub async fn toggle_dictation(
     app: AppHandle,
     backend: Backend<'_>,
 ) -> Result<crate::state::DictationStatusView, String> {
-    let hud_pos = backend.snapshot().settings.dictation_hud_position;
-    match backend.toggle_dictation().await {
-        Ok(st) => {
-            if st.phase == crate::state::DictationPhase::Idle {
-                crate::window::hide_dictation_hud_window(&app);
-                return Ok(st);
-            }
-            let _ = crate::window::spawn_dictation_hud_window(&app, &hud_pos);
-            let delay_ms = match st.phase {
-                crate::state::DictationPhase::Done => Some(1_100_u64),
-                crate::state::DictationPhase::Error => Some(2_500_u64),
-                _ => None,
-            };
-            if let Some(ms) = delay_ms {
-                let h = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                    crate::window::hide_dictation_hud_window(&h);
-                });
-            }
-            Ok(st)
-        }
-        Err(err) => {
-            backend.emit_dictation_error(err.clone());
-            let _ = crate::window::spawn_dictation_hud_window(&app, &hud_pos);
-            let h = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
-                crate::window::hide_dictation_hud_window(&h);
-            });
-            Err(err)
-        }
-    }
+    crate::window::run_toggle_dictation_with_hud(&app, backend.inner()).await
 }
 
 #[tauri::command]
@@ -212,6 +180,7 @@ pub async fn cancel_dictation(
     app: AppHandle,
     backend: Backend<'_>,
 ) -> Result<crate::state::DictationStatusView, String> {
+    crate::window::bump_dictation_hud_generation();
     let st = backend.cancel_dictation().await;
     crate::window::hide_dictation_hud_window(&app);
     Ok(st)

@@ -52,7 +52,7 @@ export function writeUiLanguage(lang: string): void {
   }
 }
 
-export function readOnboardingDone(): boolean {
+function readOnboardingDone(): boolean {
   try {
     return window.localStorage.getItem(ONBOARDING_DONE_KEY) === "1";
   } catch {

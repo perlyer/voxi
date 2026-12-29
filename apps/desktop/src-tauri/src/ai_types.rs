@@ -157,115 +157,30 @@ impl Default for AiTemplate {
     }
 }
 
+const DEFAULT_AI_TEMPLATES_JSON: &str = include_str!("../../src/models/defaultAiTemplates.json");
+
+#[derive(Default, Deserialize)]
+struct DefaultAiTemplatesBundle {
+    en: Vec<AiTemplate>,
+    ru: Vec<AiTemplate>,
+}
+
+fn default_ai_templates_bundle() -> &'static DefaultAiTemplatesBundle {
+    static BUNDLE: std::sync::OnceLock<DefaultAiTemplatesBundle> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| serde_json::from_str(DEFAULT_AI_TEMPLATES_JSON).unwrap_or_default())
+}
+
 pub fn default_ai_templates() -> Vec<AiTemplate> {
     default_ai_templates_for_lang("ru")
 }
 
 pub fn default_ai_templates_for_lang(ui_language: &str) -> Vec<AiTemplate> {
+    let bundle = default_ai_templates_bundle();
     if ui_language.eq_ignore_ascii_case("en") {
-        return vec![
-            AiTemplate {
-                id: "summary".to_owned(),
-                name: "Meeting Summary".to_owned(),
-                filename: "summary.md".to_owned(),
-                prompt: "Write a structured Markdown meeting summary in the language of the conversation:\n\
-## Overview\n\
-2–4 sentences covering the core topic and outcome.\n\n\
-## Key Decisions\n\
-- Concise bullets with concrete agreements and [MM:SS] timestamps.\n\n\
-## Important Details\n\
-- Main topics, arguments, and constraints with [MM:SS] timestamps.\n\n\
-## Open Questions\n\
-- What remains unresolved or needs follow-up.\n\n\
-Be concise and never invent facts absent from the transcript."
-                    .to_owned(),
-                run_by_default: true,
-            },
-            AiTemplate {
-                id: "tasks".to_owned(),
-                name: "Task List".to_owned(),
-                filename: "tasks.md".to_owned(),
-                prompt: "Extract all concrete tasks, edits, and action items from the conversation as a Markdown checklist in the language of the conversation.\n\
-Group by sections:\n\
-## Next Actions\n\
-- [ ] **[Owner, if mentioned]** Concrete task — brief context [MM:SS]\n\n\
-## Backlog / Later\n\
-- [ ] ...\n\n\
-## Waiting On / Dependencies\n\
-- Who or what is blocking progress.\n\n\
-Include only tasks actually discussed, with zero fluff."
-                    .to_owned(),
-                run_by_default: true,
-            },
-            AiTemplate {
-                id: "roadmap".to_owned(),
-                name: "Roadmap / Plan".to_owned(),
-                filename: "roadmap.md".to_owned(),
-                prompt: "Compile a product roadmap and execution plan from this meeting in Markdown in the language of the conversation:\n\
-## Features & Improvements\n\
-- Planned product or UI changes with [MM:SS] timestamps.\n\n\
-## Bugs & Tech Debt\n\
-- Broken areas or refactoring items mentioned.\n\n\
-## Ideas & Hypotheses\n\
-- Future explorations or experiments to validate.\n\n\
-## Next Milestone\n\
-- What we are aiming to reach by the next sync."
-                    .to_owned(),
-                run_by_default: false,
-            },
-        ];
+        bundle.en.clone()
+    } else {
+        bundle.ru.clone()
     }
-    vec![
-        AiTemplate {
-            id: "summary".to_owned(),
-            name: "Саммари встречи".to_owned(),
-            filename: "summary.md".to_owned(),
-            prompt: "Сделай структурированное саммари созвона в Markdown на языке разговора:\n\
-## Суть встречи\n\
-2–4 предложения о главном.\n\n\
-## Ключевые решения\n\
-- Короткие пункты с конкретными договорённостями и таймкодами [MM:SS].\n\n\
-## Важные темы и детали\n\
-- Основные обсуждённые вопросы, аргументы и ограничения с таймкодами [MM:SS].\n\n\
-## Открытые вопросы\n\
-- Что осталось решить или уточнить на следующей встрече.\n\n\
-Пиши без воды и не выдумывай факты, которых не было в транскрипте."
-                .to_owned(),
-            run_by_default: true,
-        },
-        AiTemplate {
-            id: "tasks".to_owned(),
-            name: "Таск-лист".to_owned(),
-            filename: "tasks.md".to_owned(),
-            prompt: "Извлеки все конкретные задачи, правки и action items из разговора в формате Markdown чек-листа на языке разговора.\n\
-Сгруппируй по блокам:\n\
-## Ближайшие задачи\n\
-- [ ] **[Ответственный, если назван]** Конкретная задача — краткий контекст [MM:SS]\n\n\
-## В бэклог / Позже\n\
-- [ ] ...\n\n\
-## Ожидания / Зависимости\n\
-- Кого или чего ждём.\n\n\
-Добавляй только реально прозвучавшие задачи, без общих фраз."
-                .to_owned(),
-            run_by_default: true,
-        },
-        AiTemplate {
-            id: "roadmap".to_owned(),
-            name: "Roadmap / План".to_owned(),
-            filename: "roadmap.md".to_owned(),
-            prompt: "Собери продуктовый roadmap и план доработок по итогам встречи в Markdown на языке разговора:\n\
-## Фичи и улучшения\n\
-- Что решили добавить или изменить в продукте/интерфейсе с таймкодами [MM:SS].\n\n\
-## Баги и техдолг\n\
-- Что сломано или требует рефакторинга.\n\n\
-## Идеи и гипотезы\n\
-- Что обсудили на будущее / требует проверки.\n\n\
-## Следующий шаг / Веха\n\
-- К чему идём к следующему созвону."
-                .to_owned(),
-            run_by_default: false,
-        },
-    ]
 }
 
 pub fn is_untouched_default_templates(templates: &[AiTemplate]) -> bool {
@@ -694,4 +609,38 @@ pub fn is_placeholder_entity_name(raw: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_default_ai_templates_parse_and_have_ru_en_parity() {
+        let parsed: DefaultAiTemplatesBundle = serde_json::from_str(DEFAULT_AI_TEMPLATES_JSON)
+            .expect("defaultAiTemplates.json must be valid JSON");
+        assert!(!parsed.en.is_empty());
+        assert_eq!(parsed.en.len(), parsed.ru.len());
+
+        let ru = default_ai_templates_for_lang("ru");
+        let en = default_ai_templates_for_lang("en");
+        assert_eq!(ru, parsed.ru);
+        assert_eq!(en, parsed.en);
+        for (r, e) in ru.iter().zip(en.iter()) {
+            assert_eq!(r.id, e.id);
+            assert_eq!(r.filename, e.filename);
+            assert_eq!(r.run_by_default, e.run_by_default);
+            assert!(!r.name.trim().is_empty());
+            assert!(!e.name.trim().is_empty());
+            assert!(!r.prompt.trim().is_empty());
+            assert!(!e.prompt.trim().is_empty());
+        }
+        assert!(is_untouched_default_templates(&[]));
+        assert!(is_untouched_default_templates(&ru));
+        assert!(is_untouched_default_templates(&en));
+
+        let mut modified = ru.clone();
+        modified[0].prompt.push('!');
+        assert!(!is_untouched_default_templates(&modified));
+    }
 }

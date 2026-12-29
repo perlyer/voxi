@@ -19,10 +19,21 @@ fn platform_ocr(image_bytes: &[u8]) -> Result<Option<String>, String> {
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn wait_child_stdout_with_timeout(
     mut child: std::process::Child,
+    stdin_bytes: Option<Vec<u8>>,
     timeout: std::time::Duration,
 ) -> Option<Vec<u8>> {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::time::Instant;
+
+    let stdin_writer = child
+        .stdin
+        .take()
+        .zip(stdin_bytes)
+        .map(|(mut pipe, bytes)| {
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            })
+        });
 
     let stdout_pipe = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
@@ -35,6 +46,9 @@ fn wait_child_stdout_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                if let Some(writer) = stdin_writer {
+                    let _ = writer.join();
+                }
                 let bytes = reader.join().unwrap_or_default();
                 return status.success().then_some(bytes);
             }
@@ -42,7 +56,8 @@ fn wait_child_stdout_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    // Detach reader: a grandchild process may still hold stdout open.
+                    // Detach reader/writer: a grandchild process may still hold pipes open.
+                    drop(stdin_writer);
                     drop(reader);
                     return None;
                 }
@@ -51,6 +66,7 @@ fn wait_child_stdout_with_timeout(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(stdin_writer);
                 drop(reader);
                 return None;
             }
@@ -60,20 +76,20 @@ fn wait_child_stdout_with_timeout(
 
 #[cfg(target_os = "linux")]
 fn run_tesseract(image_bytes: &[u8], lang: &str) -> Option<String> {
-    use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("tesseract")
+    let child = Command::new("tesseract")
         .args(["stdin", "stdout", "-l", lang])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(image_bytes);
-    }
-    let stdout = wait_child_stdout_with_timeout(child, std::time::Duration::from_secs(15))?;
+    let stdout = wait_child_stdout_with_timeout(
+        child,
+        Some(image_bytes.to_vec()),
+        std::time::Duration::from_secs(15),
+    )?;
     Some(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
@@ -114,17 +130,24 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let out = wait_child_stdout_with_timeout(fast, Duration::from_secs(2)).unwrap();
+        let out = wait_child_stdout_with_timeout(fast, None, Duration::from_secs(2)).unwrap();
         assert_eq!(out, b"hello");
 
         let slow = Command::new("sh")
             .args(["-c", "exec sleep 10"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let started = Instant::now();
-        assert!(wait_child_stdout_with_timeout(slow, Duration::from_millis(120)).is_none());
+        // Large stdin payload (> OS pipe buffer) must not block the timeout enforcement.
+        assert!(wait_child_stdout_with_timeout(
+            slow,
+            Some(vec![0xAB; 512 * 1024]),
+            Duration::from_millis(120),
+        )
+        .is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

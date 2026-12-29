@@ -130,6 +130,12 @@ mark.turn-mark {
   opacity: 1;
 }
 
+@media (hover: none), (max-width: 640px) {
+  .turn-copy-btn {
+    opacity: 0.72;
+  }
+}
+
 .turn-copy-btn:hover {
   color: var(--foreground);
   border-color: var(--line);

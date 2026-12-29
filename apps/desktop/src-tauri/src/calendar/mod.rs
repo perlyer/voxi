@@ -46,9 +46,14 @@ pub fn load_cached_brief(conn: &Connection, event_uid: &str) -> Option<String> {
     .filter(|s| !s.trim().is_empty())
 }
 
-pub fn fetch_upcoming_meetings(
+pub fn attach_cached_briefs(conn: &Connection, meetings: &mut [CalendarMeeting]) {
+    for meeting in meetings {
+        meeting.brief_markdown = load_cached_brief(conn, &meeting.uid);
+    }
+}
+
+pub fn fetch_upcoming_meetings_unlocked(
     settings: &CalendarSettings,
-    conn: &Connection,
     from_ms: i64,
     to_ms: i64,
     request_access: bool,
@@ -104,10 +109,6 @@ pub fn fetch_upcoming_meetings(
     let mut seen: HashSet<(String, i64)> = HashSet::new();
     merged.retain(|m| seen.insert((m.uid.clone(), m.start_ms)));
     merged.sort_by_key(|m| m.start_ms);
-
-    for meeting in &mut merged {
-        meeting.brief_markdown = load_cached_brief(conn, &meeting.uid);
-    }
 
     if merged.is_empty() {
         if let Some(err) = first_err {

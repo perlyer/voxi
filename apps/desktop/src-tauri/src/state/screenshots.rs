@@ -138,10 +138,21 @@ impl AppBackend {
             return Err("Screenshot not found".to_owned());
         };
         let redactions_changed = entry.annotations.has_redaction() || annotations.has_redaction();
-        entry.annotations = annotations;
-        entry.caption = caption
+        let redactions_added_or_edited =
+            redactions_added_or_modified(&entry.annotations, &annotations);
+        let prev_caption = entry.caption.clone();
+        let incoming_caption = caption
             .map(|c| c.trim().to_owned())
             .filter(|c| !c.is_empty());
+        entry.annotations = annotations;
+        // Clear stale pre-redaction VLM caption when redactions are newly added/modified
+        // and the caller sent back the unchanged previous caption, while preserving
+        // a newly edited user caption.
+        entry.caption = if redactions_added_or_edited && incoming_caption == prev_caption {
+            None
+        } else {
+            incoming_caption
+        };
         entry.pinned = true;
         if entry.status != ScreenshotStatus::Promoted {
             self.promote_entry_file(&conversation_id, entry)?;
@@ -339,6 +350,11 @@ impl AppBackend {
         }
         let mut fresh_entries = self.load_screenshots(&conversation_id);
         if let Some(target) = fresh_entries.iter_mut().find(|s| s.id == screenshot_id) {
+            if target.annotations != entry.annotations {
+                // Annotations (including redactions) changed while VLM I/O was in flight;
+                // discard stale caption rather than overwriting post-redaction metadata.
+                return Ok(self.emit_current());
+            }
             target.caption = Some(description);
             target.pinned = true;
             if target.status != ScreenshotStatus::Promoted {
@@ -654,5 +670,154 @@ pub(super) fn spool_frame_to_entry(
         ocr_text: None,
         linked_turn_index: None,
         annotations: frame.annotations.clone(),
+    }
+}
+
+fn redaction_items(annotations: &AnnotationsV1) -> Vec<&voxi_domain::AnnotationItem> {
+    annotations
+        .items
+        .iter()
+        .filter(|item| matches!(item, voxi_domain::AnnotationItem::Redact { .. }))
+        .collect()
+}
+
+fn redactions_added_or_modified(prev: &AnnotationsV1, next: &AnnotationsV1) -> bool {
+    let next_redacts = redaction_items(next);
+    if next_redacts.is_empty() {
+        return false;
+    }
+    redaction_items(prev) != next_redacts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voxi_domain::{AnnotationItem, RedactStyle, ScreenshotTrigger};
+
+    #[test]
+    fn redactions_clear_stale_caption_but_keep_explicit_new_user_caption() {
+        let dir = std::env::temp_dir().join(format!(
+            "voxi-screenshot-redact-caption-test-{}",
+            ConversationId::new()
+        ));
+        let backend = AppBackend::open(dir.clone(), Arc::new(NullEmitter)).unwrap();
+        let conv_id = ConversationId::new();
+        let id_str = conv_id.to_string();
+        let shots_dir = backend.recording_dir(&id_str).join("screenshots");
+        fs::create_dir_all(&shots_dir).unwrap();
+        fs::write(shots_dir.join("shot-1.jpg"), b"not-a-jpeg").unwrap();
+        backend
+            .upsert_recording_row(
+                &id_str,
+                "Call",
+                1_700_000_000_000,
+                10_000,
+                "ready",
+                10,
+                None,
+            )
+            .unwrap();
+
+        let entry = ScreenshotEntry {
+            id: "shot-1".to_owned(),
+            timestamp_ms: 1_000,
+            end_timestamp_ms: 2_000,
+            intervals: Vec::new(),
+            relative_path: "screenshots/shot-1.jpg".to_owned(),
+            filmstrip_path: None,
+            width: 100,
+            height: 100,
+            app_name: Some("Browser".to_owned()),
+            window_title: Some("Secrets".to_owned()),
+            trigger: ScreenshotTrigger::Manual,
+            status: ScreenshotStatus::Promoted,
+            score_bps: 10_000,
+            pinned: true,
+            caption: Some("Shows API key sk-secret-123".to_owned()),
+            ocr_text: Some("sk-secret-123".to_owned()),
+            linked_turn_index: None,
+            annotations: AnnotationsV1::default(),
+        };
+        backend
+            .save_screenshots_doc(&id_str, &ScreenshotsV1::new(conv_id, vec![entry]))
+            .unwrap();
+
+        // Adding a redaction while sending back the pre-filled stale caption clears both caption and stale OCR.
+        let redacted = AnnotationsV1 {
+            schema_version: 1,
+            items: vec![AnnotationItem::Redact {
+                id: "r1".to_owned(),
+                x: 0.1,
+                y: 0.1,
+                w: 0.5,
+                h: 0.2,
+                style: RedactStyle::Solid,
+            }],
+        };
+        backend
+            .update_screenshot_annotations(
+                id_str.clone(),
+                "shot-1".to_owned(),
+                redacted.clone(),
+                Some("Shows API key sk-secret-123".to_owned()),
+            )
+            .unwrap();
+        let after_redact = backend.load_screenshots(&id_str);
+        assert_eq!(after_redact[0].caption, None);
+        assert_eq!(after_redact[0].ocr_text, None);
+
+        // User adds an explicit safe caption alongside an edited redaction -> preserved.
+        let redacted_v2 = AnnotationsV1 {
+            schema_version: 1,
+            items: vec![AnnotationItem::Redact {
+                id: "r1".to_owned(),
+                x: 0.1,
+                y: 0.1,
+                w: 0.6,
+                h: 0.2,
+                style: RedactStyle::Pixelate,
+            }],
+        };
+        backend
+            .update_screenshot_annotations(
+                id_str.clone(),
+                "shot-1".to_owned(),
+                redacted_v2.clone(),
+                Some("Sanitized settings screen".to_owned()),
+            )
+            .unwrap();
+        let after_user_caption = backend.load_screenshots(&id_str);
+        assert_eq!(
+            after_user_caption[0].caption.as_deref(),
+            Some("Sanitized settings screen")
+        );
+
+        // Adding a non-redaction annotation while redactions are unchanged keeps the caption.
+        let mut with_arrow = redacted_v2;
+        with_arrow.items.push(AnnotationItem::Arrow {
+            id: "a1".to_owned(),
+            x1: 0.2,
+            y1: 0.2,
+            x2: 0.4,
+            y2: 0.4,
+            color: "#ff6b00".to_owned(),
+            stroke_width: 2.0,
+        });
+        backend
+            .update_screenshot_annotations(
+                id_str.clone(),
+                "shot-1".to_owned(),
+                with_arrow,
+                Some("Sanitized settings screen".to_owned()),
+            )
+            .unwrap();
+        let after_arrow = backend.load_screenshots(&id_str);
+        assert_eq!(
+            after_arrow[0].caption.as_deref(),
+            Some("Sanitized settings screen")
+        );
+
+        backend.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

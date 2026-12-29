@@ -45,12 +45,12 @@ impl AppBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if self.build_transcribe_options(&settings).is_none() {
+        let Some(opts) = self.build_transcribe_options(&settings) else {
             return Err(
                 "Whisper engine or selected model is not ready. Open Settings to configure."
                     .to_owned(),
             );
-        }
+        };
         {
             let mut proc_slot = self
                 .processing
@@ -76,21 +76,23 @@ impl AppBackend {
             .selected_id
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(conversation_id.clone());
-        self.update_recording_status(&conversation_id, "processing", None)?;
+        if let Err(err) = self.update_recording_status(&conversation_id, "processing", None) {
+            *lock_or_recover(&self.processing) = None;
+            *lock_or_recover(&self.last_error) = Some(err.clone());
+            self.emit_current();
+            return Err(err);
+        }
         self.invalidate_recordings_cache();
-        self.spawn_post_call_transcription(conversation_id);
+        self.spawn_post_call_transcription(conversation_id, opts, settings.ui_language);
         Ok(self.emit_current())
     }
 
-    pub(super) fn spawn_post_call_transcription(self: &Arc<Self>, conversation_id: String) {
-        let settings = self
-            .settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(mut options) = self.build_transcribe_options(&settings) else {
-            return;
-        };
+    pub(super) fn spawn_post_call_transcription(
+        self: &Arc<Self>,
+        conversation_id: String,
+        mut options: TranscribeOptions,
+        ui_lang: String,
+    ) {
         for att in self.load_attendees(&conversation_id) {
             let name = att.name.trim();
             if !name.is_empty()
@@ -103,7 +105,6 @@ impl AppBackend {
             }
         }
 
-        let ui_lang = settings.ui_language.clone();
         *self
             .processing
             .lock()
@@ -121,6 +122,33 @@ impl AppBackend {
 
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
+            struct PostCallProcessingGuard {
+                backend: Arc<AppBackend>,
+                conversation_id: String,
+                cleared: bool,
+            }
+            impl Drop for PostCallProcessingGuard {
+                fn drop(&mut self) {
+                    if !self.cleared {
+                        *lock_or_recover(&self.backend.processing) = None;
+                        let msg = "Transcription worker terminated unexpectedly".to_owned();
+                        let _ = self.backend.update_recording_status(
+                            &self.conversation_id,
+                            "error",
+                            Some(&msg),
+                        );
+                        *lock_or_recover(&self.backend.last_error) = Some(msg);
+                        self.backend.invalidate_recordings_cache();
+                        self.backend.emit_current();
+                    }
+                }
+            }
+
+            let mut guard = PostCallProcessingGuard {
+                backend: Arc::clone(&this),
+                conversation_id: conversation_id.clone(),
+                cleared: false,
+            };
             let rec_dir = this.recording_dir(&conversation_id);
             let mic_flac = rec_dir.join("microphone.flac");
             let sys_flac = rec_dir.join("system.flac");
@@ -250,6 +278,8 @@ impl AppBackend {
                     this.emitter.notify_if_unfocused(notif_title, &msg);
                 }
             }
+            guard.cleared = true;
+            this.invalidate_recordings_cache();
             this.emit_current();
         });
     }
@@ -496,6 +526,15 @@ impl AppBackend {
             this.invalidate_recordings_cache();
             this.emit_current();
 
+            // Reset any stale cancellation flag from an earlier unrelated AI run
+            // before starting this import batch's post-transcription AI loop.
+            if !imported_for_ai.is_empty() {
+                let _claim = lock_or_recover(&this.analysis_claim_lock);
+                if lock_or_recover(&this.analyzing_id).is_none() {
+                    this.analysis_cancel.reset();
+                }
+            }
+
             // Run post-transcription AI sequentially so files #2..N aren't dropped by `analyzing_id`,
             // respecting user cancellation across the whole batch and reloading fresh settings.
             for (conv_id, turns) in imported_for_ai {
@@ -644,7 +683,6 @@ impl AppBackend {
         let custom_dir_buf = d
             .custom_dir
             .as_deref()
-            .or(settings.custom_diarization_dir.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -678,7 +716,7 @@ impl AppBackend {
         // Map UI sensitivity percent (5..95, higher = more sensitive = lower distance threshold)
         let threshold = 0.24_f32 - (f32::from(d.threshold_percent.clamp(5, 95)) / 100.0) * 0.21_f32;
         let diarization = voxi_whisper::DiarizationOptions {
-            enabled: d.enabled || settings.diarize_other_track,
+            enabled: d.enabled,
             provider: d.provider,
             scope: d.scope,
             min_speakers: d.min_speakers,

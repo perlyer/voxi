@@ -12,10 +12,10 @@ import { createPortal } from "react-dom";
 import type { UiStrings } from "../../i18n";
 import {
   formatMmSs,
-  screenshotImageUrl,
   type AudioTracksAvailability,
   type ScreenshotEntry,
 } from "../../model";
+import { screenshotThumbnailUrl } from "../annotator/AnnotatorFooter";
 import type { WaveBar } from "./waveform";
 
 export interface HoveredShotState {
@@ -191,10 +191,10 @@ export function WaveformCanvas({
                 effectiveDurationMs > 0
                   ? Math.min(99, Math.max(1, (shot.timestamp_ms / effectiveDurationMs) * 100))
                   : 50;
-              const thumbUrl = screenshotImageUrl(
+              const thumbUrl = screenshotThumbnailUrl(
                 audioBaseUrl,
                 conversationId,
-                shot.relative_path,
+                shot,
               );
               const isManualOrMarked =
                 shot.trigger === "manual" ||

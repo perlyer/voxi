@@ -413,10 +413,34 @@ pub(crate) fn save_settings_atomic(data_root: &Path, settings: &AppSettings) -> 
 }
 
 pub(crate) fn load_settings(path: &Path) -> AppSettings {
-    let mut settings = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<AppSettings>(&bytes).ok())
+    let raw_bytes = fs::read(path).ok();
+    let raw_value = raw_bytes
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok());
+    let has_diarization_obj = raw_value
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| obj.contains_key("diarization"));
+
+    let mut settings = raw_value
+        .and_then(|val| serde_json::from_value::<AppSettings>(val).ok())
         .unwrap_or_default();
+
+    // Migrate legacy top-level diarization fields ONLY when the modern
+    // `diarization` object was absent from settings.json so a disabled or
+    // cleared `diarization.*` field can never be resurrected by stale mirrors.
+    if !has_diarization_obj {
+        if settings.diarize_other_track {
+            settings.diarization.enabled = true;
+        }
+        if settings.diarization_max_speakers >= 2 {
+            settings.diarization.max_speakers = settings.diarization_max_speakers;
+        }
+        if settings.custom_diarization_dir.is_some() {
+            settings.diarization.custom_dir = settings.custom_diarization_dir.clone();
+        }
+    }
+
     if settings.ai.templates.is_empty() {
         settings.ai.templates =
             crate::ai_types::default_ai_templates_for_lang(&settings.ui_language);
@@ -426,22 +450,66 @@ pub(crate) fn load_settings(path: &Path) -> AppSettings {
 }
 
 pub(crate) fn sync_diarization_legacy_fields(settings: &mut AppSettings) {
-    if settings.diarize_other_track && !settings.diarization.enabled {
-        settings.diarization.enabled = true;
-    } else {
-        settings.diarize_other_track = settings.diarization.enabled;
-    }
     if settings.diarization.max_speakers < 2 {
         settings.diarization.max_speakers = default_diarization_max_speakers();
     }
-    settings.diarization_max_speakers = settings.diarization.max_speakers;
-    if settings.diarization.custom_dir.is_none() && settings.custom_diarization_dir.is_some() {
-        settings.diarization.custom_dir = settings.custom_diarization_dir.clone();
-    } else {
-        settings.custom_diarization_dir = settings.diarization.custom_dir.clone();
+    if settings.diarization.min_speakers > settings.diarization.max_speakers {
+        settings.diarization.min_speakers = settings.diarization.max_speakers;
     }
     settings.diarization.threshold_percent = settings.diarization.threshold_percent.clamp(5, 95);
+    // Keep legacy mirror fields synchronized strictly one-way from `settings.diarization`.
+    settings.diarize_other_track = settings.diarization.enabled;
+    settings.diarization_max_speakers = settings.diarization.max_speakers;
+    settings.custom_diarization_dir = settings.diarization.custom_dir.clone();
     if settings.dictation_hud_position != "top" {
         settings.dictation_hud_position = default_dictation_hud_position();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_settings_does_not_resurrect_disabled_diarization_from_legacy_mirror() {
+        let dir =
+            std::env::temp_dir().join(format!("voxi-settings-diar-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        // Modern config explicitly disables diarization and clears custom_dir even if legacy mirrors are stale.
+        let modern_json = serde_json::json!({
+            "diarize_other_track": true,
+            "custom_diarization_dir": "/stale/dir",
+            "diarization": {
+                "enabled": false,
+                "max_speakers": 3,
+                "custom_dir": null
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&modern_json).unwrap()).unwrap();
+        let loaded = load_settings(&path);
+        assert!(!loaded.diarization.enabled);
+        assert!(!loaded.diarize_other_track);
+        assert_eq!(loaded.diarization.custom_dir, None);
+        assert_eq!(loaded.custom_diarization_dir, None);
+
+        // Legacy config without `diarization` object migrates legacy fields once.
+        let legacy_json = serde_json::json!({
+            "diarize_other_track": true,
+            "diarization_max_speakers": 6,
+            "custom_diarization_dir": "/legacy/dir"
+        });
+        fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let migrated = load_settings(&path);
+        assert!(migrated.diarization.enabled);
+        assert!(migrated.diarize_other_track);
+        assert_eq!(migrated.diarization.max_speakers, 6);
+        assert_eq!(
+            migrated.diarization.custom_dir.as_deref(),
+            Some("/legacy/dir")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

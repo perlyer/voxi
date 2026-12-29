@@ -6,7 +6,10 @@ use super::{
     analysis_parse::cap_text,
     completion::{chat_completion_messages, stream_chat_completion_messages},
     http::{build_async_client, INFERENCE_TIMEOUT},
-    json_repair::{extract_and_parse_json_object, parse_timestamp_ms, strip_think_and_fences},
+    json_repair::{
+        extract_and_parse_json_object, parse_timestamp_ms, strip_think_and_fences,
+        strip_think_tags_preserving_edges,
+    },
 };
 use crate::{
     ai_types::{
@@ -116,6 +119,7 @@ fn build_ask_messages(
         .collect()
 }
 
+#[cfg(test)]
 pub fn format_ask_context_for_prompt(
     contexts: &[AskCallContext],
     max_prompt_chars: usize,
@@ -176,13 +180,22 @@ impl CitationStreamFilter {
     }
 }
 
-pub fn answer_question(
+struct PreparedAsk {
+    base_url: String,
+    model: String,
+    api_key: String,
+    today: String,
+    lang_instruction: &'static str,
+    messages: Vec<Value>,
+}
+
+fn prepare_ask_messages(
     settings: &AiSettings,
     question: &str,
     history: &[AskHistoryTurn],
     contexts: &[AskCallContext],
     ui_language: &str,
-) -> Result<AskAnswer, String> {
+) -> Result<PreparedAsk, String> {
     if settings.provider == AiProvider::Disabled {
         return Err("AI provider is disabled. Configure local or cloud AI in Settings.".to_owned());
     }
@@ -195,11 +208,8 @@ pub fn answer_question(
     }
 
     let runtime = resolve_ai_runtime(settings, true, true)?;
-    let base_url = runtime.base_url;
-    let model = runtime.model.as_str();
-    let api_key = runtime.api_key.as_str();
-    let is_local = is_local_url(&base_url);
-    let max_prompt_chars = if base_url == APPLE_INTELLIGENCE_SENTINEL {
+    let is_local = is_local_url(&runtime.base_url);
+    let max_prompt_chars = if runtime.base_url == APPLE_INTELLIGENCE_SENTINEL {
         7_500
     } else if is_local {
         14_500
@@ -207,26 +217,44 @@ pub fn answer_question(
         36_000
     };
     let today = format_date_iso(now_unix_ms());
-
     let lang_instruction = if ui_language.eq_ignore_ascii_case("en") {
         "Respond strictly in English."
     } else {
         "Отвечай строго на русском языке."
     };
+    let messages = build_ask_messages(clean_question, history, contexts, max_prompt_chars);
 
+    Ok(PreparedAsk {
+        base_url: runtime.base_url,
+        model: runtime.model,
+        api_key: runtime.api_key,
+        today,
+        lang_instruction,
+        messages,
+    })
+}
+
+pub fn answer_question(
+    settings: &AiSettings,
+    question: &str,
+    history: &[AskHistoryTurn],
+    contexts: &[AskCallContext],
+    ui_language: &str,
+) -> Result<AskAnswer, String> {
+    let prepared = prepare_ask_messages(settings, question, history, contexts, ui_language)?;
     let system_prompt = format!(
-        "You are Voxi, a private local meeting memory assistant. Today is {today}. Answer the user's question ONLY from the provided call records, user memos, transcripts, and screen OCR excerpts. Calls are sorted chronologically from oldest to newest with explicit `date=\"YYYY-MM-DD\"` attributes — track how requirements, decisions, and commitments evolved over time. {lang_instruction} Return valid JSON only (no markdown fences) with schema: {{\"answer\": string, \"citations\": [{{\"conversation_id\": string, \"timestamp\": \"MM:SS\", \"quote\": string, \"source\": \"transcript\" | \"screen\" | \"notes\"}}]}}. Only cite exact conversation_id values and [MM:SS] timestamps present in the context. If the answer isn't in the records, say so honestly."
+        "You are Voxi, a private local meeting memory assistant. Today is {}. Answer the user's question ONLY from the provided call records, user memos, transcripts, and screen OCR excerpts. Calls are sorted chronologically from oldest to newest with explicit `date=\"YYYY-MM-DD\"` attributes — track how requirements, decisions, and commitments evolved over time. {} Return valid JSON only (no markdown fences) with schema: {{\"answer\": string, \"citations\": [{{\"conversation_id\": string, \"timestamp\": \"MM:SS\", \"quote\": string, \"source\": \"transcript\" | \"screen\" | \"notes\"}}]}}. Only cite exact conversation_id values and [MM:SS] timestamps present in the context. If the answer isn't in the records, say so honestly.",
+        prepared.today, prepared.lang_instruction
     );
 
-    let messages = build_ask_messages(clean_question, history, contexts, max_prompt_chars);
     let client = build_async_client(INFERENCE_TIMEOUT)?;
     let raw = chat_completion_messages(
         &client,
-        &base_url,
-        api_key,
-        model,
+        &prepared.base_url,
+        &prepared.api_key,
+        &prepared.model,
         &system_prompt,
-        &messages,
+        &prepared.messages,
         true,
         None,
         None,
@@ -235,7 +263,7 @@ pub fn answer_question(
     Ok(parse_ask_answer_for_lang(
         &raw,
         contexts,
-        model,
+        &prepared.model,
         ui_language,
     ))
 }
@@ -253,52 +281,22 @@ pub fn answer_question_streaming<F>(
 where
     F: FnMut(&str),
 {
-    if settings.provider == AiProvider::Disabled {
-        return Err("AI provider is disabled. Configure local or cloud AI in Settings.".to_owned());
-    }
-    let clean_question = question.trim();
-    if clean_question.is_empty() {
-        return Err("Question is empty.".to_owned());
-    }
-    if contexts.is_empty() {
-        return Err("No recordings available to search yet.".to_owned());
-    }
-
-    let runtime = resolve_ai_runtime(settings, true, true)?;
-    let base_url = runtime.base_url;
-    let model = runtime.model.as_str();
-    let api_key = runtime.api_key.as_str();
-    let is_local = is_local_url(&base_url);
-    let max_prompt_chars = if base_url == APPLE_INTELLIGENCE_SENTINEL {
-        7_500
-    } else if is_local {
-        14_500
-    } else {
-        36_000
-    };
-    let today = format_date_iso(now_unix_ms());
-
-    let lang_instruction = if ui_language.eq_ignore_ascii_case("en") {
-        "Respond strictly in English."
-    } else {
-        "Отвечай строго на русском языке."
-    };
-
+    let prepared = prepare_ask_messages(settings, question, history, contexts, ui_language)?;
     let system_prompt = format!(
-        "You are Voxi, a private local meeting memory assistant. Today is {today}. Answer the user's question ONLY from the provided call records, user memos, transcripts, and screen OCR excerpts. Calls are sorted chronologically from oldest to newest with explicit `date=\"YYYY-MM-DD\"` attributes — pay close attention to dates when explaining how requirements, scope, or promises changed over time. {lang_instruction} First write a clear Markdown answer (citing dates like `2026-12-10` and timestamps `[MM:SS]` inline when helpful). Then append a final line `{CITATIONS_DELIMITER}` followed ONLY by a valid JSON array of citations: [{{\"conversation_id\":\"exact_id\",\"timestamp\":\"MM:SS\",\"quote\":\"short quote\",\"source\":\"transcript\"|\"screen\"|\"notes\"}}]. Never invent conversation_id values. If the answer isn't in the records, say so honestly."
+        "You are Voxi, a private local meeting memory assistant. Today is {}. Answer the user's question ONLY from the provided call records, user memos, transcripts, and screen OCR excerpts. Calls are sorted chronologically from oldest to newest with explicit `date=\"YYYY-MM-DD\"` attributes — pay close attention to dates when explaining how requirements, scope, or promises changed over time. {} First write a clear Markdown answer (citing dates like `2026-12-10` and timestamps `[MM:SS]` inline when helpful). Then append a final line `{CITATIONS_DELIMITER}` followed ONLY by a valid JSON array of citations: [{{\"conversation_id\":\"exact_id\",\"timestamp\":\"MM:SS\",\"quote\":\"short quote\",\"source\":\"transcript\"|\"screen\"|\"notes\"}}]. Never invent conversation_id values. If the answer isn't in the records, say so honestly.",
+        prepared.today, prepared.lang_instruction
     );
 
-    let messages = build_ask_messages(clean_question, history, contexts, max_prompt_chars);
     let client = build_async_client(INFERENCE_TIMEOUT)?;
     let mut filter = CitationStreamFilter::default();
 
     let raw = stream_chat_completion_messages(
         &client,
-        &base_url,
-        api_key,
-        model,
+        &prepared.base_url,
+        &prepared.api_key,
+        &prepared.model,
         &system_prompt,
-        &messages,
+        &prepared.messages,
         4096,
         cancel,
         None,
@@ -318,7 +316,7 @@ where
     Ok(parse_ask_answer_for_lang(
         &raw,
         contexts,
-        model,
+        &prepared.model,
         ui_language,
     ))
 }
@@ -407,6 +405,7 @@ fn parse_citations_array(arr: &[Value], contexts: &[AskCallContext]) -> Vec<AskC
         .collect()
 }
 
+#[cfg(test)]
 pub fn parse_ask_answer(raw: &str, contexts: &[AskCallContext], model: &str) -> AskAnswer {
     parse_ask_answer_for_lang(raw, contexts, model, "ru")
 }
@@ -417,12 +416,14 @@ pub fn parse_ask_answer_for_lang(
     model: &str,
     ui_language: &str,
 ) -> AskAnswer {
-    let cleaned = strip_think_and_fences(raw);
+    let without_think = strip_think_tags_preserving_edges(raw);
 
-    // 1. Streaming delimiter format: Markdown body + `---CITATIONS---` + JSON array.
-    if let Some(delim_pos) = cleaned.find(CITATIONS_DELIMITER) {
-        let answer = cleaned[..delim_pos].trim().to_owned();
-        let tail_raw = strip_think_and_fences(&cleaned[delim_pos + CITATIONS_DELIMITER.len()..]);
+    // 1. Streaming delimiter format: preserve Markdown code fences in the answer body
+    //    and strip fences only from the citations JSON tail.
+    if let Some(delim_pos) = without_think.find(CITATIONS_DELIMITER) {
+        let answer = without_think[..delim_pos].trim().to_owned();
+        let tail_raw =
+            strip_think_and_fences(&without_think[delim_pos + CITATIONS_DELIMITER.len()..]);
         let citations = extract_citations_json_array(&tail_raw)
             .map(|arr| parse_citations_array(&arr, contexts))
             .unwrap_or_default();
@@ -443,13 +444,15 @@ pub fn parse_ask_answer_for_lang(
     }
 
     // 2. Legacy structured JSON object fallback.
+    let cleaned = strip_think_and_fences(&without_think);
     let parsed_value = extract_and_parse_json_object(&cleaned);
 
     let Some(value) = parsed_value else {
-        let fallback = if cleaned.is_empty() {
+        let fallback = without_think.trim();
+        let fallback = if fallback.is_empty() {
             raw.trim().to_owned()
         } else {
-            cleaned
+            fallback.to_owned()
         };
         return AskAnswer {
             answer: fallback,

@@ -11,7 +11,7 @@ export function currentDemoState(preset: DemoPreset): DesktopViewState {
   return demoViewOverride;
 }
 
-export function getDemoBaseState(preset: DemoPreset): DesktopViewState {
+function getDemoBaseState(preset: DemoPreset): DesktopViewState {
   return demoViewOverride ?? buildDemoState(preset, 0);
 }
 

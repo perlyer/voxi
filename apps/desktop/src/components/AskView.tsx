@@ -221,6 +221,23 @@ export function AskView({
       active = false;
       requestSeqRef.current += 1;
       unlisten?.();
+      const hadActiveStream =
+        activeRequestIdRef.current !== null || streamingMsgIdRef.current !== null;
+      const sid = streamingMsgIdRef.current;
+      activeRequestIdRef.current = null;
+      streamingMsgIdRef.current = null;
+      if (hadActiveStream) {
+        void cancelAsk();
+        if (sid) {
+          setMessages((prev) =>
+            prev.flatMap((m) => {
+              if (m.id !== sid) return [m];
+              if (m.content.trim() === "") return [];
+              return [{ ...m, streaming: false }];
+            }),
+          );
+        }
+      }
     };
   }, [setMessages]);
 
@@ -275,7 +292,11 @@ export function AskView({
     void cancelAsk();
     if (sid) {
       setMessages((prev) =>
-        prev.map((m) => (m.id === sid ? { ...m, streaming: false } : m)),
+        prev.flatMap((m) => {
+          if (m.id !== sid) return [m];
+          if (m.content.trim() === "") return [];
+          return [{ ...m, streaming: false }];
+        }),
       );
     }
   };
@@ -420,8 +441,8 @@ export function AskView({
         setMessages([]);
       }
       refreshSessions();
-    } catch {
-      // Ignore cleanup errors.
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 

@@ -26,9 +26,11 @@ pub use analysis::{
 };
 pub use analysis_parse::{parse_analysis_payload, render_analysis_markdown};
 pub use ask::{
-    answer_question, answer_question_streaming, format_ask_context_for_prompt, parse_ask_answer,
-    parse_ask_answer_for_lang, CitationStreamFilter, CITATIONS_DELIMITER,
+    answer_question, answer_question_streaming, parse_ask_answer_for_lang, CitationStreamFilter,
+    CITATIONS_DELIMITER,
 };
+#[cfg(test)]
+pub use ask::{format_ask_context_for_prompt, parse_ask_answer};
 pub use configurator::{
     build_external_config_prompt, parse_config_patch_response, propose_settings_patch,
     AiConfigProposal,
@@ -41,4 +43,4 @@ pub use http::{
 };
 pub use json_repair::parse_timestamp_ms;
 pub(crate) use json_repair::{strip_markdown_outer_fence, strip_think_tags_preserving_edges};
-pub use templates::{generate_template_markdown, generate_template_markdown_with_memo};
+pub use templates::generate_template_markdown_with_memo;

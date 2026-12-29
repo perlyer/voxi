@@ -117,12 +117,18 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    OpenOptions::new()
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    let dir = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?
-        .sync_all()
+        .open(path)?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        // FAT32/exFAT and some SMB-redirected directories do not support FlushFileBuffers on dir handles.
+        Err(err) if err.raw_os_error() == Some(ERROR_INVALID_FUNCTION) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Splits `items` into at most `workers` contiguous chunks, applies `work`

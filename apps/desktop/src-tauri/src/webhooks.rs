@@ -4,8 +4,7 @@ use serde::{Deserialize, Serialize};
 use voxi_domain::AnalysisActionItem;
 
 use crate::{
-    ai::http::build_client,
-    ai_types::is_local_url,
+    ai::http::{build_client, validate_https_or_local_url},
     settings_store::{WebhookConfig, WebhookTrigger},
 };
 
@@ -36,22 +35,7 @@ pub struct WebhookTestResult {
 }
 
 pub fn validate_webhook_url(raw: &str) -> Result<reqwest::Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Webhook URL is empty".to_owned());
-    }
-    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid webhook URL: {e}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Webhook URL must not embed credentials".to_owned());
-    }
-    match parsed.scheme() {
-        "https" => Ok(parsed),
-        "http" if is_local_url(trimmed) => Ok(parsed),
-        "http" => {
-            Err("Webhook URLs must use https:// (http:// is allowed only for localhost)".to_owned())
-        }
-        other => Err(format!("Unsupported webhook URL scheme: {other}")),
-    }
+    validate_https_or_local_url(raw, "Webhook", false)
 }
 
 pub fn webhook_matches(hook: &WebhookConfig, event: WebhookTrigger, project: Option<&str>) -> bool {
@@ -119,7 +103,11 @@ fn parse_auth_header(raw: Option<&str>) -> Option<(String, String)> {
     if let Some((name, val)) = trimmed.split_once(':') {
         let n = name.trim();
         let v = val.trim();
-        if !n.is_empty() && !v.is_empty() {
+        if !n.is_empty()
+            && !v.is_empty()
+            && !n.chars().any(|c| c.is_ascii_whitespace())
+            && reqwest::header::HeaderName::from_bytes(n.as_bytes()).is_ok()
+        {
             return Some((n.to_owned(), v.to_owned()));
         }
     }
@@ -284,5 +272,20 @@ mod tests {
         };
         let encoded = serialize_bounded_payload(payload).unwrap();
         assert!(encoded.len() <= MAX_WEBHOOK_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn parse_auth_header_preserves_bearer_tokens_with_colons() {
+        assert_eq!(
+            parse_auth_header(Some("Bearer client_id:secret:token")),
+            Some((
+                "Authorization".to_owned(),
+                "Bearer client_id:secret:token".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_auth_header(Some("X-Webhook-Secret: abc:def")),
+            Some(("X-Webhook-Secret".to_owned(), "abc:def".to_owned()))
+        );
     }
 }

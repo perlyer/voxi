@@ -264,13 +264,15 @@ export function useAiSettingsActions({
           message: err instanceof Error ? err.message : String(err),
           models: [],
         });
-        setDraft((prev) => ({
-          ...prev,
-          ai: {
-            ...prev.ai,
-            profiles: withSnapshottedProfile(prev.ai, undefined, false),
-          },
-        }));
+        if (!background) {
+          setDraft((prev) => ({
+            ...prev,
+            ai: {
+              ...prev.ai,
+              profiles: withSnapshottedProfile(prev.ai, undefined, false),
+            },
+          }));
+        }
       }
     } finally {
       if (mountedRef.current && seq === aiTestSeqRef.current) {

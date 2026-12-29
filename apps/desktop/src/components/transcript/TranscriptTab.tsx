@@ -4,11 +4,11 @@ import { listPeople } from "../../api";
 import type { UiStrings } from "../../i18n";
 import {
   formatMmSs,
-  screenshotImageUrl,
   type CalendarAttendee,
   type ScreenshotEntry,
   type TranscriptTurn,
 } from "../../model";
+import { screenshotThumbnailUrl } from "../annotator/AnnotatorFooter";
 import { IconCheck, IconCopy, IconPlay } from "../icons";
 import { renderHighlightedText } from "./helpers";
 
@@ -276,10 +276,10 @@ export const TranscriptTab = memo(function TranscriptTab({
             {turnShots && turnShots.length > 0 && conversationId && (
               <div className="turn-screenshots">
                 {turnShots.map((shot) => {
-                  const url = screenshotImageUrl(
+                  const url = screenshotThumbnailUrl(
                     audioBaseUrl,
                     conversationId,
-                    shot.relative_path,
+                    shot,
                   );
                   if (!url) return null;
                   return (

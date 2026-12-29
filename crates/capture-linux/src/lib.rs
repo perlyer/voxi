@@ -4,11 +4,11 @@ use std::thread::JoinHandle;
 
 use async_trait::async_trait;
 #[cfg(target_os = "linux")]
-use voxi_capture_api::{join_threads_bounded, DEFAULT_THREAD_JOIN_TIMEOUT};
+use voxi_capture_api::normalize_device_id;
 pub use voxi_capture_api::{rms_f32, store_level};
 use voxi_capture_api::{
-    CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics, CaptureSink,
-    PreparedCapture, SessionHandles,
+    CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureSink, PreparedCapture,
+    SessionHandles,
 };
 
 pub fn bytes_ne_to_f32(bytes: &[u8]) -> Vec<f32> {
@@ -34,19 +34,6 @@ pub struct LinuxCaptureAdapter {
     #[cfg(target_os = "linux")]
     threads: Vec<JoinHandle<()>>,
     started: bool,
-}
-
-impl LinuxCaptureAdapter {
-    #[cfg(any(target_os = "linux", test))]
-    fn rotate_session_handles(
-        &mut self,
-    ) -> (
-        Arc<std::sync::atomic::AtomicBool>,
-        Arc<std::sync::atomic::AtomicU32>,
-        Arc<std::sync::atomic::AtomicU32>,
-    ) {
-        self.handles.rotate()
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -242,10 +229,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
     async fn prepare(&mut self, config: CaptureConfig) -> Result<PreparedCapture, CaptureError> {
         #[cfg(target_os = "linux")]
         {
-            self.microphone_device_id = config
-                .microphone_device_id
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
+            self.microphone_device_id = normalize_device_id(config.microphone_device_id);
             Ok(PreparedCapture)
         }
         #[cfg(not(target_os = "linux"))]
@@ -261,10 +245,10 @@ impl CaptureAdapter for LinuxCaptureAdapter {
         }
         #[cfg(target_os = "linux")]
         {
-            let (running, system_level, microphone_level) = self.rotate_session_handles();
+            let (running, system_level, microphone_level) = self.handles.rotate();
             match platform::spawn_capture_threads(
                 sink,
-                Arc::clone(&running),
+                running,
                 microphone_level,
                 system_level,
                 self.microphone_device_id.clone(),
@@ -275,7 +259,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
                     Ok(())
                 }
                 Err(err) => {
-                    running.store(false, Ordering::Release);
+                    self.handles.stop();
                     Err(err)
                 }
             }
@@ -288,12 +272,10 @@ impl CaptureAdapter for LinuxCaptureAdapter {
     }
 
     async fn stop(&mut self) -> Result<(), CaptureError> {
-        self.handles.stop();
         #[cfg(target_os = "linux")]
-        {
-            let threads = std::mem::take(&mut self.threads);
-            join_threads_bounded(threads, DEFAULT_THREAD_JOIN_TIMEOUT);
-        }
+        self.handles.stop_and_join(&mut self.threads);
+        #[cfg(not(target_os = "linux"))]
+        self.handles.stop();
         self.started = false;
         Ok(())
     }
@@ -301,20 +283,14 @@ impl CaptureAdapter for LinuxCaptureAdapter {
     fn levels(&self) -> CaptureLevels {
         self.handles.levels()
     }
-
-    fn metrics(&self) -> CaptureMetrics {
-        CaptureMetrics::default()
-    }
 }
 
 impl Drop for LinuxCaptureAdapter {
     fn drop(&mut self) {
-        self.handles.stop();
         #[cfg(target_os = "linux")]
-        {
-            let threads = std::mem::take(&mut self.threads);
-            join_threads_bounded(threads, DEFAULT_THREAD_JOIN_TIMEOUT);
-        }
+        self.handles.stop_and_join(&mut self.threads);
+        #[cfg(not(target_os = "linux"))]
+        self.handles.stop();
     }
 }
 
@@ -351,7 +327,7 @@ mod tests {
     #[test]
     fn session_handles_do_not_resurrect_previous_session_threads() {
         let mut adapter = LinuxCaptureAdapter::default();
-        let (run1, sys1, mic1) = adapter.rotate_session_handles();
+        let (run1, sys1, mic1) = adapter.handles.rotate();
         store_level(&sys1, Some(0.5));
         store_level(&mic1, Some(0.25));
         assert_eq!(adapter.levels().system_rms, Some(0.5));
@@ -361,7 +337,7 @@ mod tests {
         adapter.handles.stop();
         assert!(!run1.load(Ordering::Acquire));
 
-        let (run2, sys2, mic2) = adapter.rotate_session_handles();
+        let (run2, sys2, mic2) = adapter.handles.rotate();
         assert!(run2.load(Ordering::Acquire));
         assert!(
             !run1.load(Ordering::Acquire),

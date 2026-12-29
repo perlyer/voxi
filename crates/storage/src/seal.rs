@@ -35,14 +35,14 @@ pub(crate) fn seal(
     })
 }
 
-struct HashingReader<R> {
+pub struct HashingReader<R> {
     inner: R,
     digest: Sha256,
     bytes: u64,
 }
 
 impl<R> HashingReader<R> {
-    fn new(inner: R) -> Self {
+    pub fn new(inner: R) -> Self {
         Self {
             inner,
             digest: Sha256::new(),
@@ -50,7 +50,24 @@ impl<R> HashingReader<R> {
         }
     }
 
-    fn finish(self) -> (u64, String) {
+    pub fn drain_to_eof(&mut self) -> io::Result<()>
+    where
+        R: Read,
+    {
+        let mut buf = [0_u8; 8 * 1024];
+        loop {
+            let count = self.read(&mut buf)?;
+            if count == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn finalize(self) -> (u64, [u8; 32], R) {
+        (self.bytes, self.digest.finalize().into(), self.inner)
+    }
+
+    pub fn finish_hex(self) -> (u64, String) {
         (self.bytes, format!("{:x}", self.digest.finalize()))
     }
 }
@@ -68,116 +85,46 @@ impl<R: Read> Read for HashingReader<R> {
 
 /// Opens `path` once without following symlinks/reparse points and without
 /// blocking on FIFOs, verifying via `fstat` on the opened descriptor that it
-/// is a regular file before any bytes are read.
+/// is a regular file (and optionally has `nlink == 1`) before any bytes are read.
 #[cfg(unix)]
-fn open_regular_no_follow(path: &Path, relative_path: &str) -> Result<File, StorageError> {
-    use std::ffi::c_int;
-    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
-
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    const O_NONBLOCK: c_int = 0x0004;
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "riscv64",
-            target_arch = "riscv32",
-            target_arch = "powerpc64",
-            target_arch = "powerpc",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    const O_NONBLOCK: c_int = 0x0800;
-
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc64",
-            target_arch = "powerpc"
-        )
-    ))]
-    const O_NOFOLLOW: c_int = 0x8000;
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "riscv32",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    const O_NOFOLLOW: c_int = 0x20000;
-
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    const ELOOP: i32 = 62;
-    #[cfg(target_os = "linux")]
-    const ELOOP: i32 = 40;
-
-    const F_GETFL: c_int = 3;
-    const F_SETFL: c_int = 4;
-
-    extern "C" {
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    }
-
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.raw_os_error() == Some(ELOOP) => {
-            return Err(StorageError::InvalidSegment(relative_path.to_string()));
-        }
-        Err(error) => return Err(error.into()),
+pub fn open_regular_no_follow(path: &Path, check_single_link: bool) -> io::Result<File> {
+    use std::os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
     };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
-        return Err(StorageError::InvalidSegment(relative_path.to_string()));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if check_single_link && meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a single-linked regular file",
+        ));
     }
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is a valid open file descriptor owned by `file`.
-    let flags = unsafe { fcntl(fd, F_GETFL) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: clearing `O_NONBLOCK` on a verified regular-file descriptor is valid.
-    if unsafe { fcntl(fd, F_SETFL, flags & !O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error().into());
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(file)
 }
 
 #[cfg(windows)]
-fn open_regular_no_follow(path: &Path, relative_path: &str) -> Result<File, StorageError> {
+pub fn open_regular_no_follow(path: &Path, _check_single_link: bool) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -189,24 +136,46 @@ fn open_regular_no_follow(path: &Path, relative_path: &str) -> Result<File, Stor
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(StorageError::InvalidSegment(relative_path.to_string()));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
     }
     Ok(file)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_regular_no_follow(path: &Path, relative_path: &str) -> Result<File, StorageError> {
+pub fn open_regular_no_follow(path: &Path, _check_single_link: bool) -> io::Result<File> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
-        return Err(StorageError::InvalidSegment(relative_path.to_string()));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
     }
     Ok(file)
 }
 
+fn open_segment_file(path: &Path, relative_path: &str) -> Result<File, StorageError> {
+    match open_regular_no_follow(path, true) {
+        Ok(file) => Ok(file),
+        Err(error) => {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                return Err(StorageError::InvalidSegment(relative_path.to_string()));
+            }
+            if error.kind() == io::ErrorKind::InvalidInput {
+                return Err(StorageError::InvalidSegment(relative_path.to_string()));
+            }
+            Err(error.into())
+        }
+    }
+}
+
 fn verify_segment(root: &Path, relative_path: &str) -> Result<ArtifactV1, StorageError> {
     let path = root.join(relative_path);
-    let file = open_regular_no_follow(&path, relative_path)?;
+    let file = open_segment_file(&path, relative_path)?;
     let invalid = || StorageError::InvalidSegment(relative_path.to_string());
     // Single-open decode + SHA-256: the exact bytes decoded by `claxon` are hashed.
     let mut decoder = claxon::FlacReader::new(HashingReader::new(file)).map_err(|_| invalid())?;
@@ -239,7 +208,7 @@ fn verify_segment(root: &Path, relative_path: &str) -> Result<ArtifactV1, Storag
     if hashing.read(&mut trailing)? != 0 {
         return Err(invalid());
     }
-    let (bytes, sha256) = hashing.finish();
+    let (bytes, sha256) = hashing.finish_hex();
     Ok(ArtifactV1 {
         relative_path: relative_path.to_string(),
         mime_type: "audio/flac".into(),
@@ -288,5 +257,37 @@ mod tests {
             Ok(item)
         });
         assert!(matches!(outcome, Err(StorageError::Io(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_no_follow_rejects_symlinks_and_hardlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let regular = tmp.path().join("seg.flac");
+        std::fs::write(&regular, b"hello").unwrap();
+
+        let file = open_regular_no_follow(&regular, true).unwrap();
+        let mut reader = HashingReader::new(file);
+        reader.drain_to_eof().unwrap();
+        let (bytes, digest, _) = reader.finalize();
+        assert_eq!(bytes, 5);
+        assert_eq!(digest.len(), 32);
+
+        let sym = tmp.path().join("sym.flac");
+        std::os::unix::fs::symlink(&regular, &sym).unwrap();
+        assert!(open_regular_no_follow(&sym, true).is_err());
+        assert!(matches!(
+            open_segment_file(&sym, "sym.flac"),
+            Err(StorageError::InvalidSegment(_))
+        ));
+
+        let hard = tmp.path().join("hard.flac");
+        std::fs::hard_link(&regular, &hard).unwrap();
+        assert!(open_regular_no_follow(&regular, true).is_err());
+        assert!(open_regular_no_follow(&regular, false).is_ok());
+        assert!(matches!(
+            open_segment_file(&regular, "seg.flac"),
+            Err(StorageError::InvalidSegment(_))
+        ));
     }
 }

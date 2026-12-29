@@ -1,0 +1,48 @@
+{
+  "en": [
+    {
+      "id": "summary",
+      "name": "Meeting Summary",
+      "filename": "summary.md",
+      "prompt": "Write a structured Markdown meeting summary in the language of the conversation:\n## Overview\n2–4 sentences covering the core topic and outcome.\n\n## Key Decisions\n- Concise bullets with concrete agreements and [MM:SS] timestamps.\n\n## Important Details\n- Main topics, arguments, and constraints with [MM:SS] timestamps.\n\n## Open Questions\n- What remains unresolved or needs follow-up.\n\nBe concise and never invent facts absent from the transcript.",
+      "run_by_default": true
+    },
+    {
+      "id": "tasks",
+      "name": "Task List",
+      "filename": "tasks.md",
+      "prompt": "Extract all concrete tasks, edits, and action items from the conversation as a Markdown checklist in the language of the conversation.\nGroup by sections:\n## Next Actions\n- [ ] **[Owner, if mentioned]** Concrete task — brief context [MM:SS]\n\n## Backlog / Later\n- [ ] ...\n\n## Waiting On / Dependencies\n- Who or what is blocking progress.\n\nInclude only tasks actually discussed, with zero fluff.",
+      "run_by_default": true
+    },
+    {
+      "id": "roadmap",
+      "name": "Roadmap / Plan",
+      "filename": "roadmap.md",
+      "prompt": "Compile a product roadmap and execution plan from this meeting in Markdown in the language of the conversation:\n## Features & Improvements\n- Planned product or UI changes with [MM:SS] timestamps.\n\n## Bugs & Tech Debt\n- Broken areas or refactoring items mentioned.\n\n## Ideas & Hypotheses\n- Future explorations or experiments to validate.\n\n## Next Milestone\n- What we are aiming to reach by the next sync.",
+      "run_by_default": false
+    }
+  ],
+  "ru": [
+    {
+      "id": "summary",
+      "name": "Саммари встречи",
+      "filename": "summary.md",
+      "prompt": "Сделай структурированное саммари созвона в Markdown на языке разговора:\n## Суть встречи\n2–4 предложения о главном.\n\n## Ключевые решения\n- Короткие пункты с конкретными договорённостями и таймкодами [MM:SS].\n\n## Важные темы и детали\n- Основные обсуждённые вопросы, аргументы и ограничения с таймкодами [MM:SS].\n\n## Открытые вопросы\n- Что осталось решить или уточнить на следующей встрече.\n\nПиши без воды и не выдумывай факты, которых не было в транскрипте.",
+      "run_by_default": true
+    },
+    {
+      "id": "tasks",
+      "name": "Таск-лист",
+      "filename": "tasks.md",
+      "prompt": "Извлеки все конкретные задачи, правки и action items из разговора в формате Markdown чек-листа на языке разговора.\nСгруппируй по блокам:\n## Ближайшие задачи\n- [ ] **[Ответственный, если назван]** Конкретная задача — краткий контекст [MM:SS]\n\n## В бэклог / Позже\n- [ ] ...\n\n## Ожидания / Зависимости\n- Кого или чего ждём.\n\nДобавляй только реально прозвучавшие задачи, без общих фраз.",
+      "run_by_default": true
+    },
+    {
+      "id": "roadmap",
+      "name": "Roadmap / План",
+      "filename": "roadmap.md",
+      "prompt": "Собери продуктовый roadmap и план доработок по итогам встречи в Markdown на языке разговора:\n## Фичи и улучшения\n- Что решили добавить или изменить в продукте/интерфейсе с таймкодами [MM:SS].\n\n## Баги и техдолг\n- Что сломано или требует рефакторинга.\n\n## Идеи и гипотезы\n- Что обсудили на будущее / требует проверки.\n\n## Следующий шаг / Веха\n- К чему идём к следующему созвону.",
+      "run_by_default": false
+    }
+  ]
+}
