@@ -1,0 +1,146 @@
+/* Sidebar card hover menu trigger */
+.library-card-wrap {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.library-card-wrap > .library-card {
+  padding-right: 1.95rem;
+}
+
+.library-card__more-btn {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.35rem;
+  width: 1.45rem;
+  height: 1.45rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 140ms var(--ease),
+    background-color 140ms var(--ease),
+    color 140ms var(--ease);
+}
+
+.library-card-wrap:hover .library-card__more-btn,
+.library-card-wrap:focus-within .library-card__more-btn,
+.library-card__more-btn:focus-visible {
+  opacity: 1;
+}
+
+.library-card__more-btn:hover,
+.library-card__more-btn:focus-visible {
+  outline: none;
+  color: var(--foreground);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.library-card__more-btn:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+
+@media (hover: none), (max-width: 640px) {
+  .library-card__more-btn {
+    opacity: 0.78;
+  }
+}
+
+/* Audio waveform wrapper & decoupled screenshot marker layer */
+.audio-wave-wrap {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.audio-wave__shots-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.audio-wave__shots-layer .audio-wave__shot-tick,
+.audio-wave__shots-layer .audio-wave__bookmark-tick {
+  pointer-events: auto;
+}
+
+/* AskView failed message row */
+.ask-msg__failed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid rgba(255, 92, 92, 0.25);
+}
+
+.ask-msg__failed-badge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--danger);
+}
+
+/* AiModelPicker keyboard highlight */
+.ai-model-picker-option.is-highlighted {
+  outline: none;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* Inline speaker rename hint */
+.turn-speaker-hint {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Settings unsaved changes bar & duplicate shortcut state */
+.settings-unsaved-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.6rem 1.15rem;
+  border-top: 1px solid rgba(255, 107, 0, 0.35);
+  background: rgba(255, 107, 0, 0.1);
+  font-size: 0.8rem;
+  color: var(--foreground);
+}
+
+.settings-unsaved-bar__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.shortcut-row.is-duplicate {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+/* Shared button feedback states */
+.btn.is-spinning svg {
+  animation: spin-slow 0.9s linear infinite;
+}
+
+.btn.is-copied {
+  border-color: rgba(62, 207, 142, 0.55);
+  color: var(--success);
+}
+

@@ -10,6 +10,7 @@ import {
 } from "./model";
 
 export type DemoPreset =
+  | "boot"
   | "hero"
   | "visuals"
   | "recording"
@@ -25,6 +26,7 @@ export function getDemoPreset(): DemoPreset | null {
   }
   const param = new URLSearchParams(window.location.search).get("demo");
   if (
+    param === "boot" ||
     param === "hero" ||
     param === "visuals" ||
     param === "recording" ||
@@ -361,7 +363,7 @@ export function buildDemoState(preset: DemoPreset, tick = 0): DesktopViewState {
       schema_version: 1,
       conversation_id: DEMO_RECORDINGS[0].conversation_id,
       generated_at_ms: Date.UTC(2026, 11, 3, 14, 49),
-      model: "qwen2.5:3b",
+      model: "qwen3:8b",
       title: "Architecture Sync — Metal ASR",
       summary:
         "The team moved local transcription onto whisper.cpp with Apple Metal acceleration, reducing live latency under a second. Dual-track FLAC capture separates speakers directly from OS audio routing while energy VAD eliminates silence hallucinations.",

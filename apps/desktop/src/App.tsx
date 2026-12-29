@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import "./styles.css";
 
@@ -6,31 +6,25 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import {
   checkUpdates,
+  dismissDetectedCall,
   getDefaultMicrophone,
-  getLiveScreenshotContext,
+  ignoreCallDetectionApp,
   importAudioFiles,
   installUpdate,
   pickAndImportAudioFiles,
-  saveLiveScreenshotAnnotations,
-  type LiveScreenshotContext,
+  subscribeCallDetected,
+  subscribeSilencePrompt,
 } from "./api";
 import { playRecordingCue } from "./audioFeedback";
 import { AppShell } from "./components/AppShell";
 import { AsciiOverlay } from "./components/AsciiEffects";
-import { AskView, type AskChatEntry } from "./components/AskView";
-import { BrandMark } from "./components/BrandMark";
-import { FailureView } from "./components/FailureView";
-import { OnboardingView } from "./components/OnboardingView";
-import { ProcessingView } from "./components/ProcessingView";
-import { ReadyView } from "./components/ReadyView";
-import { RecordingView } from "./components/RecordingView";
-import { ScreenshotAnnotator } from "./components/ScreenshotAnnotator";
+import { type AskChatEntry } from "./components/AskView";
+import { AcousticWaveField, BrandMark } from "./components/BrandMark";
 import {
   SettingsModal,
   type SettingsCategory,
 } from "./components/SettingsModal";
 import { Toast, ToastHost } from "./components/Toast";
-import { TranscriptView } from "./components/TranscriptView";
 import { WhatsNewModal } from "./components/WhatsNewModal";
 import { IconUpload } from "./components/icons";
 import { getDemoPreset } from "./demo";
@@ -38,414 +32,47 @@ import { useDesktopState } from "./hooks/useDesktopState";
 import { getStrings, resolveUiLang } from "./i18n";
 import {
   APP_VERSION,
-  defaultAiTemplatesForLang,
-  isActiveEngineFound,
+  type CallDetectedPayload,
   type DesktopViewState,
   type SidebarView,
   type UpdateCheckResult,
 } from "./model";
 
-const ONBOARDING_DONE_KEY = "voxi.onboarding_completed";
-const UI_LANG_KEY = "voxi.ui_language";
-const IMPORTABLE_AUDIO_EXTENSIONS = new Set([
-  "mp3",
-  "m4a",
-  "mp4",
-  "wav",
-  "flac",
-  "ogg",
-  "aiff",
-  "aif",
-  "aac",
-  "mov",
-  "webm",
-  "opus",
-]);
+import {
+  isImportableAudioPath,
+  initialSidebarView,
+  readInitialUiLanguage,
+  shouldAutoOpenOnboarding,
+  writeOnboardingDone,
+  writeUiLanguage,
+} from "./app/appStorage";
+import { DictationHud } from "./app/DictationHud";
+import { QuickAnnotateHud } from "./app/QuickAnnotateHud";
+import { Stage } from "./app/StageView";
 
-function isImportableAudioPath(path: string): boolean {
-  const dot = path.lastIndexOf(".");
-  if (dot < 0) return false;
-  return IMPORTABLE_AUDIO_EXTENSIONS.has(path.slice(dot + 1).toLowerCase());
-}
-
-function readInitialUiLanguage(): string {
-  try {
-    const saved = window.localStorage.getItem(UI_LANG_KEY);
-    if (saved === "ru" || saved === "en") {
-      return saved;
-    }
-  } catch {
-    // Ignore storage failures in restricted contexts.
-  }
-  if (typeof navigator !== "undefined") {
-    return navigator.language.toLowerCase().startsWith("en") ? "en" : "ru";
-  }
-  return "ru";
-}
-
-function writeUiLanguage(lang: string): void {
-  try {
-    window.localStorage.setItem(UI_LANG_KEY, resolveUiLang(lang));
-  } catch {
-    // Ignore storage failures in restricted contexts.
-  }
-}
-
-function readOnboardingDone(): boolean {
-  try {
-    return window.localStorage.getItem(ONBOARDING_DONE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeOnboardingDone(): void {
-  try {
-    window.localStorage.setItem(ONBOARDING_DONE_KEY, "1");
-  } catch {
-    // Ignore storage failures in restricted contexts.
-  }
-}
-
-function shouldAutoOpenOnboarding(view: DesktopViewState): boolean {
-  if (readOnboardingDone()) return false;
-  if (view.stage !== "ready" || view.recordings.length > 0) return false;
+function BootScreen() {
+  const bootStrings = getStrings(readInitialUiLanguage());
   return (
-    !isActiveEngineFound(view) ||
-    !view.engine.active_model_installed ||
-    view.engine.preflight_issues.length > 0
-  );
-}
-
-function Stage({
-  view,
-  desktop,
-  activeView,
-  askScope,
-  askMessages,
-  onAskMessagesChange,
-  defaultMicrophone,
-  showOnboarding,
-  pendingSeek,
-  onSeekConsumed,
-  transcriptSearchRef,
-  onCompleteOnboarding,
-  onStartFromOnboarding,
-  onImportAudio,
-  onOpenOnboarding,
-  onOpenSettings,
-  onOpenCitation,
-  onAskAboutCall,
-  onCloseAsk,
-  onNotify,
-}: {
-  view: DesktopViewState;
-  desktop: ReturnType<typeof useDesktopState>;
-  activeView: SidebarView;
-  askScope: "all" | "current";
-  askMessages: AskChatEntry[];
-  onAskMessagesChange: (
-    updater: AskChatEntry[] | ((prev: AskChatEntry[]) => AskChatEntry[]),
-  ) => void;
-  defaultMicrophone: string | null;
-  showOnboarding: boolean;
-  pendingSeek: { conversationId: string; ms: number; seq: number } | null;
-  onSeekConsumed: () => void;
-  transcriptSearchRef: RefObject<HTMLInputElement>;
-  onCompleteOnboarding: () => void;
-  onStartFromOnboarding: () => void;
-  onImportAudio: () => void;
-  onOpenOnboarding: () => void;
-  onOpenSettings: (category?: SettingsCategory) => void;
-  onOpenCitation: (conversationId: string, ms: number) => void;
-  onAskAboutCall: () => void;
-  onCloseAsk: () => void;
-  onNotify: (message: string, isError?: boolean) => void;
-}) {
-  if (showOnboarding) {
-    return (
-      <OnboardingView
-        view={view}
-        pending={desktop.pending === "start"}
-        pendingDownload={desktop.pending === "download"}
-        onComplete={onCompleteOnboarding}
-        onStartRecording={onStartFromOnboarding}
-        onImportAudio={onImportAudio}
-        onUpdateSettings={(settings) =>
-          desktop.updateSettings(settings, { silent: true })
-        }
-        onDownloadModel={desktop.downloadModel}
-        onDownloadEngine={desktop.downloadEngine}
-        onDownloadSherpaEngine={desktop.downloadSherpaEngine}
-        onCancelDownload={desktop.cancelDownload}
-        onCheckPreflight={desktop.checkPreflight}
-        onOpenPermissionSettings={desktop.openPermissionSettings}
-      />
-    );
-  }
-
-  if (view.stage === "recording" && view.recording !== null) {
-    return (
-      <RecordingView
-        recording={view.recording}
-        transcriptionMode={view.settings.transcription_mode}
-        asrEngine={view.settings.asr_engine}
-        pending={desktop.pending === "stop"}
-        uiLanguage={view.settings.ui_language}
-        platform={view.engine.platform}
-        shortcuts={view.settings.shortcuts}
-        onStop={desktop.stopRecording}
-        onCaptureScreenshot={() => void desktop.captureScreenshotNow()}
-        onQuickAnnotate={desktop.openQuickAnnotateHud}
-        onToggleScreenPause={desktop.toggleScreenCapturePause}
-        onOpenPermissionSettings={desktop.openPermissionSettings}
-      />
-    );
-  }
-
-  if (view.stage === "processing" && view.processing !== null) {
-    return (
-      <ProcessingView
-        processing={view.processing}
-        asrEngine={view.settings.asr_engine}
-        uiLanguage={view.settings.ui_language}
-      />
-    );
-  }
-
-  if (activeView === "ask") {
-    return (
-      <AskView
-        view={view}
-        aiConfigured={view.settings.ai.provider !== "disabled"}
-        initialScope={askScope}
-        messages={askMessages}
-        onMessagesChange={onAskMessagesChange}
-        onOpenSettings={() => onOpenSettings("ai")}
-        onUpdateSettings={desktop.updateSettings}
-        onOpenCitation={onOpenCitation}
-        onClose={onCloseAsk}
-      />
-    );
-  }
-
-  if (view.stage === "ready") {
-    return (
-      <ReadyView
-        view={view}
-        pending={desktop.pending === "start"}
-        defaultMicrophone={defaultMicrophone}
-        onStart={desktop.startRecording}
-        onImportAudio={onImportAudio}
-        onOpenSettings={() => onOpenSettings("speech")}
-        onOpenOnboarding={onOpenOnboarding}
-      />
-    );
-  }
-
-  if (view.stage === "result_ready") {
-    const selectedId = view.selected_conversation_id;
-    const selectedRec = view.recordings.find(
-      (r) => r.conversation_id === selectedId,
-    );
-    const canTranscribe =
-      isActiveEngineFound(view) && view.engine.active_model_installed;
-
-    return (
-      <TranscriptView
-        key={selectedId ?? "none"}
-        conversationId={selectedId}
-        audioBaseUrl={view.audio_base_url}
-        turns={view.turns}
-        analysis={view.analysis}
-        notes={view.notes ?? []}
-        aiTemplates={
-          view.settings.ai.templates ??
-          defaultAiTemplatesForLang(view.settings.ui_language)
-        }
-        aiProjectRules={view.settings.ai.project_rules ?? []}
-        aiExportFolder={view.settings.ai.export_folder ?? null}
-        screenshots={view.screenshots ?? []}
-        audioTracks={view.audio_tracks}
-        durationMs={selectedRec?.duration_ms ?? 0}
-        recordingTitle={view.recording_title}
-        recordingStatus={selectedRec?.status ?? null}
-        canTranscribe={canTranscribe}
-        aiConfigured={view.settings.ai.provider !== "disabled"}
-        aiSettings={view.settings.ai}
-        appleIntelligenceAvailable={view.engine.apple_intelligence_available}
-        aiModel={view.settings.ai.model}
-        defaultAnalysisPreset={view.settings.ai.analysis_preset ?? "auto"}
-        initialTab={getDemoPreset() === "visuals" ? "visuals" : "transcript"}
-        analyzing={
-          selectedId !== null && view.analyzing_conversation_id === selectedId
-        }
-        analysisStage={view.analysis_stage}
-        initialSeek={
-          pendingSeek && pendingSeek.conversationId === selectedId
-            ? { ms: pendingSeek.ms, seq: pendingSeek.seq }
-            : null
-        }
-        pending={desktop.pending}
-        copyFlashKey={desktop.copyFlashKey}
-        pathCopyFlashKey={desktop.pathCopyFlashKey}
-        uiLanguage={view.settings.ui_language}
-        searchInputRef={transcriptSearchRef}
-        onRenameRecording={(title) => {
-          if (selectedId) desktop.renameRecording(selectedId, title);
-        }}
-        onReTranscribe={() => {
-          if (selectedId) desktop.reTranscribe(selectedId);
-        }}
-        onAnalyze={(preset) => {
-          if (selectedId) desktop.analyzeRecording(selectedId, preset);
-        }}
-        onRunTemplates={(templateIds, customPrompt, customTitle) => {
-          if (selectedId) {
-            desktop.runAiTemplates(selectedId, templateIds, customPrompt, customTitle);
-          }
-        }}
-        onDeleteAiNote={(noteId) => {
-          if (selectedId) {
-            void desktop.deleteAiNote(selectedId, noteId);
-          }
-        }}
-        onUpdateAiNote={(noteId, markdown) => {
-          if (selectedId) {
-            return desktop.updateAiNote(selectedId, noteId, markdown);
-          }
-          return Promise.resolve(false);
-        }}
-        onSelectAi={(nextAi) => {
-          void desktop.updateSettings({
-            ...view.settings,
-            ai: nextAi,
-          });
-        }}
-        onCancelAnalyze={desktop.cancelAnalysis}
-        onSeekConsumed={onSeekConsumed}
-        onRenameSpeaker={(oldName, newName) => {
-          if (selectedId) desktop.renameSpeaker(selectedId, oldName, newName);
-        }}
-        onCopyAnalysis={desktop.copyAnalysis}
-        onCopyFullNote={(noteId) => desktop.copyFullNote(noteId)}
-        onNotify={onNotify}
-        onOpenSettings={onOpenSettings}
-        onCopy={() => desktop.copyTranscript()}
-        onCopyPath={desktop.copyResultPath}
-        onOpenFolder={() => desktop.openResultFolder()}
-        onAskAboutCall={onAskAboutCall}
-        onSaveScreenshotAnnotations={(shotId, annotations, caption) =>
-          selectedId
-            ? desktop.updateScreenshotAnnotations(selectedId, shotId, annotations, caption)
-            : Promise.resolve(false)
-        }
-        onSetScreenshotStatus={(shotId, status) => {
-          if (selectedId) {
-            void desktop.setScreenshotStatus(selectedId, shotId, status);
-          }
-        }}
-        onDeleteScreenshot={(shotId) => {
-          if (selectedId) {
-            void desktop.deleteScreenshot(selectedId, shotId);
-          }
-        }}
-        onCopyScreenshotImage={(shotId) => {
-          if (selectedId) {
-            void desktop.copyScreenshotImage(selectedId, shotId);
-          }
-        }}
-        onDescribeScreenshotAi={async (shotId) => {
-          if (selectedId) {
-            await desktop.analyzeScreenshotVisual(selectedId, shotId);
-          }
-        }}
-      />
-    );
-  }
-
-  return (
-    <FailureView
-      message={
-        view.error_message ?? getStrings(view.settings.ui_language).defaultError
-      }
-      uiLanguage={view.settings.ui_language}
-      onNewRecording={desktop.startRecording}
-      onOpenSettings={() => onOpenSettings("speech")}
-      pending={desktop.pending === "start"}
-    />
-  );
-}
-
-function initialSidebarView(): SidebarView {
-  const demo = getDemoPreset();
-  if (demo === "ask") return "ask";
-  return "library";
-}
-
-function QuickAnnotateHud({
-  convId,
-  shotId,
-}: {
-  convId: string;
-  shotId: string;
-}) {
-  const [ctx, setCtx] = useState<LiveScreenshotContext | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void getLiveScreenshotContext(convId, shotId)
-      .then((res) => {
-        if (!cancelled) setCtx(res);
-      })
-      .catch((e) => {
-        if (!cancelled) setErr(e instanceof Error ? e.message : String(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [convId, shotId]);
-
-  const closeHud = () => {
-    try {
-      void getCurrentWindow().close();
-    } catch {
-      window.close();
-    }
-  };
-
-  if (err) {
-    const hudStrings = getStrings(readInitialUiLanguage());
-    return (
-      <div className="annotator-hud" style={{ padding: 24, color: "#ff6b6b" }}>
-        <p>{err}</p>
-        <button type="button" className="btn btn--ghost" onClick={closeHud}>
-          {hudStrings.transcript.annotatorClose}
-        </button>
+    <main className="app-shell app-shell--empty">
+      <div className="app-main">
+        <div className="boot-screen" role="status" aria-live="polite">
+          <div className="boot-mic-anchor">
+            <AcousticWaveField mood="processing" />
+            <BrandMark
+              className="brand-mark brand-mark--boot"
+              showDots={false}
+              mood="processing"
+            />
+          </div>
+          <h1 className="brand brand--boot">Voxi</h1>
+          <p className="boot">{bootStrings.booting}</p>
+          <p className="boot-sub">{bootStrings.bootingSubtitle}</p>
+          <div className="boot-progress" aria-hidden="true">
+            <span className="boot-progress__bar" />
+          </div>
+        </div>
       </div>
-    );
-  }
-  if (!ctx) {
-    return (
-      <div className="annotator-hud" style={{ alignItems: "center", justifyContent: "center" }}>
-        <BrandMark mood="idle" />
-      </div>
-    );
-  }
-
-  return (
-    <ScreenshotAnnotator
-      conversationId={convId}
-      screenshot={ctx.screenshot}
-      audioBaseUrl={ctx.audio_base_url}
-      uiLanguage={ctx.ui_language}
-      quickMode
-      onSave={async (annotations, caption) => {
-        await saveLiveScreenshotAnnotations(convId, shotId, annotations, caption);
-      }}
-      onClose={closeHud}
-    />
+    </main>
   );
 }
 
@@ -454,6 +81,12 @@ export function App() {
     typeof window !== "undefined"
       ? new URLSearchParams(window.location.search)
       : null;
+  if (getDemoPreset() === "boot") {
+    return <BootScreen />;
+  }
+  if (quickParams?.get("dictationHud") === "1") {
+    return <DictationHud />;
+  }
   const isQuickHud = quickParams?.get("quickAnnotate") === "1";
   const quickConv = quickParams?.get("conv") ?? "";
   const quickShot = quickParams?.get("shot") ?? "";
@@ -477,6 +110,11 @@ function MainApp() {
   const [defaultMicrophone, setDefaultMicrophone] = useState<string | null>(null);
   const [availableUpdate, setAvailableUpdate] =
     useState<UpdateCheckResult | null>(null);
+  const [detectedCall, setDetectedCall] = useState<CallDetectedPayload | null>(null);
+  const [callCountdown, setCallCountdown] = useState<number | null>(null);
+  const [silencePromptMinutes, setSilencePromptMinutes] = useState<number | null>(null);
+  const startRecRef = useRef(desktop.startRecording);
+  startRecRef.current = desktop.startRecording;
   const sidebarSearchRef = useRef<HTMLInputElement>(null);
   const transcriptSearchRef = useRef<HTMLInputElement>(null);
   const settingsRequestCloseRef = useRef<(() => void) | null>(null);
@@ -624,6 +262,10 @@ function MainApp() {
       desktop.view.stage === "processing"
     ) {
       setActiveView("library");
+      setDetectedCall(null);
+      setCallCountdown(null);
+    } else {
+      setSilencePromptMinutes(null);
     }
     if (!onboardingAutoChecked) {
       setOnboardingAutoChecked(true);
@@ -649,7 +291,23 @@ function MainApp() {
         }
       }
     }
-  }, [desktop.view, onboardingAutoChecked, activeView]);
+  }, [desktop.view, onboardingAutoChecked]);
+
+  useEffect(() => {
+    if (!detectedCall) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+        return;
+      }
+      const key = detectedCall.session_key;
+      setDetectedCall(null);
+      setCallCountdown(null);
+      void dismissDetectedCall(key).catch(() => {});
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [detectedCall]);
 
   const latestUiLangRef = useRef<string>("ru");
   latestUiLangRef.current = desktop.view?.settings.ui_language ?? "ru";
@@ -804,23 +462,59 @@ function MainApp() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  useEffect(() => {
+    if (getDemoPreset() !== null) return;
+    let disposed = false;
+    let unlistenCall: (() => void) | null = null;
+    let unlistenSilence: (() => void) | null = null;
+    void subscribeCallDetected((payload) => {
+      if (disposed) return;
+      setDetectedCall(payload);
+      setCallCountdown(
+        typeof payload.auto_start_secs === "number" && payload.auto_start_secs > 0
+          ? payload.auto_start_secs
+          : null,
+      );
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenCall = fn;
+      })
+      .catch(() => {});
+    void subscribeSilencePrompt((silentSecs) => {
+      if (!disposed) {
+        setSilencePromptMinutes(Math.max(1, Math.round(silentSecs / 60)));
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenSilence = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlistenCall?.();
+      unlistenSilence?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!detectedCall || callCountdown === null) return;
+    if (callCountdown <= 0) {
+      setDetectedCall(null);
+      setCallCountdown(null);
+      setActiveView("library");
+      startRecRef.current();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setCallCountdown((cur) => (cur !== null ? cur - 1 : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [detectedCall, callCountdown]);
+
   if (desktop.view === null) {
-    const bootStrings = getStrings(readInitialUiLanguage());
-    return (
-      <main className="app-shell app-shell--empty">
-        <div className="app-main">
-          <div className="boot-screen" role="status" aria-live="polite">
-            <BrandMark className="boot-mark" mood="processing" />
-            <h1 className="brand brand--boot">Voxi</h1>
-            <p className="boot">{bootStrings.booting}</p>
-            <p className="boot-sub">{bootStrings.bootingSubtitle}</p>
-            <div className="boot-progress" aria-hidden="true">
-              <span className="boot-progress__bar" />
-            </div>
-          </div>
-        </div>
-      </main>
-    );
+    return <BootScreen />;
   }
 
   const showOnboarding =
@@ -968,9 +662,13 @@ function MainApp() {
         searchInputRef={sidebarSearchRef}
         onToggleAsk={toggleAskView}
         onSelectRecording={handleOpenRecording}
+        onOpenCitation={handleOpenCitation}
         onRenameRecording={desktop.renameRecording}
+        onSetRecordingProject={desktop.setRecordingProject}
         onDeleteRecording={desktop.deleteRecording}
         onAnalyzeRecording={(id) => desktop.analyzeRecording(id)}
+        onBatchAnalyze={() => desktop.batchAnalyzeUnanalyzed()}
+        onCancelBatch={desktop.cancelBatch}
         onCopyTranscript={(id) => void handleCopyTranscriptFor(id)}
         onOpenFolder={(id) => void handleOpenFolderFor(id)}
         onNewRecording={() => {
@@ -995,6 +693,8 @@ function MainApp() {
           pendingSeek={pendingSeek}
           onSeekConsumed={() => setPendingSeek(null)}
           transcriptSearchRef={transcriptSearchRef}
+          silencePromptMinutes={silencePromptMinutes}
+          onDismissSilencePrompt={() => setSilencePromptMinutes(null)}
           onCompleteOnboarding={completeOnboarding}
           onStartFromOnboarding={startFromOnboarding}
           onImportAudio={handleImportAudio}
@@ -1006,6 +706,83 @@ function MainApp() {
           onNotify={notifyLocal}
         />
       </AppShell>
+
+      {detectedCall && desktop.view.stage !== "recording" && (
+        <div
+          className="call-detect-banner"
+          role="region"
+          aria-label={appStrings.settings.callDetectedTitle(detectedCall.app_name)}
+          aria-live="polite"
+        >
+          <div className="call-detect-banner__head">
+            <span className="status-dot status-dot--live" aria-hidden="true" />
+            <strong className="call-detect-banner__title">
+              {appStrings.settings.callDetectedTitle(detectedCall.app_name)}
+            </strong>
+          </div>
+          {callCountdown !== null && (
+            <p className="call-detect-banner__countdown">
+              {appStrings.settings.callDetectedAutoCountdown(callCountdown)}
+            </p>
+          )}
+          <div className="call-detect-banner__actions">
+            <button
+              type="button"
+              className="btn btn--primary btn--compact"
+              onClick={() => {
+                setDetectedCall(null);
+                setCallCountdown(null);
+                setActiveView("library");
+                desktop.startRecording();
+              }}
+            >
+              <span>{appStrings.settings.callDetectedRecordBtn}</span>
+            </button>
+            {callCountdown !== null ? (
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={() => {
+                  const key = detectedCall.session_key;
+                  setDetectedCall(null);
+                  setCallCountdown(null);
+                  void dismissDetectedCall(key).catch(() => {});
+                }}
+              >
+                <span>{appStrings.settings.callDetectedCancelAutoBtn}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn--ghost btn--compact"
+                onClick={() => {
+                  const key = detectedCall.session_key;
+                  setDetectedCall(null);
+                  void dismissDetectedCall(key).catch(() => {});
+                }}
+              >
+                <span>{appStrings.settings.callDetectedSkipBtn}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn--subtle btn--compact"
+              onClick={() => {
+                const app = detectedCall.app_name;
+                setDetectedCall(null);
+                setCallCountdown(null);
+                void ignoreCallDetectionApp(app)
+                  .then((next) => {
+                    void desktop.updateSettings(next.settings, { silent: true });
+                  })
+                  .catch(() => {});
+              }}
+            >
+              <span>{appStrings.settings.callDetectedIgnoreBtn(detectedCall.app_name)}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {draggingAudio && (
         <div className="drop-audio-overlay" aria-live="polite">
@@ -1046,6 +823,7 @@ function MainApp() {
           onDownloadModel={desktop.downloadModel}
           onDownloadEngine={desktop.downloadEngine}
           onDownloadSherpaEngine={desktop.downloadSherpaEngine}
+          onDownloadDiarizationModel={desktop.downloadDiarizationModel}
           onDeleteStorageItems={desktop.deleteStorageItems}
           onCancelDownload={desktop.cancelDownload}
           onCheckPreflight={desktop.checkPreflight}

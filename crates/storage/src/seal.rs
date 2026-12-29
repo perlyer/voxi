@@ -7,7 +7,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use voxi_domain::{ArtifactV1, ConversationId, ManifestV1};
 
-use crate::StorageError;
+use crate::{segment::map_ordered_in_parallel, StorageError};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SealedConversation {
@@ -24,8 +24,11 @@ pub(crate) fn seal(
     // a long recording verifies hundreds of them, so they are spread over the
     // available cores. Results keep the input order, and so does the first
     // error reported.
-    let artifacts =
-        map_ordered_in_parallel(&files, |relative_path| verify_segment(&root, relative_path))?;
+    let artifacts = map_ordered_in_parallel(
+        &files,
+        || StorageError::Io(io::Error::other("segment verification panicked")),
+        |relative_path| verify_segment(&root, relative_path),
+    )?;
     Ok(SealedConversation {
         root,
         manifest: ManifestV1::new(conversation_id, artifacts),
@@ -245,36 +248,6 @@ fn verify_segment(root: &Path, relative_path: &str) -> Result<ArtifactV1, Storag
     })
 }
 
-/// Applies `check` to every item on the available cores and returns the
-/// results in input order. Every worker is joined before anything is
-/// reported, so a later worker's panic can never escape; a panic becomes an
-/// error, and the earliest failing item's error wins.
-fn map_ordered_in_parallel<I: Sync, T: Send>(
-    items: &[I],
-    check: impl Fn(&I) -> Result<T, StorageError> + Sync,
-) -> Result<Vec<T>, StorageError> {
-    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let per_worker = items.len().div_ceil(workers).max(1);
-    let outcomes: Vec<_> = std::thread::scope(|scope| {
-        let check = &check;
-        let handles: Vec<_> = items
-            .chunks(per_worker)
-            .map(|chunk| {
-                scope.spawn(move || chunk.iter().map(check).collect::<Result<Vec<_>, _>>())
-            })
-            .collect();
-        handles.into_iter().map(|handle| handle.join()).collect()
-    });
-    let mut results = Vec::with_capacity(items.len());
-    for outcome in outcomes {
-        let verified = outcome.map_err(|_| {
-            StorageError::Io(std::io::Error::other("segment verification panicked"))
-        })?;
-        results.extend(verified?);
-    }
-    Ok(results)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,11 +256,15 @@ mod tests {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     }
 
+    fn panic_error() -> StorageError {
+        StorageError::Io(io::Error::other("segment verification panicked"))
+    }
+
     #[test]
     fn the_earliest_error_is_reported_even_when_a_later_worker_panics() {
         let items: Vec<usize> = (0..workers() * 2 + 2).collect();
         let last = items.len() - 1;
-        let outcome = map_ordered_in_parallel(&items, |&item| {
+        let outcome = map_ordered_in_parallel(&items, panic_error, |&item| {
             if item == 0 {
                 // Let the later worker reach its panic before this error returns.
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -304,7 +281,7 @@ mod tests {
     #[test]
     fn a_panicking_worker_is_reported_as_an_error() {
         let items: Vec<usize> = (0..workers() * 2 + 2).collect();
-        let outcome = map_ordered_in_parallel(&items, |&item| {
+        let outcome = map_ordered_in_parallel(&items, panic_error, |&item| {
             if item == 1 {
                 panic!("injected worker panic");
             }

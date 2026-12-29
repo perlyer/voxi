@@ -107,3 +107,67 @@ public func voxi_apple_intelligence_generate(
 public func voxi_apple_intelligence_free(_ ptr: UnsafeMutablePointer<CChar>?) {
     voxiAppleIntelligenceFreeImpl(ptr: ptr)
 }
+
+@_cdecl("voxi_calendar_fetch_events")
+public func voxi_calendar_fetch_events(
+    _ fromMs: Int64,
+    _ toMs: Int64,
+    _ requestAccess: Int32,
+    _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ outError: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    voxiCalendarFetchEventsImpl(
+        fromMs: fromMs,
+        toMs: toMs,
+        requestAccess: requestAccess,
+        outJson: outJson,
+        outError: outError
+    )
+}
+
+@_cdecl("voxi_calendar_free")
+public func voxi_calendar_free(_ ptr: UnsafeMutablePointer<CChar>?) {
+    voxiCalendarFreeImpl(ptr: ptr)
+}
+
+@_cdecl("voxi_send_notification")
+public func voxi_send_notification(
+    _ title: UnsafePointer<CChar>?,
+    _ body: UnsafePointer<CChar>?
+) -> Int32 {
+    voxiSendNotificationImpl(titleRaw: title, bodyRaw: body)
+}
+
+@_cdecl("voxi_mic_create")
+public func voxi_mic_create(
+    _ context: UnsafeMutableRawPointer?,
+    _ pcm: VoxiMicPcmCallback?
+) -> UnsafeMutableRawPointer? {
+    guard let pcm else { return nil }
+    return Unmanaged.passRetained(MicOnlySession(context: context, pcmCallback: pcm)).toOpaque()
+}
+
+@_cdecl("voxi_mic_set_microphone")
+public func voxi_mic_set_microphone(_ handle: UnsafeMutableRawPointer?, _ microphoneUID: UnsafePointer<CChar>?) {
+    guard let handle else { return }
+    let uid = microphoneUID.map { String(cString: $0) }
+    Unmanaged<MicOnlySession>.fromOpaque(handle).takeUnretainedValue().setPreferredMicrophoneID(uid)
+}
+
+@_cdecl("voxi_mic_start")
+public func voxi_mic_start(_ handle: UnsafeMutableRawPointer?) -> Int32 {
+    guard let handle else { return -1 }
+    return Unmanaged<MicOnlySession>.fromOpaque(handle).takeUnretainedValue().start()
+}
+
+@_cdecl("voxi_mic_stop")
+public func voxi_mic_stop(_ handle: UnsafeMutableRawPointer?) -> Int32 {
+    guard let handle else { return -1 }
+    return Unmanaged<MicOnlySession>.fromOpaque(handle).takeUnretainedValue().stop()
+}
+
+@_cdecl("voxi_mic_destroy")
+public func voxi_mic_destroy(_ handle: UnsafeMutableRawPointer?) {
+    guard let handle else { return }
+    Unmanaged<MicOnlySession>.fromOpaque(handle).release()
+}

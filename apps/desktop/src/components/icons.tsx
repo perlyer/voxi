@@ -713,3 +713,55 @@ export function IconRedo() {
     </svg>
   );
 }
+
+export function IconUsers() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <circle cx="6" cy="5.25" r="2.25" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        d="M2.25 13 C2.25 10.6 3.9 9.25 6 9.25 C8.1 9.25 9.75 10.6 9.75 13"
+      />
+      <circle cx="11.2" cy="5.75" r="1.75" fill="none" stroke="currentColor" strokeWidth="1.35" />
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        d="M11 9.4 C12.55 9.55 13.75 10.75 13.75 12.75"
+      />
+    </svg>
+  );
+}
+
+export function IconWaveform() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        d="M2.25 6.75 V9.25 M5 4.25 V11.75 M8 2.5 V13.5 M11 5 V11 M13.75 7 V9"
+      />
+    </svg>
+  );
+}
+
+export function IconPlug() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M6 2.25 V5.25 M10 2.25 V5.25 M4.25 5.25 H11.75 V7.75 A3.75 3.75 0 0 1 8 11.5 A3.75 3.75 0 0 1 4.25 7.75 Z M8 11.5 V13.75"
+      />
+    </svg>
+  );
+}

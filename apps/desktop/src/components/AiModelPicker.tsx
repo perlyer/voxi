@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isTriggerOutOfView, usePopoverDismiss } from "../hooks/useFloatingPopover";
+import { handleTabListKeyDown } from "../hooks/useTabListKeys";
 import { createPortal } from "react-dom";
 
 import {
@@ -79,32 +81,10 @@ export function AiModelPicker({
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current) return;
-    const isDetached = (el: HTMLElement): boolean => {
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) return true;
-      if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) {
-        return true;
-      }
-      let p = el.parentElement;
-      while (p && p !== document.body && p !== document.documentElement) {
-        const cs = window.getComputedStyle(p);
-        const clipsY =
-          cs.overflowY === "auto" ||
-          cs.overflowY === "scroll" ||
-          cs.overflowY === "hidden" ||
-          cs.overflowY === "clip";
-        if (clipsY) {
-          const pr = p.getBoundingClientRect();
-          if (r.top < pr.top - 2 || r.bottom > pr.bottom + 2) return true;
-        }
-        p = p.parentElement;
-      }
-      return false;
-    };
     const updatePosition = (closeIfDetached = false) => {
       const el = triggerRef.current;
       if (!el) return;
-      if (closeIfDetached && isDetached(el)) {
+      if (closeIfDetached && isTriggerOutOfView(el)) {
         setOpen(false);
         return;
       }
@@ -120,7 +100,7 @@ export function AiModelPicker({
         (openUpward && (spaceAbove >= 220 || spaceAbove >= spaceBelow)) ||
         (!openUpward && spaceBelow < 260 && spaceAbove > spaceBelow);
       const availSpace = preferUp ? spaceAbove : spaceBelow;
-      const maxHeight = Math.min(340, Math.max(120, availSpace));
+      const maxHeight = Math.min(340, Math.max(0, availSpace));
       if (preferUp) {
         setCoords({
           bottom: window.innerHeight - rect.top + 6,
@@ -164,18 +144,20 @@ export function AiModelPicker({
     setHighlightedIndex(0);
   }, [activeTabKey, search, open]);
 
+  const pickerRefs = useMemo(() => [menuRef, triggerRef], []);
+  const closePicker = useCallback(() => setOpen(false), []);
+  usePopoverDismiss({
+    open,
+    refs: pickerRefs,
+    onClose: closePicker,
+    eventType: "mousedown",
+    eventTarget: "document",
+    handleEscape: false,
+  });
+
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (
-        menuRef.current?.contains(target) ||
-        triggerRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setOpen(false);
-    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -208,10 +190,8 @@ export function AiModelPicker({
         }
       }
     };
-    document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open, filteredModels, highlightedIndex, selectedProvider, ai, onSelectAi]);
@@ -279,6 +259,7 @@ export function AiModelPicker({
                 className="ai-model-picker-providers"
                 role="tablist"
                 aria-label={s.aiProviderLabel}
+                onKeyDown={(e) => handleTabListKeyDown(e)}
               >
                 {providers.map((p) => (
                   <button

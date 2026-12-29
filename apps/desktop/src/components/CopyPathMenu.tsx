@@ -1,12 +1,17 @@
 import {
+  useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FocusEvent,
   type KeyboardEvent,
 } from "react";
+import { createPortal } from "react-dom";
 
+import { isTriggerOutOfView, usePopoverDismiss } from "../hooks/useFloatingPopover";
 import { getStrings } from "../i18n";
 import type { ResultPathKind } from "../model";
 import { IconCheck, IconPath } from "./icons";
@@ -48,8 +53,10 @@ export function CopyPathMenu({
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const choiceRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const menuId = useId();
 
@@ -67,16 +74,77 @@ export function CopyPathMenu({
     if (open) choiceRefs.current[active]?.focus();
   }, [open, active]);
 
-  useEffect(() => {
-    if (!open) return;
-    const closeOnOutsidePress = (event: Event) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
+  const dismiss = useCallback(() => setOpen(false), []);
+  const dismissRefs = useMemo(() => [buttonRef, menuRef], []);
+  usePopoverDismiss({
+    open,
+    refs: dismissRefs,
+    onClose: dismiss,
+    eventType: "pointerdown",
+    eventTarget: "document",
+    focusOnEscapeRef: buttonRef,
+  });
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+    const updatePosition = (closeIfDetached = false) => {
+      const btn = buttonRef.current;
+      if (!btn) return;
+      if (closeIfDetached && isTriggerOutOfView(btn)) {
         setOpen(false);
+        return;
       }
+      const rect = btn.getBoundingClientRect();
+      const menuRect = menuRef.current?.getBoundingClientRect();
+      const width = menuRect?.width ?? 220;
+      const height = menuRect?.height ?? kinds.length * 34 + 10;
+      const pad = 8;
+
+      let left = rect.right - width;
+      if (left < pad) left = pad;
+      if (left + width > window.innerWidth - pad) {
+        left = Math.max(pad, window.innerWidth - width - pad);
+      }
+
+      const spaceBelow = window.innerHeight - rect.bottom - pad;
+      const spaceAbove = rect.top - pad;
+      let top =
+        spaceBelow < height && spaceAbove > spaceBelow
+          ? rect.top - height - 6
+          : rect.bottom + 6;
+      if (top + height > window.innerHeight - pad) {
+        top = Math.max(pad, window.innerHeight - height - pad);
+      }
+      if (top < pad) top = pad;
+
+      setCoords((prev) =>
+        prev && prev.left === left && prev.top === top ? prev : { left, top },
+      );
     };
-    document.addEventListener("pointerdown", closeOnOutsidePress);
-    return () => document.removeEventListener("pointerdown", closeOnOutsidePress);
-  }, [open]);
+
+    const handleScroll = (event: Event) => {
+      if (
+        menuRef.current &&
+        event.target instanceof Node &&
+        menuRef.current.contains(event.target)
+      ) {
+        return;
+      }
+      updatePosition(true);
+    };
+    const handleResize = () => updatePosition(true);
+
+    updatePosition(false);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, true);
+    return () => {
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
+    };
+  }, [open, kinds.length]);
 
   const close = () => {
     setOpen(false);
@@ -99,12 +167,23 @@ export function CopyPathMenu({
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       setActive((index) => (index + kinds.length - 1) % kinds.length);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setActive(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setActive(kinds.length - 1);
     }
   };
 
-  const onFocusLeave = (event: FocusEvent<HTMLDivElement>) => {
+  const onFocusLeave = (event: FocusEvent<HTMLElement>) => {
     const next = event.relatedTarget;
-    if (open && next instanceof Node && !rootRef.current?.contains(next)) {
+    if (
+      open &&
+      next instanceof Node &&
+      !rootRef.current?.contains(next) &&
+      !menuRef.current?.contains(next)
+    ) {
       setOpen(false);
     }
   };
@@ -138,31 +217,39 @@ export function CopyPathMenu({
           </span>
         </span>
       </button>
-      {open && (
-        <div
-          id={menuId}
-          role="menu"
-          aria-label={s.copyPathMenuLabel}
-          className="copy-path-menu__list"
-          onKeyDown={onMenuKeyDown}
-        >
-          {kinds.map((kind, index) => (
-            <button
-              key={kind}
-              ref={(node) => {
-                choiceRefs.current[index] = node;
-              }}
-              type="button"
-              role="menuitem"
-              tabIndex={index === active ? 0 : -1}
-              className="copy-path-menu__item"
-              onClick={() => choose(kind)}
-            >
-              {s.copyPathChoices[kind]}
-            </button>
-          ))}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            id={menuId}
+            role="menu"
+            aria-label={s.copyPathMenuLabel}
+            className="copy-path-menu__list"
+            style={{
+              left: `${coords?.left ?? 8}px`,
+              top: `${coords?.top ?? 8}px`,
+            }}
+            onKeyDown={onMenuKeyDown}
+            onBlur={onFocusLeave}
+          >
+            {kinds.map((kind, index) => (
+              <button
+                key={kind}
+                ref={(node) => {
+                  choiceRefs.current[index] = node;
+                }}
+                type="button"
+                role="menuitem"
+                tabIndex={index === active ? 0 : -1}
+                className="copy-path-menu__item"
+                onClick={() => choose(kind)}
+              >
+                {s.copyPathChoices[kind]}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

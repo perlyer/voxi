@@ -86,6 +86,43 @@ const MIN_VALID_SAMPLE_RATE: usize = 4_000;
 const MAX_VALID_SAMPLE_RATE: usize = 384_000;
 
 /// Streams FLAC blocks incrementally so long 1h-3h recordings avoid multi-GB 48 kHz allocations.
+#[inline]
+fn scale_flac_sample_to_i16(raw: i32, down_shift: u32, up_shift: u32) -> i16 {
+    let scaled = if down_shift > 0 {
+        raw >> down_shift
+    } else if up_shift > 0 {
+        raw << up_shift
+    } else {
+        raw
+    };
+    scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+fn for_each_flac_block<R: std::io::Read>(
+    block_reader: &mut claxon::FlacReader<R>,
+    mut block_buf: Vec<i32>,
+    channels: usize,
+    mut on_block: impl FnMut(&claxon::Block),
+) -> io::Result<u64> {
+    let mut total_src_frames = 0_u64;
+    let mut blocks = block_reader.blocks();
+    while let Some(block) = blocks
+        .read_next_or_eof(block_buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    {
+        if (block.channels() as usize) < channels {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FLAC block channel count mismatch",
+            ));
+        }
+        total_src_frames = total_src_frames.saturating_add(block.duration() as u64);
+        on_block(&block);
+        block_buf = block.into_buffer();
+    }
+    Ok(total_src_frames)
+}
+
 pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error> {
     let file = File::open(path)?;
     let mut reader =
@@ -102,9 +139,7 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
 
     let down_shift = info.bits_per_sample.saturating_sub(16);
     let up_shift = 16_u32.saturating_sub(info.bits_per_sample);
-    let mut total_src_frames = 0_u64;
-    let mut block_reader = reader.blocks();
-    let mut block_buf = Vec::new();
+    let block_buf = Vec::new();
 
     if sample_rate == CAPTURE_SAMPLE_RATE {
         let est_16k = info
@@ -113,29 +148,15 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
             .unwrap_or(0);
         let mut pcm_16k = Vec::with_capacity(est_16k);
         let mut carry_i16: Vec<i16> = Vec::new();
-        while let Some(block) = block_reader
-            .read_next_or_eof(block_buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        {
-            if (block.channels() as usize) < channels {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "FLAC block channel count mismatch",
-                ));
-            }
+        let total_src_frames = for_each_flac_block(&mut reader, block_buf, channels, |block| {
             let frames = block.duration() as usize;
-            total_src_frames = total_src_frames.saturating_add(frames as u64);
             for frame_idx in 0..frames {
                 for ch in 0..channels {
-                    let raw = block.sample(ch as u32, frame_idx as u32);
-                    let scaled = if down_shift > 0 {
-                        raw >> down_shift
-                    } else if up_shift > 0 {
-                        raw << up_shift
-                    } else {
-                        raw
-                    };
-                    carry_i16.push(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+                    carry_i16.push(scale_flac_sample_to_i16(
+                        block.sample(ch as u32, frame_idx as u32),
+                        down_shift,
+                        up_shift,
+                    ));
                 }
             }
             let consumable = (carry_i16.len() / (channels * 3)) * (channels * 3);
@@ -146,8 +167,7 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
                 ));
                 carry_i16.drain(..consumable);
             }
-            block_buf = block.into_buffer();
-        }
+        })?;
         let duration_ms = (total_src_frames * 1_000) / sample_rate as u64;
         return Ok((pcm_16k, duration_ms));
     }
@@ -158,31 +178,16 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
             .map(|s| (s as usize).min(16_000 * 60 * 4))
             .unwrap_or(0);
         let mut pcm_16k = Vec::with_capacity(est);
-        while let Some(block) = block_reader
-            .read_next_or_eof(block_buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        {
-            if (block.channels() as usize) < channels {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "FLAC block channel count mismatch",
+        let total_src_frames = for_each_flac_block(&mut reader, block_buf, channels, |block| {
+            let frames = block.duration() as usize;
+            for frame_idx in 0..frames {
+                pcm_16k.push(scale_flac_sample_to_i16(
+                    block.sample(0, frame_idx as u32),
+                    down_shift,
+                    up_shift,
                 ));
             }
-            let frames = block.duration() as usize;
-            total_src_frames = total_src_frames.saturating_add(frames as u64);
-            for frame_idx in 0..frames {
-                let raw = block.sample(0, frame_idx as u32);
-                let scaled = if down_shift > 0 {
-                    raw >> down_shift
-                } else if up_shift > 0 {
-                    raw << up_shift
-                } else {
-                    raw
-                };
-                pcm_16k.push(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
-            }
-            block_buf = block.into_buffer();
-        }
+        })?;
         let duration_ms = (total_src_frames * 1_000) / sample_rate as u64;
         return Ok((pcm_16k, duration_ms));
     }
@@ -192,35 +197,20 @@ pub fn decode_flac_to_16k_mono(path: &Path) -> Result<(Vec<i16>, u64), io::Error
         .map(|s| (s as usize).min(48_000 * 60 * 4))
         .unwrap_or(0);
     let mut mono_i16 = Vec::with_capacity(est_mono);
-    while let Some(block) = block_reader
-        .read_next_or_eof(block_buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-    {
-        if (block.channels() as usize) < channels {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "FLAC block channel count mismatch",
-            ));
-        }
+    let total_src_frames = for_each_flac_block(&mut reader, block_buf, channels, |block| {
         let frames = block.duration() as usize;
-        total_src_frames = total_src_frames.saturating_add(frames as u64);
         for frame_idx in 0..frames {
             let mut sum = 0_i64;
             for ch in 0..channels {
-                let raw = block.sample(ch as u32, frame_idx as u32);
-                let scaled = if down_shift > 0 {
-                    raw >> down_shift
-                } else if up_shift > 0 {
-                    raw << up_shift
-                } else {
-                    raw
-                };
-                sum += i64::from(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+                sum += i64::from(scale_flac_sample_to_i16(
+                    block.sample(ch as u32, frame_idx as u32),
+                    down_shift,
+                    up_shift,
+                ));
             }
             mono_i16.push((sum / channels as i64) as i16);
         }
-        block_buf = block.into_buffer();
-    }
+    })?;
     let duration_ms = (total_src_frames * 1_000) / sample_rate as u64;
     let pcm_16k = resample_linear_i16_to_16k_mono(&mono_i16, 1, sample_rate);
     Ok((pcm_16k, duration_ms))

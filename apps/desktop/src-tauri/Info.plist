@@ -6,6 +6,10 @@
 	<string>Voxi records your microphone locally to transcribe calls.</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Voxi captures system audio via Screen Recording to transcribe the other side of calls locally.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Voxi reads your local calendars to show upcoming meetings and prepare pre-meeting briefs on your device.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Voxi reads your local calendars to show upcoming meetings and prepare pre-meeting briefs on your device.</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSApplicationCategoryType</key>

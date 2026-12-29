@@ -20,6 +20,7 @@ import {
   downloadSherpaEngine,
   getState,
   getStorageUsage,
+  openExternalUrl,
   openResultFolder,
   reTranscribe,
   startRecording,
@@ -85,6 +86,19 @@ describe("api IPC wrapper", () => {
     expect(invokeMock).toHaveBeenNthCalledWith(4, "analyze_recording", {
       conversationId: "rec-1",
       preset: null,
+    });
+  });
+
+  it("validates external URL protocols before invoking backend or window.open", async () => {
+    invokeMock.mockResolvedValue(undefined);
+
+    await expect(openExternalUrl("javascript:alert(1)")).rejects.toThrow(/unsafe/i);
+    await expect(openExternalUrl("file:///etc/passwd")).rejects.toThrow(/unsafe/i);
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    await openExternalUrl("https://example.com");
+    expect(invokeMock).toHaveBeenCalledWith("open_external_url", {
+      url: "https://example.com/",
     });
   });
 });

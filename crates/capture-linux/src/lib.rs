@@ -1,18 +1,15 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
 
 use async_trait::async_trait;
 #[cfg(target_os = "linux")]
 use voxi_capture_api::{join_threads_bounded, DEFAULT_THREAD_JOIN_TIMEOUT};
-use voxi_capture_api::{
-    load_level, CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics,
-    CaptureSink, PreparedCapture, LEVEL_NONE_BITS,
-};
 pub use voxi_capture_api::{rms_f32, store_level};
+use voxi_capture_api::{
+    CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics, CaptureSink,
+    PreparedCapture, SessionHandles,
+};
 
 pub fn bytes_ne_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
@@ -29,10 +26,9 @@ pub fn resolve_monitor_device_name(pactl_default_sink: Option<&str>) -> String {
     }
 }
 
+#[derive(Default)]
 pub struct LinuxCaptureAdapter {
-    running: Arc<AtomicBool>,
-    system_level: Arc<AtomicU32>,
-    microphone_level: Arc<AtomicU32>,
+    handles: SessionHandles,
     #[cfg(target_os = "linux")]
     microphone_device_id: Option<String>,
     #[cfg(target_os = "linux")]
@@ -40,33 +36,16 @@ pub struct LinuxCaptureAdapter {
     started: bool,
 }
 
-impl Default for LinuxCaptureAdapter {
-    fn default() -> Self {
-        Self {
-            running: Arc::new(AtomicBool::new(false)),
-            system_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
-            microphone_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
-            #[cfg(target_os = "linux")]
-            microphone_device_id: None,
-            #[cfg(target_os = "linux")]
-            threads: Vec::new(),
-            started: false,
-        }
-    }
-}
-
 impl LinuxCaptureAdapter {
     #[cfg(any(target_os = "linux", test))]
-    fn rotate_session_handles(&mut self) -> (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>) {
-        // Fresh per-session atomics prevent a detached thread from a timed-out stop()
-        // from observing running == true again or mutating the next session's levels.
-        let running = Arc::new(AtomicBool::new(true));
-        let system_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
-        let microphone_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
-        self.running = Arc::clone(&running);
-        self.system_level = Arc::clone(&system_level);
-        self.microphone_level = Arc::clone(&microphone_level);
-        (running, system_level, microphone_level)
+    fn rotate_session_handles(
+        &mut self,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        self.handles.rotate()
     }
 }
 
@@ -309,7 +288,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
     }
 
     async fn stop(&mut self) -> Result<(), CaptureError> {
-        self.running.store(false, Ordering::Release);
+        self.handles.stop();
         #[cfg(target_os = "linux")]
         {
             let threads = std::mem::take(&mut self.threads);
@@ -320,10 +299,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
     }
 
     fn levels(&self) -> CaptureLevels {
-        CaptureLevels {
-            system_rms: load_level(&self.system_level),
-            microphone_rms: load_level(&self.microphone_level),
-        }
+        self.handles.levels()
     }
 
     fn metrics(&self) -> CaptureMetrics {
@@ -333,7 +309,7 @@ impl CaptureAdapter for LinuxCaptureAdapter {
 
 impl Drop for LinuxCaptureAdapter {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
+        self.handles.stop();
         #[cfg(target_os = "linux")]
         {
             let threads = std::mem::take(&mut self.threads);
@@ -345,6 +321,7 @@ impl Drop for LinuxCaptureAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn resolves_default_monitor_name() {
@@ -381,7 +358,7 @@ mod tests {
         assert_eq!(adapter.levels().microphone_rms, Some(0.25));
 
         // Simulate stop() marking session 1 stopped while a detached thread still holds run1/sys1/mic1.
-        adapter.running.store(false, Ordering::Release);
+        adapter.handles.stop();
         assert!(!run1.load(Ordering::Acquire));
 
         let (run2, sys2, mic2) = adapter.rotate_session_handles();

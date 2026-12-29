@@ -11,7 +11,7 @@ use std::{
 
 use transcribe_cpp::{Backend, Feature, Model, ModelOptions, RunOptions, Session, Task};
 
-use crate::{assets::BackendMode, server::RawWhisperSegment, ServerError};
+use crate::{assets::BackendMode, server::RawWhisperSegment, types::ServerError};
 
 static BACKENDS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 

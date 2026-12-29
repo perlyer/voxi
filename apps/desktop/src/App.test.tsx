@@ -27,6 +27,13 @@ const mocks = vi.hoisted(() => ({
   probeLocalAiServers: vi.fn(),
   getDefaultMicrophone: vi.fn(),
   askVoxi: vi.fn(),
+  subscribeAskChunk: vi.fn(),
+  cancelAsk: vi.fn(),
+  listAskSessions: vi.fn(),
+  getAskSession: vi.fn(),
+  deleteAskSession: vi.fn(),
+  searchRecordings: vi.fn(),
+  setRecordingProject: vi.fn(),
   exportObsidian: vi.fn(),
   selectRecording: vi.fn(),
   renameRecording: vi.fn(),
@@ -40,6 +47,9 @@ const mocks = vi.hoisted(() => ({
   downloadModel: vi.fn(),
   downloadEngine: vi.fn(),
   downloadSherpaEngine: vi.fn(),
+  downloadDiarizationModel: vi.fn(),
+  pickDiarizationFile: vi.fn(),
+  testDiarizationEndpoint: vi.fn(),
   getStorageUsage: vi.fn(),
   deleteStorageItems: vi.fn(),
   cancelDownload: vi.fn(),
@@ -65,6 +75,25 @@ const mocks = vi.hoisted(() => ({
   pickAndImportAudioFiles: vi.fn(),
   pickCustomGgufModel: vi.fn(),
   unloadAsrModel: vi.fn(),
+  saveLiveMemo: vi.fn(),
+  addLiveBookmark: vi.fn(),
+  updateUserNotes: vi.fn(),
+  enhanceUserNotes: vi.fn(),
+  dismissDetectedCall: vi.fn(),
+  ignoreCallDetectionApp: vi.fn(),
+  subscribeCallDetected: vi.fn(),
+  subscribeSilencePrompt: vi.fn(),
+  getUpcomingMeetings: vi.fn(),
+  generateMeetingBrief: vi.fn(),
+  startRecordingForMeeting: vi.fn(),
+  toggleDictation: vi.fn(),
+  cancelDictation: vi.fn(),
+  getDictationStatus: vi.fn(),
+  getDictationHistory: vi.fn(),
+  subscribeDictationState: vi.fn(),
+  listPeople: vi.fn(),
+  deletePerson: vi.fn(),
+  testWebhook: vi.fn(),
 }));
 
 vi.mock("./api", () => mocks);
@@ -72,8 +101,13 @@ vi.mock("./api", () => mocks);
 import { App } from "./App";
 import { installScrambleHover } from "./asciiFx";
 import { AudioPlayer } from "./components/AudioPlayer";
+import { CopyPathMenu } from "./components/CopyPathMenu";
+import { LibrarySidebar } from "./components/LibrarySidebar";
 import { RecordingView } from "./components/RecordingView";
+import { ScreenshotAnnotator } from "./components/ScreenshotAnnotator";
 import { SelectMenu } from "./components/SelectMenu";
+import { MemoTab } from "./components/transcript/MemoTab";
+import { getStrings, localizeBackendError } from "./i18n";
 import type { DesktopViewState } from "./model";
 
 function makeView(overrides: Partial<DesktopViewState> = {}): DesktopViewState {
@@ -180,6 +214,38 @@ describe("App", () => {
     mocks.pickExportFolder.mockResolvedValue("/tmp/meetings");
     mocks.pickTemplateMarkdown.mockResolvedValue(null);
     mocks.copyFullNote.mockResolvedValue(undefined);
+    mocks.subscribeAskChunk.mockResolvedValue(() => {});
+    mocks.cancelAsk.mockResolvedValue(undefined);
+    mocks.listAskSessions.mockResolvedValue([]);
+    mocks.getAskSession.mockResolvedValue({
+      session: { id: "s1", title: "Test", scope: { mode: "all" }, created_at_ms: 0, updated_at_ms: 0 },
+      messages: [],
+    });
+    mocks.deleteAskSession.mockResolvedValue(undefined);
+    mocks.searchRecordings.mockResolvedValue([]);
+    mocks.setRecordingProject.mockResolvedValue(makeView());
+    mocks.saveLiveMemo.mockResolvedValue(undefined);
+    mocks.addLiveBookmark.mockResolvedValue({ timestamp_ms: 0, memo: "- [00:00] Bookmark\n" });
+    mocks.updateUserNotes.mockResolvedValue(makeView());
+    mocks.enhanceUserNotes.mockResolvedValue(makeView());
+    mocks.dismissDetectedCall.mockResolvedValue(undefined);
+    mocks.ignoreCallDetectionApp.mockResolvedValue(makeView());
+    mocks.subscribeCallDetected.mockResolvedValue(() => {});
+    mocks.subscribeSilencePrompt.mockResolvedValue(() => {});
+    mocks.getUpcomingMeetings.mockResolvedValue([]);
+    mocks.generateMeetingBrief.mockResolvedValue({ brief_markdown: "", related_ids: [] });
+    mocks.startRecordingForMeeting.mockResolvedValue(makeView());
+    mocks.toggleDictation.mockResolvedValue({ phase: "idle", elapsed_ms: 0, pasted: false });
+    mocks.cancelDictation.mockResolvedValue({ phase: "idle", elapsed_ms: 0, pasted: false });
+    mocks.getDictationStatus.mockResolvedValue({ phase: "idle", elapsed_ms: 0, pasted: false });
+    mocks.getDictationHistory.mockResolvedValue([]);
+    mocks.subscribeDictationState.mockResolvedValue(() => {});
+    mocks.listPeople.mockResolvedValue([]);
+    mocks.deletePerson.mockResolvedValue(undefined);
+    mocks.testWebhook.mockResolvedValue({ ok: true, status: 200, message: "HTTP 200" });
+    mocks.downloadDiarizationModel.mockResolvedValue(makeView());
+    mocks.pickDiarizationFile.mockResolvedValue(null);
+    mocks.testDiarizationEndpoint.mockResolvedValue({ ok: true, message: "HTTP 200" });
     window.localStorage.clear();
   });
 
@@ -601,7 +667,7 @@ describe("App", () => {
 
     render(<App />);
     expect(screen.getByText("Starting Voxi")).toBeInTheDocument();
-    expect(screen.getByText("Local store and whisper.cpp")).toBeInTheDocument();
+    expect(screen.getByText("Local store and speech engine")).toBeInTheDocument();
   });
 
   it("syncs externally added MCP templates into open SettingsModal live without restart", async () => {
@@ -941,7 +1007,7 @@ describe("App", () => {
     fireEvent.click(askBtn);
 
     const askInput = screen.getByPlaceholderText(
-      "Что обсуждали про архитектуру, дедлайны или задачи?..",
+      "Как менялись требования, что я обещал выполнить, где противоречия?",
     );
     fireEvent.change(askInput, { target: { value: "Как починили аудио?" } });
     fireEvent.click(screen.getByRole("button", { name: "Спросить" }));
@@ -951,7 +1017,14 @@ describe("App", () => {
         screen.getByText("Решили стримить декодированный WAV через localhost."),
       ).toBeInTheDocument();
     });
-    expect(mocks.askVoxi).toHaveBeenCalledWith("Как починили аудио?", null, []);
+    expect(mocks.askVoxi).toHaveBeenCalledWith(
+      "Как починили аудио?",
+      null,
+      [],
+      expect.objectContaining({
+        scope: { mode: "all", date_from_ms: null, date_to_ms: null },
+      }),
+    );
 
     fireEvent.click(
       screen.getByRole("button", { name: /Стримим PCM WAV по HTTP 206/ }),
@@ -1755,7 +1828,8 @@ describe("App", () => {
     );
 
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Разобрать с ИИ" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Запустить/i }));
 
     const alertText = await screen.findByText(/Модель ИИ потратила весь лимит ответа/i);
     expect(alertText).toBeInTheDocument();
@@ -2226,7 +2300,8 @@ describe("App", () => {
     mocks.runAiTemplates.mockRejectedValue(new Error("AI_NO_JSON_OBJECT"));
 
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Разобрать с ИИ" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Разбор ИИ/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Запустить/i }));
 
     expect(
       await screen.findByText(/Модель ИИ вернула ответ в некорректном формате вместо JSON/i),
@@ -3158,9 +3233,12 @@ describe("App", () => {
     fireEvent.click(templatesTab);
     expect(await screen.findByText("Правила по проектам")).toBeTruthy();
 
-    const assistantTab = screen.getByRole("tab", { name: "Настройка с ИИ" });
-    fireEvent.click(assistantTab);
+    const integrationsTab = screen.getByRole("tab", { name: "Интеграции" });
+    fireEvent.click(integrationsTab);
     expect(await screen.findByText("Скопировать промпт для агента")).toBeTruthy();
+
+    const aiTab = screen.getByRole("tab", { name: "ИИ-разбор" });
+    fireEvent.click(aiTab);
 
     const promptInput = await screen.findByPlaceholderText(/Acme/);
     fireEvent.change(promptInput, {
@@ -3674,5 +3752,548 @@ describe("App", () => {
 
     expect(await screen.findByText("The Q3 budget is approved.")).toBeTruthy();
     expect(screen.getAllByText("What happened to Q3 budget?")).toHaveLength(1);
+  });
+
+  it("auto-opens prefilled live memo, inserts bookmark, and flushes saveLiveMemo on Stop", async () => {
+    const onStop = vi.fn();
+    mocks.addLiveBookmark.mockResolvedValue({
+      timestamp_ms: 12_000,
+      memo: "Brief from calendar\n- [00:12] Важный момент\n",
+    });
+    render(
+      <RecordingView
+        recording={{
+          conversation_id: "rec-memo",
+          elapsed_ms: 12_000,
+          microphone_active: true,
+          system_active: true,
+          microphone_level: 30,
+          system_level: 25,
+          live_turns: [],
+          live_memo: "Brief from calendar",
+          screen_capture: null,
+        }}
+        transcriptionMode="post_call"
+        pending={false}
+        uiLanguage="ru"
+        platform="macos"
+        onStop={onStop}
+      />,
+    );
+
+    const memoBox = screen.getByRole("textbox", { name: "Мои заметки" });
+    expect(memoBox).toHaveValue("Brief from calendar");
+
+    fireEvent.click(screen.getByRole("button", { name: /\+ Закладка/ }));
+    await waitFor(() => {
+      expect(mocks.addLiveBookmark).toHaveBeenCalledTimes(1);
+      expect(memoBox).toHaveValue("Brief from calendar\n- [00:12] Важный момент\n");
+    });
+
+    fireEvent.change(memoBox, { target: { value: "Unsaved tail text" } });
+    fireEvent.click(screen.getByRole("button", { name: "Остановить" }));
+    await waitFor(() => {
+      expect(mocks.saveLiveMemo).toHaveBeenCalledWith("Unsaved tail text");
+      expect(onStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("renders Notes tab with enhance action and bookmark markers on AudioPlayer", async () => {
+    const view = makeView({
+      stage: "result_ready",
+      selected_conversation_id: "rec-notes",
+      recording_title: "Product Sync",
+      audio_base_url: "http://127.0.0.1:45555",
+      audio_tracks: { microphone: true, system: true },
+      user_notes: "- [00:30] Budget approved\n",
+      turns: [
+        {
+          start_ms: 28_000,
+          end_ms: 35_000,
+          speaker: "You",
+          track: "microphone",
+          text: "Budget is approved for Q1.",
+        },
+      ],
+      recordings: [
+        {
+          conversation_id: "rec-notes",
+          title: "Product Sync",
+          created_at_ms: 1765000000000,
+          duration_ms: 120_000,
+          status: "ready",
+          storage_bytes: 1024,
+          has_transcript: true,
+          has_analysis: false,
+          has_user_notes: true,
+          error_message: null,
+        },
+      ],
+    });
+    view.settings.ai = {
+      ...view.settings.ai,
+      provider: "cloud",
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      api_key: "sk-test",
+    };
+    mocks.getState.mockResolvedValue(view);
+
+    render(<App />);
+    expect(
+      await screen.findByRole("button", { name: /Закладка 00:30.*Budget approved/ }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Заметки" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Улучшить с ИИ" }));
+    await waitFor(() => {
+      expect(mocks.enhanceUserNotes).toHaveBeenCalledWith("rec-notes");
+    });
+
+    // Also confirm AudioPlayer renders bookmark markers standalone cleanly.
+    const { container } = render(
+      <AudioPlayer
+        conversationId="rec-notes"
+        audioBaseUrl={null}
+        audioTracks={{ microphone: true, system: false }}
+        durationMs={60_000}
+        userNotes="- [00:15] Decision point"
+        seekRequest={null}
+        uiLanguage="en"
+      />,
+    );
+    expect(container.querySelector(".audio-wave__bookmark-tick")).not.toBeNull();
+  });
+
+  it("displays upcoming calendar meetings and toggles Pre-Meeting Brief on ReadyView", async () => {
+    const startMs = Date.now() + 25 * 60_000;
+    const view = makeView({
+      stage: "ready",
+      settings: {
+        ...makeView().settings,
+        calendar: {
+          enabled: true,
+          use_macos_eventkit: true,
+          selected_calendars: [],
+          ics_sources: [],
+          auto_brief_enabled: false,
+          auto_brief_minutes_before: 30,
+        },
+      },
+    });
+    mocks.getState.mockResolvedValue(view);
+    mocks.getUpcomingMeetings.mockResolvedValue([
+      {
+        uid: "ev-42",
+        title: "Acme Kickoff",
+        start_ms: startMs,
+        end_ms: startMs + 30 * 60_000,
+        calendar_name: "Work",
+        attendees: [{ name: "Alice", email: "alice@acme.test" }],
+        is_all_day: false,
+        brief_markdown: null,
+      },
+    ]);
+    mocks.generateMeetingBrief.mockResolvedValue({
+      brief_markdown: "## Context\n- Last sync covered Q1 goals.",
+      related_ids: ["c1"],
+    });
+
+    render(<App />);
+    expect(await screen.findByText("Acme Kickoff")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Бриф" }));
+    expect(await screen.findByText(/Last sync covered Q1 goals/)).toBeInTheDocument();
+  });
+
+  it("renders Stage 9-10 controls across General, Speech, and System settings tabs", async () => {
+    mocks.getState.mockResolvedValue(
+      makeView({
+        engine: {
+          ...makeView().engine,
+          platform: "linux",
+        },
+      }),
+    );
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Настройки" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
+
+    // Integrations tab: calendar (macOS EventKit hidden on linux), MCP & webhooks.
+    fireEvent.click(screen.getByRole("tab", { name: "Интеграции" }));
+    expect(
+      await screen.findByText("Локальный календарь и Pre-Meeting Brief"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Системный календарь macOS (EventKit)")).toBeNull();
+
+    // Recording tab: call detection & echo dedup.
+    fireEvent.click(screen.getByRole("tab", { name: "Запись" }));
+    expect(await screen.findByText("Определение созвонов")).toBeInTheDocument();
+    expect(
+      screen.getByText("Убирать эхо в тексте (без наушников)"),
+    ).toBeInTheDocument();
+
+    // Diarization tab: dedicated flexible speaker separation section.
+    fireEvent.click(screen.getByRole("tab", { name: "Диаризация" }));
+    expect(await screen.findByText("Разделение спикеров")).toBeInTheDocument();
+
+    // Dictation tab: dedicated push-to-talk settings & HUD position.
+    fireEvent.click(screen.getByRole("tab", { name: "Диктовка" }));
+    expect(
+      await screen.findByText("Голосовая диктовка (Push-to-Talk)"),
+    ).toBeInTheDocument();
+
+    // Integrations tab: add and test webhook.
+    fireEvent.click(screen.getByRole("tab", { name: "Интеграции" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Добавить вебхук" }));
+    fireEvent.change(screen.getByPlaceholderText(/hooks\.example\.com/), {
+      target: { value: "http://127.0.0.1:5678/hook" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Тест" }));
+    await waitFor(() => {
+      expect(mocks.testWebhook).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("HTTP 200")).toBeInTheDocument();
+    });
+  });
+
+  it("renders RecordingView live mode compact layout with copy-all and keeps post_call spacious", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const baseRecording = {
+      conversation_id: "rec-live-mode",
+      elapsed_ms: 42_000,
+      microphone_active: true,
+      system_active: true,
+      microphone_level: 35,
+      system_level: 25,
+      live_turns: [
+        {
+          start_ms: 5_000,
+          end_ms: 9_000,
+          speaker: "You",
+          track: "microphone" as const,
+          text: "First live phrase",
+        },
+        {
+          start_ms: 12_000,
+          end_ms: 16_000,
+          speaker: "Other",
+          track: "system" as const,
+          text: "Second live phrase",
+        },
+      ],
+      live_memo: "",
+      screen_capture: null,
+    };
+
+    const { container, rerender } = render(
+      <RecordingView
+        recording={baseRecording}
+        transcriptionMode="live"
+        pending={false}
+        uiLanguage="ru"
+        platform="macos"
+        onStop={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector(".screen--recording--live")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Копировать" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(
+        "[00:05] You: First live phrase\n[00:12] Other: Second live phrase",
+      );
+    });
+
+    rerender(
+      <RecordingView
+        recording={baseRecording}
+        transcriptionMode="post_call"
+        pending={false}
+        uiLanguage="ru"
+        platform="macos"
+        onStop={vi.fn()}
+      />,
+    );
+    expect(container.querySelector(".screen--recording--live")).toBeNull();
+    expect(container.querySelector(".live-feed")).toBeNull();
+  });
+
+  it("flushes debounced saveLiveMemo before addLiveBookmark and guards double Stop", async () => {
+    let resolveSave!: () => void;
+    const callOrder: string[] = [];
+    mocks.saveLiveMemo.mockImplementation(() => {
+      callOrder.push("save");
+      return new Promise<void>((resolve) => {
+        resolveSave = resolve;
+      });
+    });
+    mocks.addLiveBookmark.mockImplementation(async () => {
+      callOrder.push("bookmark");
+      return { timestamp_ms: 10_000, memo: "Draft\n- [00:10] Важный момент\n" };
+    });
+    const onStop = vi.fn();
+
+    render(
+      <RecordingView
+        recording={{
+          conversation_id: "rec-flush",
+          elapsed_ms: 10_000,
+          microphone_active: true,
+          system_active: false,
+          microphone_level: 20,
+          system_level: 0,
+          live_turns: [],
+          live_memo: "Initial",
+          screen_capture: null,
+        }}
+        transcriptionMode="live"
+        pending={false}
+        uiLanguage="ru"
+        platform="macos"
+        onStop={onStop}
+      />,
+    );
+
+    const memo = screen.getByRole("textbox", { name: "Мои заметки" });
+    fireEvent.change(memo, { target: { value: "Pending typed text" } });
+    fireEvent.click(screen.getByRole("button", { name: /\+ Закладка/ }));
+
+    expect(callOrder).toEqual(["save"]);
+    resolveSave();
+    await waitFor(() => {
+      expect(callOrder).toEqual(["save", "bookmark"]);
+    });
+
+    mocks.saveLiveMemo.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    fireEvent.change(memo, { target: { value: "Tail before stop" } });
+    const stopBtn = screen.getByRole("button", { name: "Остановить" });
+    fireEvent.click(stopBtn);
+    fireEvent.click(stopBtn);
+    resolveSave();
+    await waitFor(() => {
+      expect(onStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("portals CopyPathMenu to document.body outside its trigger wrapper", () => {
+    const { container } = render(
+      <CopyPathMenu
+        disabled={false}
+        flashKey={0}
+        uiLanguage="ru"
+        onSelect={vi.fn()}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Скопировать путь" });
+    fireEvent.click(trigger);
+
+    const menu = screen.getByRole("menu", { name: "Какой путь скопировать" });
+    expect(menu.parentElement).toBe(document.body);
+    expect(container.contains(menu)).toBe(false);
+  });
+
+  it("shows empty filter state and reset button in LibrarySidebar when unanalyzed yields 0", () => {
+    const view = makeView({
+      recordings: [
+        {
+          conversation_id: "rec-done",
+          title: "Analyzed Call",
+          project_id: "alpha",
+          created_at_ms: 1765000000000,
+          duration_ms: 60_000,
+          status: "ready",
+          storage_bytes: 1024,
+          has_transcript: true,
+          has_analysis: true,
+          error_message: null,
+        },
+      ],
+    });
+    render(
+      <LibrarySidebar
+        view={view}
+        activeView="library"
+        newRecordingPending={false}
+        selectionLocked={false}
+        onToggleAsk={vi.fn()}
+        onSelectRecording={vi.fn()}
+        onRenameRecording={vi.fn()}
+        onDeleteRecording={vi.fn()}
+        onNewRecording={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onUpdateSettings={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Без разбора" }));
+    expect(screen.getByText("Нет записей по выбранным фильтрам")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Сбросить фильтры" }));
+    expect(screen.getByText("Analyzed Call")).toBeInTheDocument();
+  });
+
+  it("does not intercept Space key when focus is on a button inside ScreenshotAnnotator", () => {
+    render(
+      <ScreenshotAnnotator
+        conversationId="rec-shot"
+        screenshot={{
+          id: "shot-1",
+          timestamp_ms: 4_000,
+          end_timestamp_ms: 4_000,
+          intervals: [],
+          score_bps: 0,
+          relative_path: "screenshots/shot-1.png",
+          status: "promoted",
+          trigger: "manual",
+          pinned: true,
+          app_name: "Keynote",
+          window_title: "Deck",
+          caption: null,
+          ocr_text: null,
+          width: 1280,
+          height: 720,
+          annotations: { schema_version: 1, items: [] },
+        }}
+        audioBaseUrl={null}
+        uiLanguage="ru"
+        onSave={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const markupBtn = screen.getByRole("button", { name: "Разметка" });
+    markupBtn.focus();
+    const spaceEvent = new KeyboardEvent("keydown", {
+      code: "Space",
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+    });
+    markupBtn.dispatchEvent(spaceEvent);
+    expect(spaceEvent.defaultPrevented).toBe(false);
+  });
+
+  it("preserves unsaved MemoTab draft across prop updates and runs Enhance after onBlur save", async () => {
+    let resolveSave!: (ok: boolean) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onEnhance = vi.fn();
+    const s = getStrings("ru").transcript;
+
+    const { rerender } = render(
+      <MemoTab
+        userNotes="Initial note"
+        aiConfigured
+        analyzing={false}
+        hasTurns
+        s={s}
+        onSave={onSave}
+        onEnhance={onEnhance}
+        onOpenAiSettings={vi.fn()}
+        onJumpTimestamp={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Редактировать" }));
+    const editor = screen.getByRole("textbox", { name: "Заметки" });
+    fireEvent.change(editor, { target: { value: "Local unsaved edit" } });
+
+    rerender(
+      <MemoTab
+        userNotes="Background pushed note"
+        aiConfigured
+        analyzing={false}
+        hasTurns
+        s={s}
+        onSave={onSave}
+        onEnhance={onEnhance}
+        onOpenAiSettings={vi.fn()}
+        onJumpTimestamp={vi.fn()}
+      />,
+    );
+    expect(editor).toHaveValue("Local unsaved edit");
+
+    fireEvent.blur(editor);
+    fireEvent.click(screen.getByRole("button", { name: "Улучшить с ИИ" }));
+    resolveSave(true);
+    await waitFor(() => {
+      expect(onEnhance).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("localizes mic permission and native capture 10 errors in RU and EN", () => {
+    expect(localizeBackendError("DICTATION_MIC_PERMISSION_DENIED", "ru")).toMatch(
+      /микрофон/i,
+    );
+    expect(localizeBackendError("DICTATION_MIC_PERMISSION_DENIED", "en")).toMatch(
+      /Microphone access denied/i,
+    );
+    expect(localizeBackendError("native capture failure: 10", "ru")).toMatch(
+      /разрешений на захват/i,
+    );
+    expect(localizeBackendError("native capture failure: 10", "en")).toMatch(
+      /Audio capture permission denied/i,
+    );
+  });
+
+  it("configures DiarizationTab providers/parameters and DictationTab HUD position", async () => {
+    mocks.getState.mockResolvedValue(makeView());
+    mocks.updateSettings.mockImplementation(async (settings) =>
+      makeView({ settings }),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+
+    fireEvent.click(screen.getByRole("tab", { name: "Диаризация" }));
+    fireEvent.click(
+      await screen.findByLabelText(/Включить диаризацию спикеров/i),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "sherpa-onnx (ONNX)" }));
+    expect(
+      await screen.findByText("Pyannote Segmentation 3.0 (INT8)"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("3D-Speaker ERes2Net Base")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Локальный HTTP" }));
+    fireEvent.click(screen.getByRole("button", { name: "Проверить сервер" }));
+    await waitFor(() => {
+      expect(mocks.testDiarizationEndpoint).toHaveBeenCalledWith(
+        "http://127.0.0.1:8000/diarize",
+        null,
+      );
+      expect(screen.getByText("HTTP 200")).toBeInTheDocument();
+    });
+
+    const slider = screen.getByLabelText("Чувствительность разделения");
+    fireEvent.change(slider, { target: { value: "68" } });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Диктовка" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Сверху экрана" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(mocks.updateSettings).toHaveBeenCalledTimes(1);
+    });
+    const saved = mocks.updateSettings.mock.calls[0][0];
+    expect(saved.dictation_hud_position).toBe("top");
+    expect(saved.diarization.enabled).toBe(true);
+    expect(saved.diarization.provider).toBe("local_http");
+    expect(saved.diarization.threshold_percent).toBe(68);
+    expect(saved.diarize_other_track).toBe(true);
   });
 });

@@ -546,6 +546,138 @@ pub fn clean_segment_text_with_options(
     (!final_text.is_empty()).then_some(final_text)
 }
 
+/// Removes acoustic bleed duplicates where `Other` (system audio) leaked into `You` (microphone)
+/// during calls without headphones. Short backchannels ("yes", "да", "ok") are preserved unless
+/// the system track contains the exact same short utterance in a tight timing window.
+pub fn deduplicate_echo_bleed(turns: Vec<TranscriptTurn>) -> Vec<TranscriptTurn> {
+    const SHORT_BACKCHANNELS: &[&str] = &[
+        "да",
+        "нет",
+        "ок",
+        "окей",
+        "угу",
+        "ага",
+        "хорошо",
+        "понял",
+        "ясно",
+        "yes",
+        "no",
+        "ok",
+        "okay",
+        "yeah",
+        "yep",
+        "sure",
+        "right",
+        "got",
+        "cool",
+    ];
+    let norm_tokens = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter_map(|w| {
+                let low = w.trim().to_lowercase();
+                (!low.is_empty()).then_some(low)
+            })
+            .collect()
+    };
+
+    struct SysTurnFingerprint {
+        start_ms: u64,
+        end_ms: u64,
+        norm: String,
+        tokens: Vec<String>,
+        chars: Vec<char>,
+    }
+
+    let sys_turns: Vec<SysTurnFingerprint> = turns
+        .iter()
+        .filter(|t| t.track == TrackRole::System)
+        .map(|t| {
+            let tokens = norm_tokens(&t.text);
+            let norm = tokens.join(" ");
+            let chars: Vec<char> = norm.chars().collect();
+            SysTurnFingerprint {
+                start_ms: t.start_ms,
+                end_ms: t.end_ms,
+                norm,
+                tokens,
+                chars,
+            }
+        })
+        .collect();
+
+    if sys_turns.is_empty() {
+        return turns;
+    }
+
+    let mut kept = Vec::with_capacity(turns.len());
+    for turn in turns {
+        if turn.track != TrackRole::Microphone {
+            kept.push(turn);
+            continue;
+        }
+        let mic_toks = norm_tokens(&turn.text);
+        if mic_toks.is_empty() {
+            continue;
+        }
+        let mic_joined = mic_toks.join(" ");
+        let mic_chars: Vec<char> = mic_joined.chars().collect();
+        let is_short_backchannel = mic_toks.len() <= 2
+            && mic_toks
+                .iter()
+                .all(|t| SHORT_BACKCHANNELS.contains(&t.as_str()));
+
+        let mut is_echo = false;
+        for sys in &sys_turns {
+            let win_start = sys.start_ms.saturating_sub(150);
+            let win_end = sys.end_ms.saturating_add(400);
+            if turn.start_ms < win_start || turn.start_ms > win_end {
+                continue;
+            }
+            if mic_chars.len() > sys.chars.len().saturating_add(15) {
+                continue;
+            }
+
+            if is_short_backchannel {
+                let tight_start = sys.start_ms.saturating_sub(50);
+                let tight_end = sys.start_ms.saturating_add(350);
+                if sys.tokens.len() <= 2
+                    && turn.start_ms >= tight_start
+                    && turn.start_ms <= tight_end
+                    && mic_joined == sys.norm
+                {
+                    is_echo = true;
+                    break;
+                }
+                continue;
+            }
+
+            if mic_toks.len() >= 2 {
+                let matched = mic_toks.iter().filter(|t| sys.tokens.contains(*t)).count();
+                let containment = matched as f64 / mic_toks.len() as f64;
+                if containment >= 0.75 {
+                    is_echo = true;
+                    break;
+                }
+            }
+
+            let max_len = mic_chars.len().max(sys.chars.len());
+            if max_len >= 6 {
+                let dist = levenshtein(&mic_chars, &sys.chars);
+                let sim = 1.0 - (dist as f64 / max_len as f64);
+                if sim >= 0.72 {
+                    is_echo = true;
+                    break;
+                }
+            }
+        }
+
+        if !is_echo {
+            kept.push(turn);
+        }
+    }
+    kept
+}
+
 /// Chronologically orders turns and merges consecutive same-track turns within 1.5s.
 pub fn assemble_dialogue(mut turns: Vec<TranscriptTurn>) -> Vec<TranscriptTurn> {
     turns.sort_by_key(|turn| (turn.start_ms, turn.end_ms));
@@ -700,5 +832,57 @@ mod tests {
         assert_eq!(assembled.len(), 2);
         assert_eq!(assembled[0].text, "Hello, can you hear me?");
         assert_eq!(assembled[1].speaker, "Other");
+    }
+
+    #[test]
+    fn deduplicates_echo_bleed_while_preserving_short_backchannels() {
+        let turns = vec![
+            TranscriptTurn {
+                start_ms: 1_000,
+                end_ms: 4_000,
+                speaker: "Other".to_owned(),
+                track: TrackRole::System,
+                text: "Давайте перенесём релиз платёжного модуля на пятницу".to_owned(),
+            },
+            // Bleed duplicate on microphone track (slightly delayed, shorter tail).
+            TranscriptTurn {
+                start_ms: 1_120,
+                end_ms: 3_800,
+                speaker: "You".to_owned(),
+                track: TrackRole::Microphone,
+                text: "перенесём релиз платёжного модуля на пятницу".to_owned(),
+            },
+            // Genuine short backchannel overlapping longer system sentence -> MUST be kept!
+            TranscriptTurn {
+                start_ms: 2_000,
+                end_ms: 2_400,
+                speaker: "You".to_owned(),
+                track: TrackRole::Microphone,
+                text: "да".to_owned(),
+            },
+            // Identical short backchannel echoing a standalone short system turn -> dropped.
+            TranscriptTurn {
+                start_ms: 10_000,
+                end_ms: 10_400,
+                speaker: "Other".to_owned(),
+                track: TrackRole::System,
+                text: "ок".to_owned(),
+            },
+            TranscriptTurn {
+                start_ms: 10_120,
+                end_ms: 10_500,
+                speaker: "You".to_owned(),
+                track: TrackRole::Microphone,
+                text: "ок".to_owned(),
+            },
+        ];
+        let deduped = deduplicate_echo_bleed(turns);
+        assert_eq!(deduped.len(), 3);
+        assert!(deduped
+            .iter()
+            .any(|t| t.track == TrackRole::Microphone && t.text == "да"));
+        assert!(!deduped
+            .iter()
+            .any(|t| t.track == TrackRole::Microphone && t.text.contains("платёжного")));
     }
 }

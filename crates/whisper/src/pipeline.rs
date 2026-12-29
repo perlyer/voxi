@@ -11,10 +11,20 @@ use std::{
 use voxi_domain::{TrackRole, TranscriptTurn};
 
 use crate::{
+    aec::suppress_echo_nlms,
     assets::BackendMode,
-    postprocess::{assemble_dialogue, clean_segment_text_with_options, default_speaker_label},
+    diarization::{
+        apply_system_speaker_labels, cluster_precomputed_embeddings, compute_acoustic_embedding,
+        diarize_segments_with_options, diarize_system_segments, DiarizationOptions,
+        DiarizationSegment,
+    },
+    postprocess::{
+        assemble_dialogue, clean_segment_text_with_options, deduplicate_echo_bleed,
+        default_speaker_label,
+    },
     server::{ServerError, WhisperServerManager},
     sherpa::{self, SherpaModelKind},
+    types::DiarizationScope,
     universal::UniversalAsrManager,
     vad::{
         decode_flac_to_16k_mono, encode_wav_16k_mono, segment_speech, LiveVadTracker,
@@ -23,6 +33,39 @@ use crate::{
 };
 
 const SHERPA_BATCH_SIZE: usize = 48;
+
+fn push_cleaned_segment(
+    turns: &mut Vec<TranscriptTurn>,
+    segment: &SpeechSegment,
+    item: (u64, u64, &str),
+    speaker: &str,
+    track: TrackRole,
+    options: &TranscribeOptions,
+) {
+    let (item_start_ms, item_end_ms, raw_text) = item;
+    if let Some(text) =
+        clean_segment_text_with_options(raw_text, &options.vocabulary, options.remove_filler_words)
+    {
+        let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
+        let start_ms = segment.start_ms.saturating_add(item_start_ms);
+        let item_end = if item_end_ms == 0 && item_start_ms == 0 {
+            seg_duration_ms
+        } else {
+            item_end_ms
+        };
+        let end_ms = segment
+            .start_ms
+            .saturating_add(item_end)
+            .max(start_ms.saturating_add(100));
+        turns.push(TranscriptTurn {
+            start_ms,
+            end_ms,
+            speaker: speaker.to_owned(),
+            track,
+            text,
+        });
+    }
+}
 
 fn format_vocabulary_prompt(vocab: &[String]) -> Option<String> {
     let items: Vec<&str> = vocab
@@ -103,6 +146,13 @@ pub struct TranscribeOptions {
     pub engine: TranscribeEngine,
     pub vocabulary: Vec<String>,
     pub remove_filler_words: bool,
+    pub deduplicate_echo: bool,
+    pub echo_cancellation_dsp: bool,
+    pub diarize_other_track: bool,
+    pub diarization_max_speakers: usize,
+    pub custom_diarization_dir: Option<PathBuf>,
+    pub diarization: Option<DiarizationOptions>,
+    pub speaker_other_prefix: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,7 +198,6 @@ fn transcribe_single_segment(
     speaker: &str,
     segment: &SpeechSegment,
 ) -> Result<Vec<TranscriptTurn>, PipelineError> {
-    let seg_duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
     let mut turns = Vec::new();
     match &options.engine {
         TranscribeEngine::Universal {
@@ -165,29 +214,14 @@ fn transcribe_single_segment(
                 &options.vocabulary,
             )?;
             for item in decoded {
-                if let Some(text) = clean_segment_text_with_options(
-                    &item.text,
-                    &options.vocabulary,
-                    options.remove_filler_words,
-                ) {
-                    let start_ms = segment.start_ms.saturating_add(item.start_ms);
-                    let item_end = if item.end_ms == 0 && item.start_ms == 0 {
-                        seg_duration_ms
-                    } else {
-                        item.end_ms
-                    };
-                    let end_ms = segment
-                        .start_ms
-                        .saturating_add(item_end)
-                        .max(start_ms.saturating_add(100));
-                    turns.push(TranscriptTurn {
-                        start_ms,
-                        end_ms,
-                        speaker: speaker.to_owned(),
-                        track,
-                        text,
-                    });
-                }
+                push_cleaned_segment(
+                    &mut turns,
+                    segment,
+                    (item.start_ms, item.end_ms, &item.text),
+                    speaker,
+                    track,
+                    options,
+                );
             }
         }
         TranscribeEngine::Whisper {
@@ -210,29 +244,14 @@ fn transcribe_single_segment(
                 if item.no_speech_prob > 0.8 {
                     continue;
                 }
-                if let Some(text) = clean_segment_text_with_options(
-                    &item.text,
-                    &options.vocabulary,
-                    options.remove_filler_words,
-                ) {
-                    let start_ms = segment.start_ms.saturating_add(item.start_ms);
-                    let item_end = if item.end_ms == 0 && item.start_ms == 0 {
-                        seg_duration_ms
-                    } else {
-                        item.end_ms
-                    };
-                    let end_ms = segment
-                        .start_ms
-                        .saturating_add(item_end)
-                        .max(start_ms.saturating_add(100));
-                    turns.push(TranscriptTurn {
-                        start_ms,
-                        end_ms,
-                        speaker: speaker.to_owned(),
-                        track,
-                        text,
-                    });
-                }
+                push_cleaned_segment(
+                    &mut turns,
+                    segment,
+                    (item.start_ms, item.end_ms, &item.text),
+                    speaker,
+                    track,
+                    options,
+                );
             }
         }
         TranscribeEngine::Sherpa {
@@ -336,7 +355,11 @@ where
         total_segments,
     });
 
-    Ok(assemble_dialogue(raw_turns))
+    let mut out = assemble_dialogue(raw_turns);
+    if options.deduplicate_echo {
+        out = deduplicate_echo_bleed(out);
+    }
+    Ok(out)
 }
 
 /// Runs post-call VAD + local ASR transcription (`whisper-server` or `sherpa-onnx`) on `microphone.flac` and `system.flac`.
@@ -356,14 +379,64 @@ where
         total_segments: 1,
     });
 
-    let (mic_pcm, _) = decode_flac_to_16k_mono(mic_flac)?;
+    let (mut mic_pcm, _) = decode_flac_to_16k_mono(mic_flac)?;
     let (sys_pcm, _) = decode_flac_to_16k_mono(sys_flac)?;
+
+    if options.echo_cancellation_dsp && !mic_pcm.is_empty() && !sys_pcm.is_empty() {
+        on_progress(TranscriptionProgress {
+            stage_label: "Suppressing acoustic echo...".to_owned(),
+            completed_segments: 0,
+            total_segments: 1,
+        });
+        let _ = suppress_echo_nlms(&mut mic_pcm, &sys_pcm);
+    }
 
     let vad = VadConfig::default();
     let mic_segments = segment_speech(&mic_pcm, vad);
     let sys_segments = segment_speech(&sys_pcm, vad);
     drop(mic_pcm);
     drop(sys_pcm);
+
+    let diar_enabled = options
+        .diarization
+        .as_ref()
+        .map_or(options.diarize_other_track, |d| d.enabled);
+    let diarized_spans: Vec<(u64, u64, String)> = if diar_enabled && sys_segments.len() > 1 {
+        on_progress(TranscriptionProgress {
+            stage_label: "Clustering speakers...".to_owned(),
+            completed_segments: 0,
+            total_segments: 1,
+        });
+        let d_segs: Vec<DiarizationSegment> = sys_segments
+            .iter()
+            .map(|s| DiarizationSegment {
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                pcm: s.pcm.clone(),
+            })
+            .collect();
+        let labels = if let Some(ref diar_opts) = options.diarization {
+            diarize_segments_with_options(&d_segs, diar_opts, &options.speaker_other_prefix)
+        } else {
+            diarize_system_segments(
+                &d_segs,
+                options.diarization_max_speakers,
+                options.custom_diarization_dir.as_deref(),
+                &options.speaker_other_prefix,
+            )
+        };
+        labels
+            .map(|lbls| {
+                sys_segments
+                    .iter()
+                    .zip(lbls)
+                    .map(|(s, lbl)| (s.start_ms, s.end_ms, lbl))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let mut work: Vec<(TrackRole, &str, SpeechSegment)> = mic_segments
         .into_iter()
@@ -384,7 +457,12 @@ where
         .collect();
     work.sort_by_key(|(_, _, seg)| seg.start_ms);
 
-    transcribe_tagged_segments(manager, work, options, "speech", &mut on_progress)
+    let mut turns = transcribe_tagged_segments(manager, work, options, "speech", &mut on_progress)?;
+    if !diarized_spans.is_empty() {
+        apply_system_speaker_labels(&mut turns, &diarized_spans);
+        turns = assemble_dialogue(turns);
+    }
+    Ok(turns)
 }
 
 /// Runs VAD + local ASR transcription on a single mono 16 kHz PCM stream (used for imported audio files).
@@ -405,12 +483,48 @@ where
     });
 
     let segments = segment_speech(pcm_16k, VadConfig::default());
+    let diarized_spans: Vec<(u64, u64, String)> = if let Some(ref diar_opts) = options.diarization {
+        if diar_opts.enabled && diar_opts.scope == DiarizationScope::AllTracks && segments.len() > 1
+        {
+            on_progress(TranscriptionProgress {
+                stage_label: "Clustering speakers...".to_owned(),
+                completed_segments: 0,
+                total_segments: 1,
+            });
+            let d_segs: Vec<DiarizationSegment> = segments
+                .iter()
+                .map(|s| DiarizationSegment {
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    pcm: s.pcm.clone(),
+                })
+                .collect();
+            diarize_segments_with_options(&d_segs, diar_opts, &options.speaker_other_prefix)
+                .map(|lbls| {
+                    segments
+                        .iter()
+                        .zip(lbls)
+                        .map(|(s, lbl)| (s.start_ms, s.end_ms, lbl))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let work: Vec<(TrackRole, &str, SpeechSegment)> = segments
         .into_iter()
         .map(|s| (TrackRole::System, speaker_label, s))
         .collect();
 
-    transcribe_tagged_segments(manager, work, options, "audio", &mut on_progress)
+    let mut turns = transcribe_tagged_segments(manager, work, options, "audio", &mut on_progress)?;
+    if !diarized_spans.is_empty() {
+        apply_system_speaker_labels(&mut turns, &diarized_spans);
+        turns = assemble_dialogue(turns);
+    }
+    Ok(turns)
 }
 
 enum LiveMsg {
@@ -443,6 +557,7 @@ impl LiveTranscriber {
         let dropped_sys_samples = Arc::new(AtomicU64::new(0));
 
         let aborted_worker = Arc::clone(&aborted);
+        let dedup_echo_worker = options.deduplicate_echo;
         let dropped_mic_worker = Arc::clone(&dropped_mic_samples);
         let dropped_sys_worker = Arc::clone(&dropped_sys_samples);
 
@@ -457,10 +572,16 @@ impl LiveTranscriber {
                 let mut mic_vad = LiveVadTracker::new(vad);
                 let mut sys_vad = LiveVadTracker::new(vad);
                 let mut collected = Vec::new();
+                let mut sys_embeddings: Vec<(u64, u64, [f32; 16])> = Vec::new();
                 let mut first_error: Option<PipelineError> = None;
 
-                let mut process_segment =
-                    |track: TrackRole, seg: SpeechSegment| match transcribe_single_segment(
+                let mut process_segment = |track: TrackRole, seg: SpeechSegment| {
+                    if options.diarize_other_track && track == TrackRole::System {
+                        if let Some(emb) = compute_acoustic_embedding(&seg.pcm) {
+                            sys_embeddings.push((seg.start_ms, seg.end_ms, emb));
+                        }
+                    }
+                    match transcribe_single_segment(
                         &manager,
                         &options,
                         track,
@@ -478,7 +599,8 @@ impl LiveTranscriber {
                                 first_error = Some(err);
                             }
                         }
-                    };
+                    }
+                };
 
                 while let Ok(msg) = rx.recv() {
                     if aborted_worker.load(Ordering::Acquire) {
@@ -534,7 +656,21 @@ impl LiveTranscriber {
                         return Err(err);
                     }
                 }
-                Ok(assemble_dialogue(collected))
+                let mut assembled = assemble_dialogue(collected);
+                if dedup_echo_worker {
+                    assembled = deduplicate_echo_bleed(assembled);
+                }
+                if options.diarize_other_track && sys_embeddings.len() > 1 {
+                    if let Some(spans) = cluster_precomputed_embeddings(
+                        &sys_embeddings,
+                        options.diarization_max_speakers,
+                        &options.speaker_other_prefix,
+                    ) {
+                        apply_system_speaker_labels(&mut assembled, &spans);
+                        assembled = assemble_dialogue(assembled);
+                    }
+                }
+                Ok(assembled)
             });
 
         match spawned {
@@ -623,6 +759,13 @@ mod tests {
             },
             vocabulary: Vec::new(),
             remove_filler_words: false,
+            deduplicate_echo: true,
+            echo_cancellation_dsp: false,
+            diarize_other_track: false,
+            diarization_max_speakers: 4,
+            custom_diarization_dir: None,
+            diarization: None,
+            speaker_other_prefix: "Speaker".to_owned(),
         };
         let live = LiveTranscriber::start(WhisperServerManager::new(), opts, |_| {});
         // Push 0.5s active 48kHz mono speech + 0.7s silence to trigger one VAD segment.
@@ -646,6 +789,13 @@ mod tests {
             },
             vocabulary: Vec::new(),
             remove_filler_words: false,
+            deduplicate_echo: true,
+            echo_cancellation_dsp: false,
+            diarize_other_track: false,
+            diarization_max_speakers: 4,
+            custom_diarization_dir: None,
+            diarization: None,
+            speaker_other_prefix: "Speaker".to_owned(),
         };
         let live = LiveTranscriber::start(WhisperServerManager::new(), opts, |_| {});
         drop(live);

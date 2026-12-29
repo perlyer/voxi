@@ -12,6 +12,6 @@ pub use disk_budget::{
 pub use recovery::{recover_all, seal_recovered, RecoveredConversation, RecoveryState};
 pub use seal::SealedConversation;
 pub use segment::{
-    sync_directory, sync_file, AudioGap, CanonicalPcmBuffer, DurableFs, SegmentBoundary,
-    SpoolStore, StdDurableFs, StorageError,
+    map_indexed_in_parallel, map_ordered_in_parallel, sync_directory, sync_file, AudioGap,
+    CanonicalPcmBuffer, DurableFs, SegmentBoundary, SpoolStore, StdDurableFs, StorageError,
 };

@@ -10,7 +10,8 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::server::ServerError;
+pub use crate::process_utils::configure_sherpa_library_env;
+use crate::types::ServerError;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -70,36 +71,6 @@ impl TempDirGuard {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Ensures dynamic libraries bundled next to `sherpa-onnx-offline` (`bin/`, `../lib/`) resolve.
-pub fn configure_sherpa_library_env(cmd: &mut Command, binary_path: &Path) {
-    let Some(bin_dir) = binary_path.parent() else {
-        return;
-    };
-    let mut dirs = vec![bin_dir.to_path_buf()];
-    if let Some(parent) = bin_dir.parent() {
-        let lib_dir = parent.join("lib");
-        if lib_dir.is_dir() {
-            dirs.push(lib_dir);
-        }
-    }
-
-    let env_key = if cfg!(target_os = "macos") {
-        "DYLD_LIBRARY_PATH"
-    } else if cfg!(windows) {
-        "PATH"
-    } else {
-        "LD_LIBRARY_PATH"
-    };
-
-    let mut all_paths = dirs;
-    if let Some(existing) = env::var_os(env_key) {
-        all_paths.extend(env::split_paths(&existing));
-    }
-    if let Ok(joined) = env::join_paths(all_paths) {
-        cmd.env(env_key, joined);
     }
 }
 

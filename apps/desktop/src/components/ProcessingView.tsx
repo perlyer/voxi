@@ -28,7 +28,7 @@ export function ProcessingView({
             : s.localWhisper}
       </p>
       <p className="processing-percent">{processing.percent}%</p>
-      <h2 className="hero-title processing-stage">{processing.stage_label}</h2>
+      <h1 className="hero-title processing-stage">{processing.stage_label}</h1>
       <div
         className="processing-progress"
         role="progressbar"

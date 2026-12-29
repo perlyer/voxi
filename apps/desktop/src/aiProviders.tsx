@@ -266,7 +266,7 @@ export function resolveAiProviderIcon(
   return <IconSparkles />;
 }
 
-export function resolveAiProviderLabel(
+function resolveAiProviderLabel(
   provider: AiProvider,
   baseUrl: string,
   model?: string,
@@ -300,6 +300,20 @@ export interface AvailableAiProviderEntry {
 }
 
 /** Collects all configured AI providers (current + saved profiles with keys + Apple Intelligence). */
+function makeAppleIntelligenceEntry(isActive: boolean): AvailableAiProviderEntry {
+  return {
+    key: "apple_intelligence",
+    provider: "apple_intelligence",
+    label: "Apple Intelligence",
+    icon: <IconApple />,
+    base_url: "",
+    api_key: "",
+    activeModel: "Apple Intelligence",
+    models: ["Apple Intelligence"],
+    isActive,
+  };
+}
+
 export function listAvailableAiProviders(
   ai: AiSettings,
   appleIntelligenceAvailable = false,
@@ -342,17 +356,7 @@ export function listAvailableAiProviders(
 
   if (ai.provider !== "disabled") {
     if (ai.provider === "apple_intelligence") {
-      entries.set("apple_intelligence", {
-        key: "apple_intelligence",
-        provider: "apple_intelligence",
-        label: "Apple Intelligence",
-        icon: <IconApple />,
-        base_url: "",
-        api_key: "",
-        activeModel: "Apple Intelligence",
-        models: ["Apple Intelligence"],
-        isActive: true,
-      });
+      entries.set("apple_intelligence", makeAppleIntelligenceEntry(true));
     } else {
       const saved = ai.profiles?.[activeKey];
       upsert(
@@ -393,17 +397,7 @@ export function listAvailableAiProviders(
   }
 
   if (appleIntelligenceAvailable && !entries.has("apple_intelligence")) {
-    entries.set("apple_intelligence", {
-      key: "apple_intelligence",
-      provider: "apple_intelligence",
-      label: "Apple Intelligence",
-      icon: <IconApple />,
-      base_url: "",
-      api_key: "",
-      activeModel: "Apple Intelligence",
-      models: ["Apple Intelligence"],
-      isActive: false,
-    });
+    entries.set("apple_intelligence", makeAppleIntelligenceEntry(false));
   }
 
   return Array.from(entries.values());

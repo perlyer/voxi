@@ -21,6 +21,7 @@ export type PendingAction =
   | "analyze"
   | "delete_ai_note"
   | "update_ai_note"
+  | "update_user_notes"
   | "batch"
   | "rename_speaker"
   | "llama"
@@ -30,6 +31,7 @@ export type PendingAction =
   | "open_folder"
   | "select_recording"
   | "rename_recording"
+  | "set_recording_project"
   | "delete_recording"
   | "update_settings"
   | "download"
@@ -64,6 +66,8 @@ export interface UseDesktopStateResult {
     noteId: string,
     markdown: string,
   ) => Promise<boolean>;
+  enhanceUserNotes: (conversationId: string) => void;
+  updateUserNotes: (conversationId: string, markdown: string) => Promise<boolean>;
   cancelAnalysis: () => void;
   batchAnalyzeUnanalyzed: (preset?: AnalysisPreset | null) => void;
   cancelBatch: () => void;
@@ -73,6 +77,7 @@ export interface UseDesktopStateResult {
   downloadLlamaModel: (modelId: string) => void;
   selectRecording: (conversationId: string) => Promise<boolean>;
   renameRecording: (conversationId: string, title: string | null) => void;
+  setRecordingProject: (conversationId: string, projectId: string | null) => void;
   deleteRecording: (conversationId: string) => void;
   copyTranscript: (conversationId?: string) => void;
   copyAnalysis: () => void;
@@ -83,6 +88,7 @@ export interface UseDesktopStateResult {
   downloadModel: (modelId: ModelId) => void;
   downloadEngine: (kind: WindowsEngineKind) => void;
   downloadSherpaEngine: () => void;
+  downloadDiarizationModel: (modelId: string) => void;
   deleteStorageItems: (itemIds: string[]) => Promise<boolean>;
   cancelDownload: () => void;
   checkPreflight: () => void;
@@ -371,6 +377,14 @@ export function useDesktopState(): UseDesktopStateResult {
         () => api.updateAiNote(id, noteId, markdown),
         applyRaw,
       ),
+    enhanceUserNotes: (id) =>
+      void runAction("analyze", () => api.enhanceUserNotes(id), applyRaw),
+    updateUserNotes: (id, markdown) =>
+      runAction(
+        "update_user_notes",
+        () => api.updateUserNotes(id, markdown),
+        applyRaw,
+      ),
     cancelAnalysis: () => {
       void api.cancelAnalysis().then(applyRaw).catch(reportAsyncError);
     },
@@ -403,6 +417,12 @@ export function useDesktopState(): UseDesktopStateResult {
     },
     renameRecording: (id, title) =>
       void runAction("rename_recording", () => api.renameRecording(id, title), applyRaw),
+    setRecordingProject: (id, projectId) =>
+      void runAction(
+        "set_recording_project",
+        () => api.setRecordingProject(id, projectId),
+        applyRaw,
+      ),
     deleteRecording: (id) =>
       void runAction("delete_recording", () => api.deleteRecording(id), applyRaw),
     copyTranscript: (conversationId) =>
@@ -444,6 +464,15 @@ export function useDesktopState(): UseDesktopStateResult {
         applyRaw(res);
         showNotice(getStrings(langRef.current).notices.sherpaInstalled);
       }),
+    downloadDiarizationModel: (modelId) =>
+      void runAction(
+        "download",
+        () => api.downloadDiarizationModel(modelId),
+        (res) => {
+          applyRaw(res);
+          showNotice(getStrings(langRef.current).notices.modelDownloaded);
+        },
+      ),
     deleteStorageItems: (itemIds) =>
       runAction(
         "download",

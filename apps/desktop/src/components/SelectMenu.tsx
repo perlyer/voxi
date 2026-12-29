@@ -1,6 +1,15 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { createPortal } from "react-dom";
 
+import { isTriggerOutOfView, usePopoverDismiss } from "../hooks/useFloatingPopover";
 import { getStrings } from "../i18n";
 import { IconCheck, IconChevronRight } from "./icons";
 
@@ -21,43 +30,6 @@ export interface SelectMenuProps {
   onChange: (value: string) => void;
 }
 
-function isTriggerOutOfView(el: HTMLElement): boolean {
-  const rect = el.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) return true;
-  if (
-    rect.bottom <= 0 ||
-    rect.top >= window.innerHeight ||
-    rect.right <= 0 ||
-    rect.left >= window.innerWidth
-  ) {
-    return true;
-  }
-  let parent = el.parentElement;
-  while (parent && parent !== document.body && parent !== document.documentElement) {
-    const cs = window.getComputedStyle(parent);
-    const clipsY =
-      cs.overflowY === "auto" ||
-      cs.overflowY === "scroll" ||
-      cs.overflowY === "hidden" ||
-      cs.overflowY === "clip";
-    const clipsX =
-      cs.overflowX === "auto" ||
-      cs.overflowX === "scroll" ||
-      cs.overflowX === "hidden" ||
-      cs.overflowX === "clip";
-    if (clipsY || clipsX) {
-      const pr = parent.getBoundingClientRect();
-      if (clipsY && (rect.top < pr.top - 2 || rect.bottom > pr.bottom + 2)) {
-        return true;
-      }
-      if (clipsX && (rect.left < pr.left - 2 || rect.right > pr.right + 2)) {
-        return true;
-      }
-    }
-    parent = parent.parentElement;
-  }
-  return false;
-}
 
 interface PopoverCoords {
   left: number;
@@ -86,6 +58,8 @@ export function SelectMenu({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const listboxId = useId();
 
   const selectedOption = options.find((o) => o.value === value) ?? options[0];
 
@@ -136,7 +110,7 @@ export function SelectMenu({
         width,
         maxWidth,
         bottom: window.innerHeight - rect.top + 6,
-        maxHeight: Math.min(280, Math.max(48, spaceAbove)),
+        maxHeight: Math.min(280, Math.max(0, spaceAbove)),
       });
     } else {
       setCoords({
@@ -144,7 +118,7 @@ export function SelectMenu({
         width,
         maxWidth,
         top: rect.bottom + 6,
-        maxHeight: Math.min(280, Math.max(48, spaceBelow)),
+        maxHeight: Math.min(280, Math.max(0, spaceBelow)),
       });
     }
   };
@@ -160,16 +134,7 @@ export function SelectMenu({
       focusTimer = window.setTimeout(() => searchInputRef.current?.focus(), 0);
     }
 
-    const handleMouseDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (
-        triggerRef.current?.contains(target) ||
-        listRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setOpen(false);
-    };
+
 
     const handleScroll = (event: Event) => {
       if (listRef.current && event.target instanceof Node && listRef.current.contains(event.target)) {
@@ -180,22 +145,38 @@ export function SelectMenu({
 
     const handleResize = () => updatePosition(true);
 
-    window.addEventListener("mousedown", handleMouseDown);
     window.addEventListener("resize", handleResize);
     window.addEventListener("scroll", handleScroll, true);
     return () => {
       if (focusTimer) window.clearTimeout(focusTimer);
-      window.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("scroll", handleScroll, true);
     };
   }, [open, searchable]);
+
+  const closeMenu = useCallback(() => setOpen(false), []);
+  const popoverRefs = useMemo(() => [triggerRef, listRef], []);
+  usePopoverDismiss({
+    open,
+    refs: popoverRefs,
+    onClose: closeMenu,
+    eventType: "mousedown",
+    eventTarget: "window",
+    handleEscape: false,
+  });
 
   useEffect(() => {
     if (!open) return;
     const idx = filteredOptions.findIndex((o) => o.value === value);
     setHighlightedIndex(idx >= 0 ? idx : 0);
   }, [open, filteredOptions, value]);
+
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current[highlightedIndex]?.scrollIntoView?.({
+      block: "nearest",
+    });
+  }, [open, highlightedIndex, filteredOptions.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -243,6 +224,12 @@ export function SelectMenu({
         aria-label={ariaLabel}
         aria-expanded={open}
         aria-haspopup="listbox"
+        aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={
+          open && filteredOptions[highlightedIndex]
+            ? `${listboxId}-opt-${highlightedIndex}`
+            : undefined
+        }
         className={`select-menu__trigger${open ? " is-open" : ""}`}
         title={selectedOption?.label ?? ""}
         onClick={() => setOpen((prev) => !prev)}
@@ -258,6 +245,7 @@ export function SelectMenu({
         createPortal(
           <div
             ref={listRef}
+            id={listboxId}
             className="select-menu__popover"
             role="listbox"
             aria-label={ariaLabel}
@@ -299,6 +287,10 @@ export function SelectMenu({
               return (
                 <button
                   key={option.value}
+                  id={`${listboxId}-opt-${idx}`}
+                  ref={(el) => {
+                    optionRefs.current[idx] = el;
+                  }}
                   type="button"
                   role="option"
                   aria-selected={selected}

@@ -38,14 +38,14 @@ interface DotNode {
 const WIDE_DOTS: readonly DotNode[] = (() => {
   const nodes: DotNode[] = [];
   const cx = 180;
-  const cy = 71;
+  const cy = 60;
 
   for (let x = 15; x <= 345; x += 15) {
-    for (let y = 11; y <= 146; y += 15) {
+    for (let y = 12; y <= 108; y += 15) {
       // Elliptical clearance around the microphone capsule, cradle, and stem
-      if (Math.hypot((x - cx) / 30, (y - 76) / 38) < 1.0) continue;
+      if (Math.hypot((x - cx) / 30, (y - 62) / 34) < 1.0) continue;
 
-      const normDist = Math.hypot((x - cx) / 172, (y - cy) / 70);
+      const normDist = Math.hypot((x - cx) / 172, (y - cy) / 54);
       if (normDist > 1.0) continue;
 
       const falloff = Math.pow(Math.max(0, 1 - normDist), 1.2);
@@ -321,7 +321,9 @@ export function BrandMark({
   return (
     <svg
       className={classes}
-      viewBox={isWide ? "0 0 360 156" : "0 0 80 64"}
+      width={isWide ? 360 : 80}
+      height={isWide ? 120 : 64}
+      viewBox={isWide ? "0 0 360 120" : "0 0 80 64"}
       aria-hidden={decorative ? true : undefined}
       role={decorative ? undefined : "img"}
       aria-label={decorative ? undefined : title}
@@ -338,7 +340,7 @@ export function BrandMark({
       {showDots && <g aria-hidden="true">{renderDotNodes(dots, 2.65)}</g>}
 
       {/* Original Voxi diamond-lattice condenser microphone */}
-      <g transform={isWide ? "translate(148, 46)" : "translate(8, 0)"}>
+      <g transform={isWide ? "translate(148, 28)" : "translate(8, 0)"}>
         <g clipPath={`url(#${clipId})`}>
           <path
             d={LATTICE_PATH}

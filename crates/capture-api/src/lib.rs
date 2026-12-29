@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -70,6 +70,53 @@ pub fn load_level(slot: &AtomicU32) -> Option<f32> {
 
 pub fn monotonic_ns(start: Instant) -> TimestampNs {
     TimestampNs(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+}
+
+/// Per-session atomic lifecycle and level handles isolated across capture restarts.
+///
+/// Rotating creates fresh `Arc`s so detached threads from a timed-out `stop()`
+/// cannot observe `running == true` again or mutate the next session's levels.
+pub struct SessionHandles {
+    running: Arc<AtomicBool>,
+    system_level: Arc<AtomicU32>,
+    microphone_level: Arc<AtomicU32>,
+}
+
+impl Default for SessionHandles {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            system_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+            microphone_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
+        }
+    }
+}
+
+impl SessionHandles {
+    pub fn rotate(&mut self) -> (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>) {
+        let running = Arc::new(AtomicBool::new(true));
+        let system_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
+        let microphone_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
+        self.running = Arc::clone(&running);
+        self.system_level = Arc::clone(&system_level);
+        self.microphone_level = Arc::clone(&microphone_level);
+        (running, system_level, microphone_level)
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+
+    pub fn levels(&self) -> CaptureLevels {
+        CaptureLevels {
+            system_rms: load_level(&self.system_level),
+            microphone_rms: load_level(&self.microphone_level),
+        }
+    }
+
+    pub fn running_flag(&self) -> &Arc<AtomicBool> {
+        &self.running
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

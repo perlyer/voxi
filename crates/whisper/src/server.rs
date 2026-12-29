@@ -1,95 +1,32 @@
 use std::{
-    fs::{self, OpenOptions},
-    net::TcpListener,
+    fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use reqwest::blocking::multipart::{Form, Part};
 use serde::Deserialize;
 
-use crate::assets::BackendMode;
+pub use crate::types::ServerError;
+use crate::{
+    process_utils::{
+        create_private_log_dir, create_private_log_file, pick_free_port, read_log_tail,
+    },
+    types::BackendMode,
+};
 
 const IDLE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(180);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_SPAWN_ATTEMPTS: usize = 3;
-static LOG_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn create_private_log_dir() -> std::io::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = LOG_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = base.join(format!("voxi-whisper-{pid}-{nanos:x}-{seq}"));
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to create private whisper-server log directory",
-    ))
-}
-
-fn create_private_log_file(dir: &Path) -> std::io::Result<(PathBuf, fs::File)> {
-    let path = dir.join("whisper-server.log");
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&path)?;
-    Ok((path, file))
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct RawWhisperSegment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
     pub no_speech_prob: f64,
 }
-
-#[derive(Debug)]
-pub enum ServerError {
-    Spawn(String),
-    StartupTimeout,
-    Http(String),
-    Parse(String),
-}
-
-impl std::fmt::Display for ServerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Spawn(msg) => write!(f, "failed to launch whisper-server: {msg}"),
-            Self::StartupTimeout => f.write_str("whisper-server did not become ready in time"),
-            Self::Http(msg) => write!(f, "whisper-server request failed: {msg}"),
-            Self::Parse(msg) => write!(f, "failed to parse whisper-server response: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ServerError {}
 
 #[derive(Deserialize)]
 struct VerboseSegment {
@@ -230,7 +167,7 @@ impl WhisperServer {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = read_log_tail(&log_path);
+                let tail = read_log_tail(&log_path, None);
                 let _ = fs::remove_dir_all(&log_dir);
                 let retryable = is_bind_conflict(&tail);
                 let msg = if tail.is_empty() {
@@ -252,7 +189,7 @@ impl WhisperServer {
                     match child.try_wait() {
                         Ok(None) => break,
                         Ok(Some(status)) => {
-                            let tail = read_log_tail(&log_path);
+                            let tail = read_log_tail(&log_path, None);
                             let _ = fs::remove_dir_all(&log_dir);
                             return Err((
                                 ServerError::Spawn(format!(
@@ -348,23 +285,6 @@ impl Drop for WhisperServer {
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.log_dir);
     }
-}
-
-fn read_log_tail(log_path: &Path) -> String {
-    fs::read_to_string(log_path)
-        .ok()
-        .map(|t| {
-            t.lines()
-                .rev()
-                .filter(|l| !l.trim().is_empty())
-                .take(3)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join(" | ")
-        })
-        .unwrap_or_default()
 }
 
 fn is_bind_conflict(tail: &str) -> bool {
@@ -492,11 +412,6 @@ fn normalize_whisper_language(language: &str) -> &str {
     } else {
         trimmed
     }
-}
-
-fn pick_free_port() -> std::io::Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
 }
 
 fn recommended_threads(backend: BackendMode) -> usize {

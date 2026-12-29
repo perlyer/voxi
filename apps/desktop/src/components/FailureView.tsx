@@ -20,7 +20,7 @@ export function FailureView({
 
   return (
     <section className="screen screen--center" aria-label={s.screenLabel}>
-      <p className="meta-label">{s.label}</p>
+      <h1 className="meta-label">{s.label}</h1>
       <Toast tone="error" message={message} />
       <div className="actions">
         <button

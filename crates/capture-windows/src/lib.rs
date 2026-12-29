@@ -1,18 +1,18 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc,
-};
+#[cfg(windows)]
+use std::sync::Arc;
+#[cfg(not(windows))]
+use std::sync::Arc;
 #[cfg(windows)]
 use std::thread::JoinHandle;
 
 use async_trait::async_trait;
 #[cfg(windows)]
 use voxi_capture_api::{join_threads_bounded, DEFAULT_THREAD_JOIN_TIMEOUT};
-use voxi_capture_api::{
-    load_level, CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics,
-    CaptureSink, PreparedCapture, LEVEL_NONE_BITS,
-};
 pub use voxi_capture_api::{rms_f32, store_level};
+use voxi_capture_api::{
+    CaptureAdapter, CaptureConfig, CaptureError, CaptureLevels, CaptureMetrics, CaptureSink,
+    PreparedCapture, SessionHandles,
+};
 
 /// Shared pure-Rust helpers for Windows WASAPI PCM conversion and RMS metering.
 pub fn bytes_le_to_f32(bytes: &[u8]) -> Vec<f32> {
@@ -22,10 +22,9 @@ pub fn bytes_le_to_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+#[derive(Default)]
 pub struct WindowsCaptureAdapter {
-    running: Arc<AtomicBool>,
-    system_level: Arc<AtomicU32>,
-    microphone_level: Arc<AtomicU32>,
+    handles: SessionHandles,
     #[cfg(windows)]
     microphone_device_id: Option<String>,
     #[cfg(windows)]
@@ -33,31 +32,16 @@ pub struct WindowsCaptureAdapter {
     started: bool,
 }
 
-impl Default for WindowsCaptureAdapter {
-    fn default() -> Self {
-        Self {
-            running: Arc::new(AtomicBool::new(false)),
-            system_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
-            microphone_level: Arc::new(AtomicU32::new(LEVEL_NONE_BITS)),
-            #[cfg(windows)]
-            microphone_device_id: None,
-            #[cfg(windows)]
-            threads: Vec::new(),
-            started: false,
-        }
-    }
-}
-
 impl WindowsCaptureAdapter {
     #[cfg(any(windows, test))]
-    fn rotate_session_handles(&mut self) -> (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>) {
-        let running = Arc::new(AtomicBool::new(true));
-        let system_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
-        let microphone_level = Arc::new(AtomicU32::new(LEVEL_NONE_BITS));
-        self.running = Arc::clone(&running);
-        self.system_level = Arc::clone(&system_level);
-        self.microphone_level = Arc::clone(&microphone_level);
-        (running, system_level, microphone_level)
+    fn rotate_session_handles(
+        &mut self,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        self.handles.rotate()
     }
 }
 
@@ -353,7 +337,7 @@ impl CaptureAdapter for WindowsCaptureAdapter {
     }
 
     async fn stop(&mut self) -> Result<(), CaptureError> {
-        self.running.store(false, Ordering::Release);
+        self.handles.stop();
         #[cfg(windows)]
         {
             let threads = std::mem::take(&mut self.threads);
@@ -364,10 +348,7 @@ impl CaptureAdapter for WindowsCaptureAdapter {
     }
 
     fn levels(&self) -> CaptureLevels {
-        CaptureLevels {
-            system_rms: load_level(&self.system_level),
-            microphone_rms: load_level(&self.microphone_level),
-        }
+        self.handles.levels()
     }
 
     fn metrics(&self) -> CaptureMetrics {
@@ -377,7 +358,7 @@ impl CaptureAdapter for WindowsCaptureAdapter {
 
 impl Drop for WindowsCaptureAdapter {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
+        self.handles.stop();
         #[cfg(windows)]
         {
             let threads = std::mem::take(&mut self.threads);
@@ -388,6 +369,9 @@ impl Drop for WindowsCaptureAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use voxi_capture_api::{load_level, LEVEL_NONE_BITS};
+
     use super::*;
 
     #[test]
@@ -408,7 +392,7 @@ mod tests {
         assert_eq!(adapter.levels().system_rms, Some(0.5));
         assert_eq!(adapter.levels().microphone_rms, Some(0.25));
 
-        adapter.running.store(false, Ordering::Release);
+        adapter.handles.stop();
         let (run2, sys2, mic2) = adapter.rotate_session_handles();
         assert!(run2.load(Ordering::Acquire));
         assert!(!run1.load(Ordering::Acquire));

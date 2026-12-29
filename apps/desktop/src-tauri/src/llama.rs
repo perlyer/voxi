@@ -1,8 +1,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
-    net::TcpListener,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -20,7 +19,6 @@ use voxi_whisper::BackendMode;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
-const LOG_TAIL_MAX_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LlamaCatalogModel {
@@ -205,7 +203,8 @@ impl LlamaServerManager {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
 
-        let port = pick_free_port().map_err(|e| format!("Failed to pick llama port: {e}"))?;
+        let port = voxi_whisper::pick_free_port()
+            .map_err(|e| format!("Failed to pick llama port: {e}"))?;
         let mut cmd = Command::new(server_path);
         cmd.arg("--host")
             .arg("127.0.0.1")
@@ -256,7 +255,7 @@ impl LlamaServerManager {
                 return Err("llama-server startup canceled".to_owned());
             }
             if let Ok(Some(exit)) = child.try_wait() {
-                let tail = read_log_tail(&log_path);
+                let tail = voxi_whisper::read_log_tail(&log_path, Some(220));
                 let msg = if tail.is_empty() {
                     format!("llama-server exited during startup ({exit})")
                 } else {
@@ -290,7 +289,7 @@ impl LlamaServerManager {
 
         let _ = child.kill();
         let _ = child.wait();
-        let tail = read_log_tail(&log_path);
+        let tail = voxi_whisper::read_log_tail(&log_path, Some(220));
         let msg = if tail.is_empty() {
             "Timed out waiting for llama-server /health".to_owned()
         } else {
@@ -642,45 +641,11 @@ where
     Ok(final_path)
 }
 
-fn read_log_tail(path: &Path) -> String {
-    let Ok(mut file) = File::open(path) else {
-        return String::new();
-    };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > LOG_TAIL_MAX_BYTES {
-        let _ = file.seek(SeekFrom::Start(len - LOG_TAIL_MAX_BYTES));
-    }
-    let mut raw = Vec::new();
-    if file.take(LOG_TAIL_MAX_BYTES).read_to_end(&mut raw).is_err() {
-        return String::new();
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let lines: Vec<&str> = text
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(3)
-        .collect();
-    lines
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(" | ")
-        .chars()
-        .take(220)
-        .collect()
-}
-
 fn is_valid_gguf(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
         && voxi_whisper::is_valid_gguf_file(path)
-}
-
-fn pick_free_port() -> std::io::Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
 }
 
 #[cfg(test)]
@@ -739,7 +704,7 @@ mod tests {
         let mut content = "x".repeat(32 * 1024);
         content.push_str("\nline-a\nline-b\nfinal-error-line\n");
         fs::write(&big_log, content).unwrap();
-        let tail = read_log_tail(&big_log);
+        let tail = voxi_whisper::read_log_tail(&big_log, Some(220));
         assert!(tail.contains("final-error-line"));
         assert!(tail.len() <= 220);
     }

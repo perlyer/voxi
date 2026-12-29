@@ -490,6 +490,7 @@ export function MarkdownView({
                     type="button"
                     role="checkbox"
                     aria-checked={it.checked}
+                    aria-label={it.text}
                     className={`md-task-box md-task-box--interactive${
                       it.checked ? " is-checked" : ""
                     }`}

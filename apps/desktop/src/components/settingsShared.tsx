@@ -1,4 +1,6 @@
-import { useEffect, useState, type RefObject } from "react";
+export { useFocusTrap, useFocusTrap as useDialogFocusTrap } from "../hooks/useFocusTrap";
+
+import { useEffect, useState } from "react";
 
 import { listAudioInputs } from "../api";
 import {
@@ -85,55 +87,6 @@ export function useAudioInputs(): AudioInputDevice[] {
     };
   }, []);
   return audioInputs;
-}
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-export function useDialogFocusTrap(
-  containerRef: RefObject<HTMLElement>,
-  enabled = true,
-): void {
-  useEffect(() => {
-    if (!enabled) return;
-    const prevFocused =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    const container = containerRef.current;
-    if (container && !container.contains(prevFocused)) {
-      const first = container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-      first?.focus();
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Tab") return;
-      const root = containerRef.current;
-      if (!root) return;
-      const focusables = Array.from(
-        root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      ).filter((el) => el.offsetParent !== null);
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (!root.contains(document.activeElement)) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      prevFocused?.focus?.();
-    };
-  }, [containerRef, enabled]);
 }
 
 export interface MicSelectorsProps {
